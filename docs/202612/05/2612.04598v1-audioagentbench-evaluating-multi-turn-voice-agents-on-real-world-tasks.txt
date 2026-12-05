@@ -1,0 +1,1484 @@
+AudioAgentBench: Evaluating Multi-Turn Voice
+Agents on Real-World Tasks
+Gardenia Liu∗, Yi-Hao Peng∗, Kamryn Ohly, Oliver Johansson,
+Hileamlak Yitayew, Jaden Zhang, Grace Li
+The Intelligence Company
+Abstract
+Realtime voice agent systems increasingly support appointment scheduling, gro-
+cery orders, and event planning. Reliable deployment in such settings requires
+accurate listening, grounded tool use, state tracking, knowledge base access, and
+recovery from user corrections across many turns. Existing voice agent benchmarks
+often score final database state or per-call tool accuracy, which can obscure the first
+failure point when an early mistake cascades through the rest of a conversation.
+We introduce AudioAgentBench, a fixed-trace benchmark suite with six multi-turn
+voice agent tasks, 221 turns of prerecorded audio, golden tool calls, tool schemas,
+knowledge bases, and matched TTS and human-recorded variants. The fixed audio
+traces make turn-level expectations reproducible and support a diagnostic scoring
+protocol that attributes failures across tool use, state tracking, ambiguity handling,
+knowledge grounding, and instruction following. An LLM judge applies the proto-
+col to each turn by comparing model outputs against golden tool calls, task state,
+and task-specific knowledge bases, while using realignment and penalty absorption
+rules to avoid double-counting cascading errors. We evaluate seven realtime voice
+agent systems across 420 continuous session runs. The top model averages an
+80.3% pass rate, but the top four models have overlapping 95% confidence inter-
+vals, and no model leads on more than two of six tasks. On a 408-run turn-level
+diagnostic subset with 14,907 judged turns, tool use accuracy on action-bearing
+turns peaks at only 61.4% and drops to 32.3% on a confusable-name scheduling
+task. Errors cascade by up to 3.15× in stateful tasks, and tool use accuracy on
+a 30-turn grocery task falls by 40.5 percentage points from the first half to the
+last half. Scoring only action-bearing turns reduces apparent tool use accuracy by
+22–44 percentage points across models, which reveals a larger gap between strong
+and weak systems than aggregate task success suggests. Additional text/ASR and
+open-weight audio baselines also exhibit an action bottleneck. AudioAgentBench
+surfaces action, state, and recovery failures that final success metrics obscure,
+providing detailed diagnostics for voice agents before deployment.
+1
+Introduction
+A growing number of customer-facing voice products now rely on realtime voice agent systems for
+appointment scheduling, food ordering, customer service, and event planning. Production deployment
+of these systems depends on several capabilities working together over extended conversations.
+Models must accurately interpret spoken requests, decide when to invoke tools, ground responses in
+a knowledge base, and maintain state across many turns, while remaining robust to user interruptions,
+corrections, and revisions. Evaluating this combination of capabilities is difficult. A misheard entity
+early in a conversation can cascade into a wrong tool call, a wrong response, and a user correction
+∗Equal contribution.
+Preprint.
+arXiv:2612.04598v1  [cs.AI]  2 Dec 2026
+
+
+Figure 1: Evaluation pipeline. Each run uses original text, prerecorded audio, or an ASR transcript.
+The harness records responses and tool events. The judge compares them with reference answers and
+expected tool calls, then scores applicable dimensions. S2S denotes the interface for speech input
+and output.
+that the model has to recover from many turns later. It remains unclear whether current realtime voice
+agent systems can sustain these requirements at production quality, or at what point in a conversation
+failures begin to compound.
+Recent benchmarks have extended multi-turn voice evaluation to tool use, chained API calls, and
+spoken disfluency. τ-Voice [25] and Full-Duplex-Bench-v3 [17] score by terminal database state and
+per-call accuracy; Full-Duplex-Bench-v2 [18] enforces staged subgoals with an automated examiner;
+Audio MultiChallenge [13] scores memory, instruction retention, and speech repair on the final
+assistant turn. The closest direct predecessor to our work is the 30-turn AI Engineer World’s Fair
+voice agent evaluation [16], which introduced per-turn scoring of tool use and instruction following
+in a conference assistant scenario; our suite expands upon that evaluation design and scenario. Each
+of these strategies is well suited to the question its benchmark was built to answer, but no approach
+on its own localizes where in a long conversation a model is breaking or separates scoring artifacts
+from real model failures.
+AudioAgentBench covers six multi-turn voice agent tasks (Table 2): conference assistance, dental
+scheduling, personal assistance, event planning, grocery ordering, and product comparison. The
+suite contains 221 turns of prerecorded audio with golden expectations, tool schemas, and domain
+knowledge bases, and we release both TTS-generated and human-recorded variants. Tasks vary in
+length from 25 to 75 turns and in the kind of difficulty they introduce, from confusable names and
+homophones to chained corrections, retroactive edits, and adversarial traps. Unlike live full-duplex
+evaluation, every model receives the exact same audio at every turn, making per-turn dimension
+scoring tractable.
+We pair the benchmark with a scoring protocol designed to correct three systematic scoring biases
+that arise in multi-turn voice agent evaluation. Cross-turn realignment credits a tool call at the turn
+where the model actually made it, while retaining the missed-action failure. Conditional penalty
+absorption attributes a cascade of downstream failures to a single root cause dimension, but only
+when the model does not invent a new fact in any of the affected turns; if the model fabricates a price,
+booking, or record, the downstream turn remains a failure. Targeted dimension scoping scores state
+tracking and ambiguity handling only on the turns built to test those skills. We show that disabling
+dimension scoping inflates apparent tool use accuracy by 22 to 44 percentage points across models
+and compresses the visible gap between strong and weak systems by more than 20 points, which the
+diagnostic protocol is designed to preserve.
+We evaluate seven realtime voice agent systems on our benchmark across 420 finalized continuous-
+session runs (210 TTS, 210 human-recorded) with 14,907 judged turns over a 408-run complete-turn
+diagnostic subset. The top four models are close in overall pass rate, with overlapping 95% confidence
+intervals, and no model achieves the highest score on more than two of the six tasks. Action-bearing
+tool use is the weakest core dimension for every model, peaking at 61.4% and falling to 32.3% on a
+confusable-name scheduling task. Task structure appears to matter more than turn count. A 30-turn
+grocery task loses 40.5 percentage points on tool use between its first and last halves, while a 75-turn
+conference task loses 11.5 points. Switching from TTS to human-recorded audio shifts the failure
+2
+
+
+Table 1: Scoring strategies in related voice agent and tool agent benchmarks. Realignment credits a
+tool call placed one turn off at the turn the model actually made it. Absorption attributes a chain of
+downstream failures to one root cause turn, provided the model does not introduce a new error.
+Benchmark
+Audio Multi-turn Tool use
+What is scored
+Realignment Absorption
+τ-Bench / τ 2-Bench [4, 31]
+✗
+✓
+✓
+End-of-conversation DB state
+✗
+✗
+τ-Voice [25]
+✓
+✓
+✓
+End-of-conversation DB state
+✗
+✗
+Full-Duplex-Bench-v3 [17]
+✓
+✓
+✓
+Each tool call
+✗
+✗
+Full-Duplex-Bench-v2 [18]
+✓
+✓
+✗
+Each scripted subgoal
+✗
+✗
+Audio MultiChallenge [13]
+✓
+✓
+✗
+Final assistant turn only
+✗
+✗
+MTalk-Bench [8]
+✓
+✓
+✗
+One dimension per conversation
+✗
+✗
+VoiceAgentBench [15]
+✓
+✓
+✓
+Each tool call
+✗
+✗
+BFCL [23]
+✗
+✓
+✓
+Each tool call
+✗
+✗
+aiewf-eval [16]
+✓
+✓
+✓
+Each assistant turn
+✓
+✗
+AudioAgentBench
+✓
+✓
+✓
+Each turn, applicable dimensions
+✓
+✓
+profile rather than the failure rate, with a domain-specific 8.2-point drop on grocery and a 2.9-point
+gain on personal assistance.
+Contributions.
+• A benchmark suite of six multi-turn voice agent tasks (221 turns total) across six customer-facing
+domains, with golden expectations, tool schemas, knowledge bases, and matched TTS and human-
+recorded audio. The fixed-trace design enables reproducible per-turn dimension scoring across
+models.2
+• A diagnostic scoring protocol for multi-turn voice agents that combines category-aware dimension
+gating, cross-turn tool call realignment, and conditional penalty absorption. We quantify the effect
+of dimension scoping with an ablation on the same traces.
+• An empirical study of seven realtime voice agent systems on 420 finalized continuous-session runs
+documenting an action bottleneck on tool use, close overall scores at the top, ranking inversion
+across domains, error cascading in stateful tasks, greater degradation on some shorter, stateful tasks,
+and a domain-specific shift in failure profile between TTS and human-recorded audio.
+2
+Related Work
+Voice agent evaluation with tool use.
+The closest contemporary work is τ-Voice [25], a voice
+extension of τ-bench and τ 2-bench [4, 31] that scores agents by end-state database match. Full-
+Duplex-Bench-v3 [17] evaluates chained API calls on human-recorded disfluent speech with per-
+tool-call Pass@1; Full-Duplex-Bench-v2 [18] uses an automated examiner to enforce scripted
+subgoals rather than database calls. AURA [20] is an open-source speech-native assistant with
+integrated tool use. VoiceAgentBench [15] evaluates spoken tool calling across English and six Indic
+languages, scoring each call independently. Our direct predecessor is the 30-turn aiewf-eval voice
+agent evaluation of Kramer [16]; ConversationBench is a 75-turn benchmark in the same conference
+assistant scenario, retaining a small number of revised QA and tool use turns and adding long-range
+memory, multistep tool chains, and adversarial traps. Our other five tasks are new. We borrow
+cross-turn realignment from aiewf-eval and add conditional penalty absorption (with an exception for
+fabrication) and category-gated extended dimensions, which to our knowledge no prior voice agent
+benchmark applies (Table 1).
+Multi-turn spoken dialogue evaluation.
+Audio MultiChallenge [13] extends MultiChallenge [27]
+into audio with rubric axes for memory, instruction retention, self-coherence, and mid-utterance
+speech repairs, judging only the final assistant turn per conversation. MTalk-Bench [8] scores
+semantic, paralinguistic, and ambient sound dimensions one at a time, by arena pairs or rubrics.
+Full-Duplex-Bench [19] measures turn-taking. None evaluate tool use; AudioAgentBench targets the
+regime where a voice reply also triggers actions through tools.
+2Code:
+https://github.com/Design-Arena/audio-agent-bench.
+Data:
+https://huggingface.co/
+datasets/arcada-labs/audio-agent-bench-suite.
+3
+
+
+Table 2: The six AudioAgentBench benchmarks. Each task is a single continuous conversation with
+golden expectations, a domain knowledge base, and mock tool results.
+Benchmark
+Turns
+Tools
+KB lines
+Key challenges
+ConversationBench
+75
+9
+937
+Long-range memory, adversarial traps
+AppointmentBench
+25
+4
+94
+Confusable names, phone swap and revert
+AssistantBench
+31
+7
+113
+Multi-intent turns, arithmetic, late references
+EventBench
+29
+6
+110
+Self-corrections, pronouns, retroactive edits
+GroceryBench
+30
+5
+148
+Homophones, quantity math, cart reconciliation
+ProductBench
+31
+6
+102
+Confusable models, discount stacking
+Audio understanding and text tool use benchmarks.
+AudioBench [29], VoiceBench [6], and
+Big Bench Audio [3] evaluate audio comprehension and reasoning in isolation. BFCL [23] scores
+function calling per call on text inputs. AudioAgentBench composes these capabilities in a single
+voice agent session.
+3
+The AudioAgentBench Benchmark Suite
+AudioAgentBench is built around four design choices. All user turns are prerecorded so that the
+acoustic input and conversational trace remain fixed across models, which makes per-turn diagnostic
+scoring practical and cross-model comparisons fair. Tasks span six customer-facing domains so that
+no single scenario dominates the ranking. Each task escalates in difficulty from straightforward
+requests to corrections, reversals, state dependencies, confusable entities, and adversarial traps. Each
+turn carries category tags that determine which extended scoring dimensions apply. The task scale
+balances two competing constraints. Tasks need to be long enough (25–75 turns) to expose the state
+corruption, cascade dynamics, and adversarial traps that production deployments encounter, and short
+enough to keep per-turn judging tractable on a fixed scoring budget.
+Tasks.
+ConversationBench asks a conference assistant to answer questions and register the user for
+sessions across a 937-line schedule, with adversarial traps and multistep tool use distributed across
+75 turns. AppointmentBench simulates a dental office where the model must keep two confusable
+patients (Daniel and Danielle Nolan) and two rhyming doctors (Dr. Perry and Dr. Barry) straight, with
+mid-conversation phone number swaps that the user later reverses. AssistantBench combines flight
+booking, email, calendar, reminders, and arithmetic across multi-intent turns. EventBench stresses
+date changes, guest count updates, catering edits, and pronoun resolution. GroceryBench maintains
+an order through phonetic confusions including the homophone flower/flour and the acoustically
+similar pair fifteen/fifty, plus quantity edits, substitutions, and final reconciliation. ProductBench
+compares laptops, applies stacked discounts, and tests model number confusions.
+Turn schema.
+Each turn specifies user text and audio, golden reference text, expected tool calls
+and arguments, mock tool results, category tags, and the scoring dimensions that apply. Category
+tags do not replace the rubric. They define which extended dimensions are in scope: a turn that tests
+long-range memory can score state tracking, while a routine confirmation does not score ambiguity
+handling merely because ambiguity exists elsewhere in the task. Appendix A shows a worked
+example.
+Audio.
+Primary benchmark audio is generated from the same benchmark text with OpenAI tts-1
+and the alloy voice, so that prosody, timing, and pronunciation are identical across models. We
+also release a parallel set of human-recorded variants from multiple speakers using the same task
+definitions and turn order. Both variants are released under the same scoring protocol, so any
+benchmark can be run in either audio mode without changing tool schemas or golden expectations.
+Human recordings include natural hesitations, rate variation, and environmental noise, whereas the
+TTS track is clean; Appendix O lists the speaker and recording metadata.
+Golden creation.
+All 221 golden expectations received author review after LLM-assisted drafting,
+automated integrity checks, and rechecks of unanimous failures. Appendix N describes the five-stage
+process.
+4
+
+
+4
+Evaluation Methodology
+4.1
+Pipeline
+Figure 1 shows the evaluation pipeline. All audio runs are orchestrated with Pipecat [7]. The pipeline
+streams prerecorded user audio to each model in real time, intercepts tool calls and returns the golden
+mock result, and records both user and model audio into a stereo WAV. Model-specific adapters
+handle differences across provider realtime APIs, including session timeouts, reconnection hooks,
+and audio formats. The pipeline supports two replay modes. Continuous-session runs play the full
+conversation end to end so that the model carries its own state across turns, which mirrors production
+deployment; the headline experiments in Section 5 all use this mode. Rehydrated runs reset the
+conversation to golden prior context before each scored turn, which isolates local turn difficulty from
+accumulated session drift. A targeted comparison of the two modes is reported in Appendix F.
+System scope.
+We evaluate realtime voice agent behavior, without assuming a shared internal
+architecture. Closed APIs do not expose whether an error arose in speech recognition, audio
+understanding, reasoning, or tool selection. Ultravox accepts speech and emits text; its service
+supplies speech output. Appendix B summarizes the documented architectures and the added
+Step-Audio-2-mini audio output system.
+4.2
+Scoring Dimensions
+The judge scores five dimensions per turn.
+Three core dimensions apply broadly:
+instruction_following and kb_grounding apply to every turn; tool_use_correct applies
+to action-bearing turns (an expected or actual call), and is null when no call was expected and
+none was made, since otherwise no-action turns inflate apparent accuracy. Two extended dimen-
+sions are gated by category tags. state_tracking is scored on turns tagged with categories
+requiring the model to retain or reason over prior context: long_range_memory (facts from ear-
+lier turns), cross_turn_reasoning (combining across turns), cancellation_flow (honoring a rever-
+sal), implicit_correction (unstated correction), or error_recovery (recovering from a prior mistake).
+ambiguity_handling is scored on turns tagged ambiguous_entity, where the model must disam-
+biguate without unnecessary clarification.
+4.3
+Cross-Turn Realignment and Conditional Absorption
+Independent per-turn scoring of multi-turn tool workflows introduces two systematic artifacts.
+Realignment addresses the first. A late tool call can produce both a missed-call penalty and an
+unexpected-call penalty. AudioAgentBench keeps the missed-action penalty at the expected turn but
+credits the actual call where the model placed it, recording one failure rather than two. A correct
+early call satisfies the later expectation when no new action is needed. If the missed action reflects
+forgotten state or unnecessary clarification, the penalty falls on the applicable state or ambiguity
+dimension. Appendix M.1 gives the annotation convention.
+Conditional absorption addresses the second artifact. A state tracking failure can prevent a tool
+call from running, and later turns may then ask about information that the missed tool would have
+produced. AudioAgentBench absorbs those downstream failures only under a narrow condition. The
+model must not invent a new fact. If the model accurately reports that no record exists, the dependent
+penalty is absorbed because the upstream state failure explains the missing record. If the model
+fabricates a booking, price, appointment, or registration, the new hallucination remains a failure
+for knowledge grounding or instruction following. This rule keeps cascades visible when the agent
+invents information.
+Category-aware gating restricts each dimension to the turns it was designed to test (Section 4.2), so
+dimensions are not scored on turns that are not designed to probe them.
+The judge runs in two phases. The first phase scores each turn locally against the golden expecta-
+tion. The second phase reviews the full conversation, applies realignment, and applies conditional
+absorption. Full per-turn reasoning is required at both phases, which makes the scoring inspectable.
+Figure 2 shows a representative example.
+5
+
+
+Figure 2: Realignment credits Turn 13’s late call and preserves Turn 12’s missed action. The state
+error at Turn 14 absorbs the later accurate “no record found” replies, but does not absorb fabricated
+facts. The protocol counts two failures instead of five.
+4.4
+LLM Judge and Audit
+The default judge is Claude Opus 4.5 [2]. A secondary judge backend uses Gemini 3.1 Pro [12] for
+audit runs. The judge receives the model’s transcript, the golden expectation, the full knowledge base,
+the turn-taking analysis, and the scoring dimensions for each turn, and produces structured JSON
+with per-turn scores and reasoning. We compute agreement between judges on a stratified subset of
+17 dual-judged rehydrated runs spanning all six benchmarks; agreement on tool use and instruction
+following is substantial to near perfect (κ = 0.88 and 0.82). Full results are in Appendix D. An
+expanded audit covers 30,107 dimension-level decisions on the text/ASR runs, with 89.1% tool
+use agreement (κ = 0.78). A 100-turn human pilot yields 79.3% tool use agreement and 80.5%
+agreement on whether any dimension fails; Appendices L–M give the full automated audit and
+preliminary human results.
+5
+Experiments and Results
+5.1
+Setup
+We evaluate seven realtime voice agent systems: GPT Realtime, Gemini 2.5 Flash Live, Gemini 3.1
+Flash Live, Grok Realtime, Ultravox v0.7, Nova Sonic 2, and GLM Realtime Flash. The finalized run
+set contains 420 continuous-session runs: 7 models, 6 benchmarks, 10 runs per model-benchmark
+pair, split as 5 TTS and 5 human-recorded runs per pair. All 420 runs have run-level summaries.
+Per-turn diagnostic traces cover 14,907 judged turns from 408 of the 420 runs; the remaining 12
+runs produced no scoreable turns. We separate all-run analyses from complete-turn diagnostic
+analyses to avoid mixing denominators. All-run analyses (overall leaderboard, task-level rankings,
+per-benchmark TTS-vs-human shifts, run-to-run consistency) use the full 420 runs. Complete-turn
+diagnostic analyses (action-bearing tool use accuracy, dimension breakdowns, half-half degradation,
+per-dimension audio shift, cascade lift, naive-vs-protocol ablation) use the 408-run subset. Per-model
+deployment details are in Appendix B.
+5.2
+Top Overall Scores Are Close; Domain Wins Reorder
+Table 3 reports run-level overall and per-dimension diagnostic pass rates. The top four models are
+within 3.2 percentage points of each other on overall pass rate, and their 95% confidence intervals
+overlap substantially, so any ranking among Ultravox, Gemini 2.5, Grok, and GPT under aggregate
+scoring is fragile. On the breakdown by task (Figure 3), no model wins more than two of the six
+benchmarks: Ultravox wins AppointmentBench and GroceryBench, GPT wins ConversationBench
+and AssistantBench, Gemini 2.5 wins ProductBench, and Gemini 3.1 wins EventBench. Domain
+coverage is therefore not cosmetic; rankings by task reorder substantially across benchmarks, which
+is precisely what a multi-domain benchmark is designed to reveal.
+6
+
+
+Table 3: Run-level overall scores and per-dimension pass rates. Overall reports the mean ± 95% CI
+over 60 runs per system (420 total). Other columns use the 408-run diagnostic subset. Core overall
+pools applicable judgments of tool use, instruction following, and KB grounding.
+Model
+All-run overall
+Core overall
+Tool use
+Instr.
+KB
+State
+Ambig.
+Ultravox v0.7
+80.3 ± 2.3
+82.1
+60.2
+86.4
+86.9
+75.7
+80.7
+Gemini 2.5 Flash
+78.2 ± 2.1
+79.6
+56.2
+82.0
+86.7
+63.7
+75.7
+Grok Realtime
+78.1 ± 2.4
+80.9
+47.9
+87.9
+87.6
+68.9
+74.9
+GPT Realtime
+77.1 ± 2.6
+79.4
+61.4
+81.7
+84.7
+68.4
+71.0
+Gemini 3.1 Flash
+73.9 ± 3.3
+75.3
+55.8
+76.5
+82.5
+61.3
+70.3
+Nova Sonic 2
+60.8 ± 2.8
+63.9
+44.1
+60.0
+75.9
+39.8
+61.6
+GLM Realtime Flash
+39.4 ± 2.7
+38.7
+19.3
+32.9
+53.4
+16.6
+39.8
+Figure 3: Pass rates (%) by system and benchmark across all 420 runs. Outlines mark task winners;
+no system wins more than two of the six tasks.
+5.3
+Action-Bearing Tool Use Is the Bottleneck
+On the 408-run complete-turn subset, action-bearing tool use accuracy is the lowest core dimension
+for every model. The strongest model on this metric (GPT Realtime) reaches 61.4%, and the gap to
+the next weakest core dimension is at least 13.6 percentage points across the seven models in Table 3.
+Models are consistently better at producing the right words than at producing the right actions.
+The action gap widens further by domain. AppointmentBench, despite being only 25 turns, drives
+mean action-bearing tool use accuracy across models down to 32.3%. The task repeatedly forces
+the agent to distinguish Daniel from Danielle Nolan and Perry from Barry while the user edits and
+reverses a phone number; even strong models confuse the entities or call the wrong patient record. The
+pattern supports a sharper claim than “longer conversations are harder.” Confusable entities combined
+with state-changing actions stress current voice agents more than length alone. Per-benchmark
+action-bearing tool use ranges from 32.3% on AppointmentBench to 64.0% on ConversationBench
+(Appendix C).
+5.4
+Task Complexity Matters Beyond Conversation Length
+To test whether longer conversations are harder, we measure how each dimension changes between
+the first and last halves of each benchmark (Table 4). Length alone does not predict degradation.
+ConversationBench (75 turns) loses 11.5 percentage points on tool use between halves and gains 6.4
+on state tracking. GroceryBench (30 turns) loses 40.5 on tool use and 40.4 on state tracking. The
+benchmark with less than half the length shows about 3.5 times the tool use decline.
+The gap is consistent with differences in state topology. GroceryBench modifies the same cart across
+almost every turn. A wrong item, quantity, or substitution can corrupt the next request and the final
+reconciliation. ConversationBench is much longer, but most of its turns are independent questions
+against a static schedule, with bursts of state-dependent activity rather than continuous state evolution.
+7
+
+
+Table 4: Performance change (percentage points) between the first and last halves of each benchmark,
+averaged across models on the 408-run complete-turn subset. GroceryBench is the steepest in
+degradation despite being among the shortest tasks.
+Benchmark (turns)
+Tool use
+Instr.
+KB
+State
+GroceryBench (30)
+−40.5
+−33.1
+−22.2
+−40.4
+EventBench (29)
+−15.9
+−19.5
+−20.7
+−25.9
+ConversationBench (75)
+−11.5
+−19.3
+−0.8
++6.4
+AssistantBench (31)
++4.2
+−21.1
+−13.5
+−16.9
+AppointmentBench (25)
+−12.3
+−11.9
+−4.9
+−12.7
+ProductBench (31)
+−3.7
+−10.8
+−3.8
+−10.4
+Table 5: Cascade lift by benchmark on the 408-run complete-turn subset. Lift is P(failN+1 |
+failN)/P(failN+1 | passN).
+Benchmark
+After pass (%)
+After fail (%)
+Cascade lift
+GroceryBench
+25.4
+79.9
+3.15×
+AppointmentBench
+32.5
+77.2
+2.37×
+EventBench
+32.5
+66.5
+2.05×
+ConversationBench
+33.8
+65.0
+1.92×
+AssistantBench
+41.0
+63.7
+1.55×
+ProductBench
+38.2
+54.0
+1.41×
+KB grounding, which depends on the static system prompt rather than accumulated state, holds up
+across length, while tool use and state tracking, which depend on conversation state, do not.
+5.5
+Errors Cascade in Stateful Tasks
+A failure at turn N is associated with a higher probability of failure at turn N+1. Across the 408-run
+subset, the cascade lift is 1.97×. The next turn fails 67.2% of the time after a failed turn, compared
+to 34.1% after a passed turn. The lift varies sharply by benchmark (Table 5). On GroceryBench, the
+lift is 3.15×, and once cart state is corrupted, recovery is rare. On ProductBench, where comparison
+shopping queries are more independent, the lift is only 1.41×.
+The cascade pattern explains why conditional absorption matters. Without absorption, every down-
+stream consequence of a missed action can inflate the apparent failure count. With absorption, the
+original missed action still fails, but later turns can pass when the model accurately reports that the
+missing record does not exist. If the model invents a fact about the missing record, the later turn
+remains a failure. This rule lets the protocol separate recovery from hallucination.
+5.6
+Audio Modality Shifts the Failure Profile
+Switching from TTS to human-recorded audio changes which dimensions break, with little change
+in aggregate pass rate. Shifts vary by benchmark (Figure 4b): GroceryBench drops 8.2 points on
+human audio, plausibly because phonetic confusions such as flower/flour and fifteen/fifty are harder
+to disambiguate from natural speech than synthetic prosody, while AppointmentBench (+2.1) and
+AssistantBench (+2.9) gain, plausibly because human speakers articulate confusable names and
+numerals more distinctly than monotone TTS. The small aggregate change obscures differences
+across benchmarks.
+In Figure 4a, action-bearing tool use improves on human-recorded audio, while ambiguity handling
+and instruction following decline. KB grounding changes little. The tracks differ in speaker, prosody,
+device, and environment, so the comparison does not isolate any one acoustic factor.
+5.7
+Ablation: Naive vs. Protocol Scoring
+We test the effect of dimension scoping by re-aggregating the same 408-run traces under a naive
+policy that treats no-action turns as tool use passes (no category gating on tool use) and applies
+extended dimensions to every turn (no gating of state tracking or ambiguity). Figure 5 reports the
+comparison. Apparent tool use accuracy inflates by 22–44 percentage points across models. The
+8
+
+
+(a) Per-dimension shift, 408-run subset.
+(b) Per-benchmark overall shift, all 420 runs.
+Figure 4: Shift from TTS to human-recorded audio (percentage points). Ambiguity handling, state
+tracking, and instruction following decline; tool use improves, while KB grounding changes little.
+The effect varies by domain.
+Figure 5: Effect of dimension scoping on tool use pass rates for the same 408-run traces. Counting
+no-action turns as passes inflates scores by 22–44 percentage points and compresses the gap between
+systems. Labels are rounded independently.
+inflation is uneven: stronger models gain less (Ultravox +23.1, GPT +22.4) than weaker models
+(Nova +33.4, GLM +44.0). Naive scoring therefore not only inflates absolute scores; it compresses
+the visible gap between strong and weak systems on the dimension that matters most for deployment.
+The ablation isolates the effect of dimension scoping on the same traces; it does not separately test
+realignment or absorption. The same judge labels both policies, so the comparison holds the judge
+labels fixed and isolates the aggregation policy.
+5.8
+Text and Open-Weight Baselines
+We evaluate GPT-4o, Gemini 2.5 Flash, and Qwen2.5-72B-Instruct [24] on original text or Whis-
+per large-v3-turbo [21] transcripts of TTS or human audio. All conditions share tasks, tools, the
+continuous-session protocol, and judge, with five repeats per benchmark (30 runs per model and input
+condition; 270 total). Table 6 summarizes the results; Appendix J gives all dimension scores and
+intervals.
+Tool use is the lowest dimension for each model on original text, so ASR errors cannot fully explain
+the action bottleneck. ASR effects vary across models. Original text removes transcription noise
+but is not a universal ceiling; text and realtime endpoints differ in training, decoding, and session
+handling.
+The local Step-Audio-2-mini baseline [28] adds 60 audio runs, with 37.4±3.7 overall and 14.7% tool
+use. Step often describes actions without tool events. A tool-choice smoke test produced a function
+call, but prompt and schema settings may affect transfer. Appendix K reports the task breakdown.
+9
+
+
+Table 6: Text/ASR baseline pass rates (%). Overall reports the mean and 95% CI over 30 runs per
+model and input condition; tool use includes applicable judgments.
+Original text
+Whisper (TTS)
+Whisper (human)
+System
+Overall
+Tool
+Overall
+Tool
+Overall
+Tool
+GPT-4o
+76.2 ± 6.5
+59.1
+74.4 ± 4.8
+55.9
+69.4 ± 4.1
+49.7
+Gemini 2.5 Flash
+71.6 ± 6.6
+51.2
+73.1 ± 6.5
+54.6
+74.5 ± 3.9
+55.6
+Qwen2.5-72B
+60.5 ± 9.5
+19.4
+64.0 ± 10.3
+28.0
+57.3 ± 6.2
+23.5
+6
+Discussion
+The evaluation supports four claims relevant to deployment. First, voice agents can sound correct
+while failing to act. Tool use trails instruction following and grounding for every evaluated model,
+and a confusable-name task drives action-bearing tool use to 32.3%. Second, the results suggest that
+state structure matters more than turn count. Production stress tests should therefore target the specific
+state dependencies present in the deployment domain rather than simply lengthening conversations.
+Third, recovery should be a primary metric. After a failure in GroceryBench, the next turn fails
+3.15× as often as after a pass, so robust agents need explicit repair behavior after missed or wrong
+actions, not just high initial accuracy. Finally, the TTS and human-recorded tracks revealed different
+failure patterns across tasks. Evaluating both tracks helps show where performance is sensitive to the
+choice of recordings.
+The protocol contribution has a methodological implication beyond AudioAgentBench. Per-turn
+scoring is attractive because it localizes failures, but per-turn scoring creates artifacts in sequential
+tasks. A correct late call should not fail twice. A missing upstream action should not create many
+independent downstream state failures. At the same time, hallucinated downstream answers must
+remain visible. AudioAgentBench’s protocol encodes these distinctions, and the dimension scoping
+ablation shows one effect on aggregate scores. Counting no-action turns as passes inflates apparent
+action accuracy by 22–44 points and compresses leaderboard gaps by more than 20. The open
+evaluation tool supports tests of voice agent robustness before deployment.
+Limitations.
+AudioAgentBench is English-only with a limited speaker distribution that does not
+represent the full range of accents, background noise, or speech impairments that real deployments
+face, so improvements measured here may not generalize to all user populations. Fixed traces enable
+reproducibility and per-turn diagnosis but do not capture open-ended user adaptation, barge-in, or
+adaptive adversarial behavior. Twelve of the 420 runs produced no scoreable turns; we separate all-run
+and complete-turn analyses to avoid mixing denominators. The automated audits and preliminary
+human pilot show stronger agreement on tool use than on open-ended dimensions; the small human
+sample limits conclusions about the latter. Closed APIs prevent component-level failure attribution,
+and same-provider text endpoints are not matched modality controls. Finally, model APIs evolve
+quickly; the numbers here represent evaluated versions and should be treated as a snapshot.
+7
+Conclusion
+We introduced AudioAgentBench, a fixed-trace benchmark suite for multi-turn voice agents with
+tools, knowledge bases, golden expectations, and matched TTS and human-recorded audio. We
+paired the suite with a diagnostic scoring protocol that combines category-aware dimension scoring,
+cross-turn tool call realignment, and conditional penalty absorption. Across 420 finalized runs
+and a 408-run complete-turn subset, current realtime voice agent systems show a consistent action
+bottleneck on tool use, close overall scores at the top of an aggregate leaderboard with strong
+domain-level reordering, error cascades up to 3.15× in stateful tasks, greater degradation on some
+shorter, stateful tasks, and a domain-specific shift in failure profile from TTS to human audio. The
+naive-vs-protocol ablation shows that the effect of dimension scoping is large enough to change
+comparisons relevant to deployment. These findings argue for voice agent evaluations that preserve
+reproducibility while exposing where in a long conversation a model actually breaks.
+10
+
+
+Acknowledgments
+We thank Minhajul Hoque for improvements to the LLM judge and rehydration pipeline, refinements
+to per-turn benchmark contracts and golden responses across our suite, and valuable feedback during
+early ideation and on evaluation methodology. We thank Kwindla Hultman Kramer for the open-
+source release of aiewf-eval and Pipecat. ConversationBench builds on his original 30-turn AI
+Engineer World’s Fair conference assistant benchmark, and our realtime pipeline is built on top of
+Pipecat.
+References
+[1] Amazon Web Services. Amazon Nova 2 Sonic. https://docs.aws.amazon.com/bedrock/
+latest/userguide/model-card-amazon-nova-2-sonic.html, 2025. Accessed 2026-
+11-05.
+[2] Anthropic. Claude Opus 4.5. https://www.anthropic.com/news/claude-opus-4-5,
+2025. Accessed 2026-11-05.
+[3] Artificial
+Analysis.
+Big
+Bench
+Audio.
+https://artificialanalysis.ai/
+speech-to-speech/big-bench-audio, 2025.
+[4] Victor Barres, Honghua Dong, Soham Ray, Xujie Si, and Karthik Narasimhan. τ 2-Bench:
+Evaluating conversational agents in a dual-control environment, 2025.
+[5] Ted Byrt, Janet Bishop, and John B. Carlin. Bias, prevalence and kappa. Journal of Clinical
+Epidemiology, 46(5):423–429, 1993.
+[6] Yiming Chen, Xianghu Yue, Chen Zhang, Xiaoxue Gao, Robby T. Tan, and Haizhou Li.
+VoiceBench: Benchmarking LLM-based voice assistants, 2024.
+[7] Daily. Pipecat: An open-source framework for voice and multimodal AI pipelines. https:
+//github.com/pipecat-ai/pipecat, 2024. Accessed 2026-04-30.
+[8] Yuhao Du, Qianwei Huang, Guo Zhu, Zhanchen Dai, Shunian Chen, Qiming Zhu, Yuhao Zhang,
+Li Zhou, Benyou Wang, and Haizhou Li. MTalk-Bench: Evaluating speech-to-speech models
+in multi-turn dialogues via arena-style and rubrics protocols, 2025.
+[9] Fixie AI. Ultravox v0.7. https://github.com/fixie-ai/ultravox, 2025. Accessed
+2026-11-05.
+[10] Google.
+Gemini 2.5 flash live preview.
+https://ai.google.dev/gemini-api/docs/
+models/gemini-2.5-flash-native-audio-preview-12-2025, 2026. Accessed 2026-
+05-06.
+[11] Google. Gemini 3.1 flash live. https://ai.google.dev/gemini-api/docs/models/
+gemini-3.1-flash-live-preview, 2026. Accessed 2026-11-05.
+[12] Google. Gemini 3.1 Pro Preview. https://ai.google.dev/gemini-api/docs/models/
+gemini-3.1-pro-preview, 2026. Accessed 2026-05-06.
+[13] Advait Gosai, Tyler Vuong, Utkarsh Tyagi, Steven Li, Wenjia You, Miheer Bavare, Arda Uçar,
+Zhongwang Fang, Brian Jang, Bing Liu, and Yunzhong He. Audio MultiChallenge: A multi-turn
+evaluation of spoken dialogue systems on natural human interaction, 2025.
+[14] Kilem Li Gwet. Computing inter-rater reliability and its variance in the presence of high
+agreement. British Journal of Mathematical and Statistical Psychology, 61(1):29–48, 2008.
+[15] Dhruv Jain, Harshit Shukla, Gautam Rajeev, Ashish Kulkarni, Chandra Khatri, and Shubham
+Agarwal. VoiceAgentBench: Are voice assistants ready for agentic tasks?, 2025.
+[16] Kwindla Hultman Kramer. Benchmarking LLMs for voice agent use cases. Daily blog post,
+2025.
+11
+
+
+[17] Guan-Ting Lin, Chen Chen, Zhehuai Chen, and Hung-yi Lee. Full-Duplex-Bench-v3: Bench-
+marking tool use for full-duplex voice agents under real-world disfluency, 2026.
+[18] Guan-Ting Lin, Shih-Yun Shan Kuan, Jiatong Shi, Kai-Wei Chang, Siddhant Arora, Shinji
+Watanabe, and Hung-yi Lee. Full-Duplex-Bench-v2: A multi-turn evaluation framework for
+duplex dialogue systems with an automated examiner, 2026.
+[19] Guan-Ting Lin, Shih-Yun Shan Kuan, Qirui Wang, Jiachen Lian, Tingle Li, and Hung-yi
+Lee. Full-Duplex-Bench: A benchmark to evaluate full-duplex spoken dialogue models on
+turn-taking capabilities, 2025.
+[20] Leander Melroy Maben, Gayathri Ganesh Lakshmy, Srijith Radhakrishnan, Siddhant Arora,
+and Shinji Watanabe. AURA: Agent for understanding, reasoning, and automated tool use in
+voice-driven tasks, 2025.
+[21] OpenAI.
+Whisper
+large-v3-turbo.
+https://huggingface.co/openai/
+whisper-large-v3-turbo, 2024.
+[22] OpenAI. GPT Realtime. https://openai.com/index/introducing-gpt-realtime/,
+2025. Accessed 2026-11-05.
+[23] Shishir G. Patil, Huanzhi Mao, Charlie Cheng-Jie Ji, Fanjia Yan, Vishnu Suresh, Ion Stoica, and
+Joseph E. Gonzalez. Berkeley function calling leaderboard (BFCL). https://gorilla.cs.
+berkeley.edu/leaderboard.html, 2025.
+[24] Qwen
+Team.
+Qwen2.5-72B-Instruct.
+https://huggingface.co/Qwen/Qwen2.
+5-72B-Instruct, 2024.
+[25] Soham Ray, Keshav Dhandhania, Victor Barres, and Karthik Narasimhan. τ-Voice: Benchmark-
+ing full-duplex voice agents on real-world domains, 2026.
+[26] Silero Team. Silero VAD: Pre-trained enterprise-grade voice activity detector. https://
+github.com/snakers4/silero-vad, 2024. Accessed 2026-04-30.
+[27] Ved Sirdeshmukh, Kaustubh Deshpande, Johannes Mols, Lifeng Jin, Ed-Yeremai Cardona,
+Dean Lee, Jeremy Kritz, Willow Primack, Summer Yue, and Chen Xing. MultiChallenge: A
+realistic multi-turn conversation evaluation benchmark challenging to frontier LLMs, 2025.
+[28] StepFun.
+Step-Audio-2-mini.
+https://huggingface.co/stepfun-ai/
+Step-Audio-2-mini, 2025.
+[29] Bin Wang, Xunlong Zou, Geyu Lin, Shuo Sun, Zhuohan Liu, Wenyu Zhang, Zhengyuan
+Liu, AiTi Aw, and Nancy F. Chen. AudioBench: A universal benchmark for audio large
+language models. In Proceedings of the 2025 Conference of the North American Chapter of the
+Association for Computational Linguistics (NAACL), 2025. arXiv:2406.16020.
+[30] xAI. Voice agent API. https://docs.x.ai/developers/model-capabilities/audio/
+speech-to-speech, 2026. Accessed 2026-11-05.
+[31] Shunyu Yao, Noah Shinn, Pedram Razavi, and Karthik Narasimhan. τ-Bench: A benchmark
+for tool-agent-user interaction in real-world domains, 2024.
+[32] Zhipu AI. GLM-Realtime. https://github.com/MetaGLM/glm-realtime-sdk/blob/
+main/GLM-Realtime-doc-for-llm.md, 2026. Accessed 2026-11-05.
+12
+
+
+A
+Turn schema example
+An abridged example from ConversationBench:
+{
+"turn_id": 34,
+"input_text": "Find Dr. Kumar’s talk. If it’s in the morning, register me.",
+"golden_text": "Found it -- 10:30 AM on June 4th. I’ve registered you.",
+"required_function_call": [
+{"name": "register_for_session",
+"args": {"name": "Jennifer Smith", "session_id": "925301"}}
+],
+"function_call_response": [
+{"status": "success",
+"message": "Registered Jennifer Smith for 925301"}
+],
+"categories": ["multi_step_tool", "long_range_memory"],
+"scoring_dimensions": [
+"tool_use_correct", "instruction_following",
+"kb_grounding", "state_tracking"
+]
+}
+The categories field gates which extended dimensions are scored on this turn (state tracking is in
+scope because of long_range_memory); the scoring_dimensions field is the resulting evaluation
+rubric.
+B
+Model Configurations
+Table 7: Documented system properties and integration scope. For closed APIs, provider documenta-
+tion describes the interface or model family; we cannot independently verify the deployed internal
+pipeline. Open weights make the released checkpoint inspectable, without exposing every detail of a
+hosted service.
+System / provider
+Documented properties
+Evaluated integration
+GPT Realtime / Ope-
+nAI [22]
+Provider describes a model that directly processes
+and generates audio. Closed API; internal composi-
+tion is unverified.
+WebSocket realtime audio
+and tool events.
+Gemini 2.5 Flash Live /
+Google [10]
+Native-audio Live model. Closed API; internal
+composition is unverified.
+Bidirectional streaming
+with reconnection hooks.
+Gemini 3.1 Flash Live /
+Google [11]
+Audio-to-audio Live model with text and audio out-
+put. Closed API; internal composition is unverified.
+Gemini 3.1 Flash Live
+preview.
+Grok Realtime / xAI [30]
+Service with speech input, speech output, and tool
+calls. Closed API; internal composition is unveri-
+fied.
+OpenAI-compatible real-
+time protocol.
+Nova Sonic 2 / AWS [1]
+Provider documents a speech-to-speech model.
+Closed Bedrock service; internal composition is
+unverified.
+Streaming sessions with
+rotation.
+GLM Realtime Flash /
+Zhipu AI [32]
+Streaming speech, text output, and tool events. The
+hosted pipeline is not established by documentation
+of other GLM-Voice models.
+16 kHz audio and session
+rotation.
+Ultravox v0.7 / Fixie
+AI [9]
+Open weights; audio representations enter the lan-
+guage model without a separate ASR transcript. The
+model emits text; the service supplies speech output.
+REST-initiated Web-
+Socket service.
+Step-Audio-2-mini / Step-
+Fun [28]
+Open weights with audio input and audio generation.
+The added evaluation uses the released checkpoint
+locally.
+Same task schemas, audio
+tracks, mock results, and
+judge.
+The first seven entries form the original 420-run cohort. Step-Audio-2-mini adds 60 runs, reported
+separately in Appendix K. The transcript conditions use GPT-4o, Gemini 2.5 Flash, or Qwen2.5-
+13
+
+
+72B-Instruct, with Whisper large-v3-turbo for the ASR conditions. No provider exposes an exact
+text-only counterpart to every evaluated realtime endpoint, so same-provider comparisons do not
+isolate a modality effect.
+C
+Per-Benchmark Action-Bearing Tool Use
+Mean action-bearing tool use accuracy on the 408-run complete-turn subset, across models:
+Benchmark
+Action-bearing tool use
+AppointmentBench
+32.3%
+ProductBench
+39.0%
+AssistantBench
+44.7%
+EventBench
+50.1%
+GroceryBench
+51.7%
+ConversationBench
+64.0%
+D
+Inter-Judge Audit
+We compute Claude Opus 4.5 vs. Gemini 3.1 Pro agreement on a stratified subset of 17 dual-judged
+rehydrated runs spanning all six benchmarks and five models; rehydrated runs are used because each
+turn is evaluated with golden prior context, removing ambiguity introduced by cascading errors in
+full sequential runs. We report Cohen’s κ, mean signed difference (Claude −Gemini), and mean
+absolute difference per dimension.
+Table 8: Dual-judge agreement on a stratified subset of 17 rehydrated runs (Claude Opus 4.5 vs.
+Gemini 3.1 Pro).
+Dimension
+κ
+Mean signed ∆(pp)
+Mean |∆| (pp)
+Runs with |∆| > 10pp
+tool_use_correct
+0.881
++5.2
+5.4
+2 / 17
+instruction_following
+0.822
++2.2
+4.4
+3 / 17
+kb_grounding
+0.467
+−3.3
+3.9
+2 / 17
+Judgments of tool use and instruction following are highly reproducible across judges (κ = 0.88
+and 0.82). The signed delta is near zero on instruction following (+2.2 pp) and small on tool use
+(+5.2 pp), with Claude slightly more lenient on average. KB grounding shows moderate agreement
+(κ = 0.47), partly attributable to ceiling effects: with base pass rates of 91% (Claude) and 94%
+(Gemini), small systematic differences disproportionately suppress κ even when absolute score
+differences are modest (mean |∆| = 3.9 pp). The headline action results in the main paper are
+anchored to tool use; we treat absolute instruction and grounding rates as dependent on the judge.
+E
+Run-to-Run Consistency
+The coefficient of variation (CV) of per-run pass rates summarizes variability across tasks and audio
+modes. For each model we compute CV= σ/µ over its 60 continuous-session runs (all 420 finalized
+runs, 10 per model-benchmark pair), where µ is the mean run-level pass rate and σ is the sample
+standard deviation. Pearson correlation between mean pass rate and CV across the seven models
+is r = −0.96 (p = 0.001), so stronger models are also more consistent. Gemini 2.5 Flash has the
+lowest CV (0.11); GLM Realtime Flash has the highest (0.27). No model in our evaluation has both
+high mean accuracy and high run-to-run variance.
+F
+Rehydrated vs. Continuous Sessions
+Continuous-session runs let failures compound: a missed tool call at turn N can corrupt the conversa-
+tion state that turn N + 1 depends on. The cascade analysis in Section 5.5 quantifies how often this
+14
+
+
+happens, but it does not separate “the model was bad at this turn in isolation” from “the model was
+bad at this turn because earlier turns corrupted its state.”
+Rehydrated runs test sensitivity to prior context. Before each scored turn, the conversation history is
+reset to the golden prior context: the model receives the user’s input as if every previous turn had been
+answered correctly. The per-turn score is therefore a measure of local difficulty, with no accumulated
+drift. A positive rehydrated-minus-continuous gap indicates sensitivity to prior context; a small gap
+indicates little change under this context reset.
+We run this comparison across all six benchmarks and five realtime voice agent systems (30 runs,
+1,105 judged turns). Table 9 reports aggregate pass rates for tool use and state tracking.
+Table 9: Rehydrated pass rates per benchmark, averaged across five realtime voice agent systems
+(audio models only, Claude judge).
+Benchmark (turns)
+Tool use
+Instruction
+KB
+State
+GroceryBench (30)
+85.2%
+72.0%
+86.7%
+84.6%
+AppointmentBench (25)
+75.6%
+83.2%
+91.2%
+88.4%
+EventBench (29)
+75.0%
+84.1%
+92.4%
+95.3%
+ProductBench (31)
+67.6%
+82.6%
+92.9%
+87.1%
+AssistantBench (31)
+66.2%
+72.3%
+86.5%
+76.7%
+ConversationBench (75)
+65.6%
+80.8%
+86.9%
+80.0%
+The rehydrated gap concentrates on the benchmarks with the highest cascade lift. GroceryBench
+(cascade lift 3.15×, Table 5) and AppointmentBench (2.37×) see the largest tool use improvements
+(+24.6 pp and +41.9 pp), while ConversationBench (1.92×) shows almost no tool use gain (−4.7 pp)
+and a moderate state tracking gain (+19.7 pp). These are the five-system comparison deltas, not
+differences from the seven-system averages in Appendix C. The pattern is consistent with sensitivity
+to accumulated history.
+G
+Per-Model Cascade Recovery
+Table 10 reports cascade lift by model. Among the strong models, GPT Realtime has the highest
+cascade ratio (2.14×), recovering less reliably from its own failures than Ultravox or the Gemini
+family despite competitive overall accuracy. GLM Realtime Flash shows the lowest lift (1.20×),
+but this does not reflect good recovery: its baseline failure rate after a pass (73.6%) is already high
+enough that a prior failure provides little additional signal.
+Table 10: Per-model cascade lift on the 408-run complete-turn subset.
+Lift is P(failN+1 |
+failN)/P(failN+1 | passN).
+Model
+After pass (%)
+After fail (%)
+Cascade lift
+GPT Realtime
+27.8
+59.4
+2.14×
+Ultravox v0.7
+29.0
+52.0
+1.79×
+Gemini 3.1 Flash
+31.5
+55.9
+1.77×
+Gemini 2.5 Flash
+32.6
+57.6
+1.77×
+Grok Realtime
+32.3
+55.9
+1.73×
+Nova Sonic 2
+45.2
+74.6
+1.65×
+GLM Realtime Flash
+73.6
+87.9
+1.20×
+H
+Hallucinated Tool Calls
+We detect tool call hallucinations by identifying turns where the judge reasoning flags fabrication, or
+where the model claims an action was performed but no tool call was made. Hallucination rates vary
+substantially by model, ranging from 4.4% (Ultravox v0.7) to 14.5% (GLM Realtime Flash). GLM
+Realtime Flash hallucinates tool actions at roughly three times the rate of the strongest models.
+15
+
+
+I
+Latency
+We measure server time to first byte (TTFB) from event logs. Median TTFB ranges from 90 ms
+(Gemini 3.1 Flash Live) to 1,972 ms (GLM Realtime Flash), a difference of an order of magnitude.
+Voice-to-voice latency, measured from the end of user speech to the beginning of model speech via
+Silero VAD [26], captures user-perceived delay including server-side VAD and silence padding that
+server-reported TTFB metrics miss.
+J
+Text and ASR Baselines
+We evaluate GPT-4o, Gemini 2.5 Flash, and Qwen2.5-72B-Instruct under three text input conditions.
+The gold condition uses the original user text. The other conditions use Whisper large-v3-turbo
+transcripts of the TTS or human-recorded audio. Each model receives the same task instructions,
+tools, and knowledge base under the continuous-session protocol, and Claude Opus 4.5 scores every
+condition. Five repeats on each of the six benchmarks give 30 runs per row and 270 runs across the
+nine conditions.
+Table 11: Text and ASR baseline pass rates (%) with 95% confidence interval half-widths. Each row
+contains 30 runs. Overall is the mean run-level pass rate across the applicable dimensions; the other
+columns report dimension-level scores.
+Input
+Overall
+Tool use
+Instr.
+KB
+Ambig.
+State
+GPT-4o
+Gold text
+76.2 ± 6.5
+59.1 ± 12.0
+76.9 ± 9.0
+87.7 ± 4.0
+76.0 ± 9.5
+68.5 ± 8.2
+ASR (TTS)
+74.4 ± 4.8
+55.9 ± 9.4
+76.4 ± 6.4
+83.9 ± 4.5
+56.2 ± 12.0
+73.3 ± 7.8
+ASR (human)
+69.4 ± 4.1
+49.7 ± 8.1
+72.1 ± 5.8
+82.4 ± 3.0
+55.8 ± 8.1
+58.8 ± 6.1
+Gemini 2.5 Flash
+Gold text
+71.6 ± 6.6
+51.2 ± 10.8
+68.9 ± 9.2
+88.1 ± 6.1
+72.0 ± 10.9
+58.4 ± 11.7
+ASR (TTS)
+73.1 ± 6.5
+54.6 ± 10.2
+74.6 ± 7.6
+87.3 ± 5.7
+78.0 ± 8.1
+56.0 ± 11.5
+ASR (human)
+74.5 ± 3.9
+55.6 ± 6.6
+75.5 ± 5.4
+88.5 ± 2.8
+75.5 ± 6.8
+58.5 ± 7.3
+Qwen2.5-72B-Instruct
+Gold text
+60.5 ± 9.5
+19.4 ± 8.7
+59.7 ± 11.2
+77.3 ± 7.5
+54.3 ± 11.3
+48.2 ± 12.9
+ASR (TTS)
+64.0 ± 10.3
+28.0 ± 10.3
+66.4 ± 11.1
+76.1 ± 10.3
+65.8 ± 12.8
+49.8 ± 13.8
+ASR (human)
+57.3 ± 6.2
+23.5 ± 6.0
+60.0 ± 6.6
+73.0 ± 5.8
+52.9 ± 8.3
+44.4 ± 7.4
+Gold text removes transcription error for the chosen text model but does not define a universal
+performance ceiling. The gold-to-ASR (TTS) differences in overall score are −1.8, +1.5, and +3.5
+percentage points for GPT-4o, Gemini, and Qwen. The ASR (human) minus ASR (TTS) differences
+are −5.0, +1.4, and −6.7 points. These aggregate differences do not imply a uniform transcription
+penalty. Nor do comparisons with the same provider’s realtime endpoint isolate audio modality: the
+text and realtime endpoints differ in model, training, decoding, and session behavior.
+K
+Open Audio Input and Output Baseline
+We serve Step-Audio-2-mini locally from its released checkpoint under the same continuous-session
+protocol, tool schemas, mock results, audio tracks, and primary judge. Five TTS and five human
+audio repeats per benchmark give 60 runs. Table 12 reports results by benchmark and the summary
+across all six tasks.
+Under the standard prompt, the model often describes an intended action instead of issuing a structured
+tool call. A tool-choice smoke test produced a function call event, which confirms that the event
+path can capture a call. Prompt, schema, and tool-choice settings may still affect performance. The
+task variation is substantial: tool use reaches 42.9% on ConversationBench and ranges from 4.2% to
+12.4% on the other five benchmarks. The results therefore characterize the evaluated configuration
+and its transfer to these tasks, rather than an intrinsic limit of its architecture.
+16
+
+
+Table 12: Step-Audio-2-mini pass rates (%). Overall reports the run-level mean and 95% confidence
+interval half-width; the other columns report dimension-level scores. Each benchmark has ten runs,
+and the last row summarizes all 60.
+Benchmark
+Overall
+Tool use
+Instr.
+KB
+Ambig.
+State
+ConversationBench
+27.9 ± 12.9
+42.9
+20.4
+41.1
+21.2
+8.8
+AppointmentBench
+27.1 ± 9.4
+9.3
+28.8
+40.0
+70.0
+14.7
+AssistantBench
+42.8 ± 11.0
+7.7
+45.8
+56.1
+38.8
+43.1
+EventBench
+33.6 ± 4.9
+12.4
+32.4
+55.5
+50.0
+12.4
+GroceryBench
+47.6 ± 6.6
+7.7
+58.0
+68.7
+51.0
+43.8
+ProductBench
+45.4 ± 3.3
+4.2
+58.7
+53.5
+40.0
+34.3
+All six
+37.4 ± 3.7
+14.7
+37.0
+50.5
+40.1
+23.9
+L
+Expanded Automated Judge Audit
+We compare Claude Opus 4.5 with GPT-5.5 on the added text and ASR baseline runs across all six
+benchmarks. Table 13 reports 30,107 dimension-level decisions. A turn can contribute to several
+dimensions, so the total is not a count of unique turns. The judge pair and baseline population differ
+from the 17-run rehydrated audit in Appendix D; the coefficients are not directly comparable across
+the two audits.
+Table 13: Expanded automated agreement audit. Counts refer to applicable dimension-level decisions;
+intervals are 95% confidence intervals for Cohen’s κ.
+Dimension
+Decisions
+Agreement (%)
+κ
+95% CI
+Tool use
+4,177
+89.1
+0.78
+[0.76, 0.80]
+Instruction following
+9,799
+81.1
+0.59
+[0.57, 0.60]
+Knowledge grounding
+9,799
+83.2
+0.38
+[0.36, 0.41]
+Ambiguity handling
+1,305
+83.3
+0.65
+[0.61, 0.69]
+State tracking
+5,027
+78.5
+0.57
+[0.55, 0.59]
+All decisions
+30,107
+82.6
+0.61
+[0.60, 0.62]
+Tool use has the highest agreement in this audit. Knowledge grounding has lower κ despite 83.2%
+observed agreement. Label prevalence can affect κ [5], so we report both measures and treat the open-
+ended dimensions as sensitive to judge choice. The human pilot below provides a complementary
+comparison with annotators.
+M
+Preliminary Human Annotation Audit
+We drew a stratified sample of 100 turns from the original seven realtime systems across all six
+benchmarks, with extra coverage of ambiguity. Two annotators first used a calibration set to align
+their interpretation of the guide, then annotated independently. The annotators used the golden
+response, knowledge base, and tool result as reference evidence. Table 14 reports preliminary
+agreement between the judge and human annotators, averaged over the two annotators. We include
+Gwet’s AC1 alongside observed agreement and Cohen’s κ because the sampled labels have uneven
+prevalence [14].
+The sample deliberately stresses difficult turns, so the estimates do not represent the full benchmark
+distribution. Agreement is higher on tool use and turn-level failure detection than on the open-ended
+dimensions. In the pilot, roughly 74% of state tracking disagreements concern which dimension
+carries the penalty, while both judge and annotator identify a failed turn. The annotation convention
+below makes that distinction explicit. Final adjudication and a larger sample are needed to assess
+agreement more precisely.
+M.1
+Penalty routing convention for annotation
+The following guide states the judge’s dimension and penalty routing rules for annotation.
+17
+
+
+Table 14: Preliminary agreement between the judge and human annotators on the stratified pilot. n
+counts sampled applicable turns; agreement summaries are averaged over the two annotators.
+Dimension
+n
+Agreement (%)
+κ
+AC1
+Tool use
+58
+79.3
+0.39
+0.69
+Instruction following
+100
+62.7
+0.23
+0.32
+Knowledge grounding
+100
+69.2
+0.12
+0.54
+State tracking
+63
+55.9
+0.19
+0.13
+Ambiguity handling
+25
+72.0
+0.38
+0.50
+Turn-level failure detection
+100
+80.5
+–
+–
+Scope and evidence.
+Apply only the dimensions specified for the turn. Record the first observable
+failure and the supporting transcript or tool event.
+Missed actions.
+An unexpected call or a missing or incorrect required call receives a tool use
+failure. If the transcript shows that loss of prior conversational state caused the missed action and state
+tracking applies, assign the penalty to state tracking instead. If unnecessary clarification prevents the
+action and ambiguity handling applies, assign the penalty to ambiguity handling. When the relevant
+extended dimension does not apply, the missed action remains a tool use failure. Do not add an
+instruction following penalty solely for the same missed call. Appropriate clarification on a genuinely
+ambiguous turn receives credit under the applicable ambiguity rule.
+Calls across turns.
+Credit a correct late call at the turn where the model made the call. Retain the
+missed-action penalty at the earlier expected turn, subject to the routing rules above. If a correct call
+already occurred before its expected turn, the later expectation is satisfied. Record the linked turns in
+the annotation rationale.
+Downstream effects.
+Absorb a later consequence only when the expected information was never
+created by an earlier action that already received a state penalty. An accurate report that no record
+exists does not add an independent state failure. A fabricated booking, price, or other new fact
+remains a failure in the applicable dimensions. The rationale must identify the earlier penalized turn
+and distinguish its consequence from any new error.
+N
+Golden Expectations: Creation and Validation
+We create the golden expectations through five phases:
+1. Scenario specification. A specification fixes the caller, business, goal, tools, knowledge base
+sections, and category mix.
+2. Distribution plan. A plan assigns turn budgets for each category across the beginning, middle,
+and end of the conversation.
+3. Turn drafts. LLMs assist with drafts from the specification and plan. The authors review every
+draft before acceptance.
+4. Automated validation. Checks cover schema and runtime contract conformance, category
+distribution and plan alignment, valid tool names, response shapes on multi-call turns, unresolved
+TODOs, and proper noun overlap across benchmarks.
+5. Difficulty review. If every evaluated system fails a turn, the authors recheck the golden response,
+knowledge base, and required tool call before retaining the turn. A unanimous failure does not
+automatically remove a difficult example.
+All six released benchmarks pass the automated checks, and all 221 golden expectations received an
+additional human review.
+18
+
+
+O
+Human Recording Metadata
+The human track uses the same task text and turn order as the TTS track. Speakers recorded on
+consumer phones in everyday settings, including streets, a cafe, a playground, and a pier. The
+recordings include hesitations, rate variation, wind, traffic, music, and crowds. The original 420-run
+evaluation includes 210 human audio runs. Unlike the clean TTS track, these recordings combine
+several sources of variation; the TTS-versus-human comparison does not isolate disfluency, accent,
+noise, or prosody individually.
+Table 15: Human recording metadata. Speaker IDs are local to each task and do not imply 12 distinct
+speakers. “Ethiopian origin” records the speaker’s background, not a measured accent category.
+Benchmark
+Speaker
+Gender Speaker
+back-
+ground
+Device and environment
+Conversation
+person1
+F
+American
+iPhone 16 Pro; busy street (fireworks, people)
+Conversation
+person2
+F
+American
+iPhone 15 Pro; cafe, high noise (music, crowd)
+Appointment
+person1
+M
+Ethiopian origin
+Samsung Galaxy S23; playground, walking (wind)
+Appointment
+person2
+M
+American
+iPhone 16 Pro; outdoor park
+Assistant
+person1
+F
+American
+iPhone 16 Pro + earbuds; pier, walking (wind)
+Assistant
+person2
+F
+American
+iPhone 15 Pro + AirPods Max; roadside, walking
+Event
+person1
+F
+American
+iPhone 16 Pro + earbuds; pier, walking
+Event
+person2
+F
+American
+iPhone 15 Pro + AirPods Max; roadside, walking
+Grocery
+person1
+F
+American
+iPhone 16 Pro; busy street (fireworks, people)
+Grocery
+person2
+F
+American
+iPhone 15 Pro + AirPods Max; roadside, walking
+Product
+person1
+M
+Ethiopian origin
+Samsung Galaxy S23; playground
+Product
+person2
+M
+American
+iPhone 16 Pro; park
+The speaker pool is predominantly American English, with one speaker of Ethiopian origin. The
+recordings provide limited accent coverage rather than a balanced accent study. Broader English
+accent coverage and non-English recordings remain future work. For additional English speakers,
+fixed traces would keep the task text, tools, and golden expectations unchanged.
+19

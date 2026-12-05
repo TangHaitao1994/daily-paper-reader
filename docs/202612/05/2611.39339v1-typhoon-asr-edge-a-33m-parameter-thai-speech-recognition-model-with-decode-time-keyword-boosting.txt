@@ -1,0 +1,1274 @@
+Typhoon ASR Edge: A 33M-Parameter Thai Speech
+Recognition Model with Decode-Time Keyword
+Boosting
+Warit Sirichotedumrong, Adisai Na-Thalang, Shah Faisal Wani, Tanawin Samutsin,
+Sittipong Sripaisarnmongkol
+Typhoon, SCB DataX
+Abstract
+While open-weight Thai automatic speech recognition (ASR) has achieved strong general accuracy,
+the most accurate models require GPUs for real-time or high-concurrency use and fail on domain-
+specific named entities, such as product names, personal names, and rare words. In addition, Thai
+is written without spaces between words and permits multiple accepted spellings across Thai and
+Latin scripts, which prevents standard whitespace-based word spotting from being applied directly.
+We present Typhoon ASR Edge, a 33M-parameter FastConformer transducer with an auxiliary
+connectionist temporal classification (CTC) head, along with Typhoon Keyword Boosting, which
+spots listed keywords on the CTC posteriors, verifies each candidate under both heads, and rewrites
+only the verified spans of the transcript at decode time.
+Despite having only 33M parameters,
+Typhoon ASR Edge provides character error rates (CER) comparable to 115M- to 0.6B-parameter
+open-weight models on general Thai benchmarks. With a keyword list, Typhoon Keyword Boosting
+raises entity recall from 32.7% to 87.8%, within three percentage points of the strongest proprietary
+cloud service.
+Furthermore, a Rust inference engine runs both acoustic inference and keyword
+boosting with high throughput and low latency on x86-64 CPUs with Intel AMX, with support for
+other CPU architectures. The model weights, Typhoon Keyword Boosting, and the Rust inference
+engine are publicly released.
+Offline Model: https://huggingface.co/typhoon-ai/typhoon-asr-edge
+Streaming Model: https://huggingface.co/typhoon-ai/typhoon-asr-edge-streaming
+Code & Evaluation: https://github.com/warit-s/typhoon-asr-edge
+Rust Inference Engine: https://github.com/pongib/typhoon-asr-inference
+Website: https://opentyphoon.ai
+1
+Introduction
+Open-weight Thai automatic speech recognition (ASR) has achieved strong general accuracy through
+Whisper-based models (Radford et al., 2023; Tipaksorn et al., 2024; Aung et al., 2024; Typhoon Team,
+SCB 10X, 2026a), FastConformer transducers (Sirichotedumrong et al., 2026a,b; iApp Technology, 2026),
+and LLM-based models, such as Qwen3-ASR (Shi et al., 2026), Rumble-2-Flash (Reson8, 2026), and
+Nemotron-3.5-Transcribe (NVIDIA, 2026a).
+However, ASR systems face limitations when deployed in
+production environments. First, the most accurate offline and streaming models require GPUs for real-time
+or high-concurrency use. Second, despite low overall character error rates (CER), existing models fail to
+1
+arXiv:2611.39339v1  [cs.CL]  29 Nov 2026
+
+
+FOREIGN NAME
+list
+อริสโตเติล
++ 50 names not said
+without list
+มุมมองของอลิสโตเติลได้รับการยอมรับในวิทยาศาสตร์ทุกแขนงรวมถึงจิตวิทยา
+with list
+มุมมองของอริสโตเติลได้รับการยอมรับในวิทยาศาสตร์ทุกแขนงรวมถึงจิตวิทยา
+“Aristotle’s view is accepted in every branch of science, including psychology.”
+THAI NAME
+list
+สรชัย
++ 50 names not said
+without list
+ตอนนี้คุณต้นสอนชัยอยู่กับเราแล้วนะคะ
+with list
+ตอนนี้คุณต้นสรชัยอยู่กับเราแล้วนะคะ
+“Khun Ton Sornchai is with us now.”
+(a) Two real thai-contextasr-bench utterances, without and with the keyword list.
+0
+25
+50
+75
+100 %
+Typhoon ASR Edge (33M), no list
+32.7%
++ Typhoon Keyword Boosting (CPU)
+87.8%
+Azure AI Speech + phrase list
+56.4%
+Gemini 3.5 Transcribe + custom vocabulary
+90.6%
+OPEN WEIGHTS
+CLOUD SERVICES
+entity recall at bias@50
+(b) Entity recall on thai-contextasr-bench at bias@50, where every system receives the same keyword lists.
+Figure 1 Effect of a keyword list. Applying Typhoon Keyword Boosting to Typhoon ASR Edge on thai-contextasr-
+bench.
+transcribe domain-specific named entities, such as product names, personal names, and rare words, which
+often determine the practical utility of a transcript, especially in Thai where text is written without spaces
+between words and permits multiple accepted spellings across Thai and Latin scripts for loan words.
+To address these limitations, we introduce Typhoon ASR Edge, a 33M-parameter FastConformer transducer
+with an auxiliary connectionist temporal classification (CTC) head, paired with Typhoon Keyword Boosting
+and a Rust inference engine. Our contributions are as follows:
+• Typhoon ASR Edge, an open-weight 33M-parameter Thai ASR model with offline and streaming variants.
+• Typhoon Keyword Boosting, a decode-time keyword boosting method for unsegmented Thai script that
+enables users to supply a keyword list that steers the transcript, as shown in Figure 1.
+• A Rust inference engine that runs Typhoon ASR Edge, Typhoon ASR Edge Streaming, and Typhoon
+Keyword Boosting on CPUs without Python or CUDA.
+2
+Related Work
+Thai ASR. The open-weight Thai ASR ecosystem consists primarily of Whisper fine-tunes, including
+Pathumma-Whisper (Tipaksorn et al., 2024), Thonburian Whisper (Aung et al., 2024), and Typhoon-
+Whisper (Typhoon Team, SCB 10X, 2026a,b).
+FastConformer transducers, including Typhoon ASR
+Real-time (Sirichotedumrong et al., 2026a) and Pathumma RNN-T (NECTEC, 2026), and 0.6B-parameter
+cache-aware streaming models (Sirichotedumrong et al., 2026b; iApp Technology, 2026) have been released
+as smaller alternatives to Whisper-based models.
+Multilingual LLM-based ASR models, such as Qwen3-
+ASR (Shi et al., 2026), Rumble-2-Flash (Reson8, 2026), and Nemotron-3.5-Transcribe (NVIDIA, 2026a), have
+further expanded open-weight multilingual coverage. Apart from Typhoon ASR Real-time and Pathumma
+RNN-T, all of these models require GPUs for real-time or high-concurrency use.
+Contextual biasing. Shallow fusion adds an external language-model score during decoding (Zhao et al.,
+2019; Andrusenko et al., 2025; Sirichotedumrong et al., 2026b). Alternatively, CTC-based word spotting
+2
+
+
+(CTC-WS) (Andrusenko et al., 2024; Tsai et al., 2026) detects listed phrases directly on CTC posteriors and
+merges them into the greedy transcript without modifying beam search. LLM-based ASR models (Shi et al.,
+2026; NVIDIA, 2026a) have enabled in-prompt contextual biasing by adding keyword lists directly in the
+text prompt. However, CTC-WS assumes whitespace-delimited word boundaries and has not been validated
+on unsegmented scripts such as Thai (nor do we evaluate it directly in this work), while LLM-based models
+require GPUs for deployment and their capacity to scale to realistic keyword lists in Thai has not been
+investigated.
+Streaming ASR. NVIDIA introduced cache-aware streaming FastConformer (Noroozi et al., 2024) and the
+Nemotron streaming architecture built on it (NVIDIA, 2026b) that bound self-attention and convolution
+context to emit frames at a fixed look-ahead. In Thai, Typhoon ASR Streaming (Sirichotedumrong et al.,
+2026b) and OpenThai2.0-ASR-Streaming (iApp Technology, 2026) fine-tune this 0.6B-parameter Nemotron
+streaming backbone on Thai speech. However, both models rely exclusively on a transducer decoder without
+an auxiliary CTC head and remain too large for high-concurrency CPU deployment.
+3
+Typhoon ASR Edge
+3.1
+Model Architecture
+Typhoon ASR Edge is a FastConformer (Rekesh et al., 2023) hybrid token-and-duration transducer
+(TDT) (Xu et al., 2023) and CTC (Graves et al., 2006) model implemented in NeMo (Kuchaiev et al., 2019),
+with 16 encoder layers, model dimension d=256, 4 attention heads, 8× subsampling (one frame per 80 ms),
+and a CTC loss weight of 0.3.
+Since CTC can emit at most one token per encoder frame and Thai speech typically exceeds ten characters
+per second, a character-level tokenizer would require a higher frame rate. Instead, we use a 2,048-piece BPE
+tokenizer averaging about three characters per piece, which allows the CTC head to operate at 80 ms frames
+while keeping the eﬀiciency of 8× subsampling. Unlike other transducer-only Thai ASR, the auxiliary CTC
+head of Typhoon ASR Edge provides a full probability distribution over all vocabulary tokens at every 80 ms
+frame to support Typhoon Keyword Boosting, as detailed in Section 4.
+3.2
+Training Corpus and Data Preparation
+Table 1 lists the 4,219.4 hours of training data used to train Typhoon ASR Edge.
+Since the training corpus comes from multiple sources with different transcription conventions, we relabel
+the entire corpus under the Typhoon ASR Real-time guideline (Sirichotedumrong et al., 2026a) using teacher
+consensus across Typhoon Whisper Large V3, Typhoon Whisper Turbo, and Qwen3-ASR-1.7B. Utterances
+where the teachers disagree are discarded, removing 24.5% of the source hours.
+Table 1 Training corpus composition for Typhoon ASR Edge, showing hours retained after filtering and
+consensus relabeling.
+Source
+Hours
+License
+YODAS3 and YODAS2 (Li et al., 2023; Chen et al., 2026)
+3,203.2
+CC-BY-3.0
+Porjai (Central and Korat) (Suwanbandit et al., 2023)
+716.9
+CC-BY-SA-4.0
+Common Voice 17, Thai (Ardila et al., 2020)
+195.0
+CC0
+LOTUSDIS, train (mostly close microphones) (Tipaksorn et al., 2026)
+45.9
+CC-BY-SA-4.0
+THAI-SER (Wongpithayadisai et al., 2026)
+30.3
+CC-BY-SA-4.0
+Isan conversational speech corpus (Na-Thalang et al., 2025)
+19.7
+Apache-2.0
+FLEURS, Thai train (Conneau et al., 2023)
+8.4
+CC-BY-4.0
+Total
+4,219.4
+3
+
+
+Typhoon ASR Edge
+offline
+attends to the whole utterance
+Typhoon ASR Edge
+Streaming
+0.96 s mode
+past context
+up to 10.4 s
+130 frames, 6 shown
+look-ahead
+0.96 s
+12 frames, 6 shown
+time
+frame t
+t + 0.96 s
+algorithmic latency
+frame t is emitted once
+audio up to t + 0.96 s
+has arrived
+one frame = 80 ms
+frame being computed
+frames it may attend to
+not attended
+Figure 2 Receptive field of one encoder frame (80 ms per frame).
+The dark box denotes the frame being
+computed and the shaded boxes denote the frames it can attend to. In offline mode, each frame attends to the entire
+utterance. In the default streaming mode, attention is restricted to 130 past frames and 12 future frames (drawn as 6
+and 6 for illustration). Past frames add no latency, while the 12 future frames determine the 0.96 s look-ahead. The
+same checkpoint also supports a [70, 6] window (0.48 s look-ahead) and full-context inference.
+3.3
+Training Setup
+We train Typhoon ASR Edge from scratch on the 4,219.4-hour corpus as shown in Table 1 using full-utterance
+attention and non-causal convolutions. Typhoon ASR Edge Streaming is then initialized from Typhoon ASR
+Edge and fine-tuned with causal convolutions and a bounded temporal receptive field, as illustrated in
+Figure 2. To support both streaming look-ahead windows (0.96 s and 0.48 s) and offline inference within a
+single checkpoint, we apply dual-mode training (Yu et al., 2021), encoding each batch in both full-context
+and streaming modes with a KL divergence loss between their CTC posteriors. During streaming fine-tuning,
+we also concatenate utterances up to 40 s to prevent the model from collapsing on long audio sequences.
+Complete training hyperparameters for both models are listed in Appendix B.
+4
+Typhoon Keyword Boosting
+In Thai ASR, personal names, product names, and rare domain terms often sound identical to common words
+or admit multiple valid spellings across Thai and Latin scripts, so the intended spelling cannot be inferred
+TYPHOON ASR EDGE · 33M
+TYPHOON KEYWORD BOOSTING · decode time, CPU
+audio
+FastConformer
+encoder
+transducer
+head
+beam search
+CTC head
+posteriors
+per frame
+base text …คุณต้นสอนชัยอยู่กับเรา…
+1 Search
+spot keywords
+2 Verify
+both heads
+3 Replace
+edit base text
+candidates
+accepted
+list
+สรชัย
++ 50 not spoken
+no list
+with list
+transcript
+คุณต้นสรชัย
+Figure 3 Overview of Typhoon Keyword Boosting. The encoder processes the input audio and feeds both the
+transducer and CTC heads. The transducer head produces the base text for keyword boosting. When a keyword list
+is given, (1) the search stage spots candidate frame spans on the CTC posteriors, (2) the verification stage scores each
+candidate under both heads, and (3) the replacement stage writes the accepted keywords into the base text.
+4
+
+
+from audio alone. Typhoon Keyword Boosting addresses this by allowing users to supply a keyword list that
+is applied at decode time in three CPU stages without model retraining, as illustrated in Figure 3. First, the
+encoder processes the input audio and feeds both the transducer and CTC heads.
+The transducer head produces the base text for keyword boosting (the best of eight beam hypotheses rescored
+with the CTC head). Because beam search prunes low-probability token sequences, unfamiliar named entities
+are often transcribed as common words, such as สรชัยtranscribed as สอนชัยin Figure 1. In contrast, the CTC
+head outputs a log-posterior matrix L ∈RT ×2049 over all vocabulary pieces at every 80 ms frame, retaining
+probability mass for the pieces of สรชัยat the corresponding frames.
+Given the base text and the CTC
+posteriors, Typhoon Keyword Boosting applies the keyword list in three stages: (1) Search spots candidate
+frame spans for each listed keyword on the CTC posteriors, (2) Verification scores each candidate under
+both the transducer and CTC heads to filter out false positives, and (3) Replacement maps accepted frame
+spans onto the base text and writes the listed spellings.
+4.1
+Search
+As illustrated in Figure 4, the search stage scans the CTC posteriors to find the frame span that best matches
+each listed keyword. A keyword is tokenized into vocabulary pieces and aligned against the frame posteriors,
+allowing short pauses between pieces and at most one skipped character. At each frame, a piece is scored
+relative to the most probable piece. Because this search runs on the full posterior distribution rather than
+the decoded text, it can recover keywords missed by the transducer, such as spotting สรชัยat the frames
+decoded as สอนชัย. Each candidate match passes three values to the verifier: its frame span, its average score
+(a) listed keyword สรชัย(spoken)
+keyword list
+สรชัย
++ 50 not spoken
+tokenized into pieces
+สร
+ชัย
+base text
+…ตอนนี้คุณต้น
+สอนชัย
+อยู่กับเรา…
+สร
+ชัย
+0
+-5
+-10
+0
+5
+10
+15
+20
+start frame of the keyword (one frame = 80 ms)
+score s
+per char
+best position, s = −0.8
+candidate
+frame span
+12–15
+score s
+−0.8
+lowest piece
+−1.4
+passed to the verifier
+all pieces fit the audio
+(b) listed keyword สรศักดิ์(distractor, not spoken)
+keyword list
+สรศักดิ์
+(one of the 50 distractors)
+tokenized into pieces
+สร
+ศักดิ์
+base text
+…ตอนนี้คุณต้น
+สอนชัย
+อยู่กับเรา…
+สร
+ศักดิ์
+0
+-5
+-10
+0
+5
+10
+15
+20
+start frame of the keyword (one frame = 80 ms)
+score s
+per char
+best position, s = −2.6
+candidate
+frame span
+12–15
+score s
+−2.6
+lowest piece
+−7.8
+partial match, rejected
+only สร is in the audio
+piece margin vs best piece of the frame −10
+0
+alignment path (one or more frames per piece)
+Figure 4 Search stage on the second utterance of Figure 1 (illustrative scores). A listed keyword is tokenized into
+vocabulary pieces and slid across the CTC frame posteriors, where each piece is scored relative to the highest-scoring
+token at its frame. (a) สรชัยmatches the frames where the base text decoded สอนชัย, and the search outputs its frame
+span, average score per character, and lowest single-piece score. (b) The unspoken distractor สรศักดิ์matches the initial
+syllable and achieves a reasonable average score, but its final piece scores poorly against the audio, allowing the lowest
+single-piece score to flag and reject partial matches during candidate filtering and verification.
+5
+
+
+per character, and its lowest single-piece score, which helps reject partial matches where only part of the
+keyword fits the audio, such as the distractor สรศักดิ์in Figure 4b.
+To support English and other Latin-script keywords, which are typically pronounced under Thai phonology,
+we expand each Latin entry into Thai phonetic spellings using a character-level transliterator and two rule-
+based mappings (covering letter-by-letter acronyms and English-to-Thai grapheme rules). The search matches
+these Thai spellings against the CTC posteriors, while preserving the original listed spelling for the final
+transcript.
+4.2
+Verification
+Since the search stage aims to maximize recall, the verification stage checks whether each candidate matches
+the audio to avoid false positives. The verifier substitutes the candidate keyword into the base text and
+evaluates whether the edited transcript better matches the audio in four steps, as shown in Figure 5.
+Step 1: Edit. The candidate keyword replaces the base text over its matched frame span.
+Step 2: Compare against the audio. Both the transducer and CTC heads compute the log-probability
+of the original and edited transcripts given the audio, and take the score difference. The edited
+transcript scores higher than the original when the keyword was spoken, and lower when it is an
+unspoken distractor.
+Step 3: Collect additional features. Probability differences alone can fail for Latin keywords. For
+example, replacing แอลวีเอ็มเอชwith LVMH lowers the transducer probability even though the pro-
+nunciation is identical, because the transducer favors Thai script. The verifier therefore adds three
+groups of features: (1) phonetic similarity, measured by reducing both the replaced text and the
+keyword to consonant-and-vowel keys that ignore tone marks and silent letters and merge conso-
+nants of the same sound; (2) script indicators that specify whether the keyword is written in Latin
+script, where a lower transducer probability is expected; and (3) span competition, which records
+the CTC confidence within the span and how many other candidates overlap the same frames.
+Combined with the search scores and probability differences, these yield 55 features in total, as
+listed in Appendix A.
+Step 4: Decide. A gradient-boosted decision tree classifier (Friedman, 2001; Pedregosa et al., 2011)
+takes the 55 features and predicts the probability that each candidate is valid. Candidates scoring
+above 0.6 for Thai or 0.3 for Latin keywords are accepted in descending order of probability, while
+lower-scoring candidates on overlapping frames are discarded. The classifier and its acceptance
+thresholds are fitted on an internal banking-domain biasing benchmark (synthetic speech with
+human-verified transcripts and entity annotations) and are not tuned on thai-contextasr-bench.
+candidate
+สรชัย
+frames 12–15
+1 Edit
+2 Compare
+3 Collect features
+4 Decide
+original (base text)
+…คุณต้นสอนชัยอยู่กับเรา…
+edited
+…คุณต้นสรชัยอยู่กับเรา…
+the keyword replaces the
+base text over its frames
+transducer and CTC heads,
+same encoder output
+log-probability given the audio
+Δ = edited − original
+Δ transducer
+> 0
+Δ CTC
+> 0
+higher when the keyword was
+spoken, lower for a distractor
+spelling variants of the keyword,
+other candidates
+search scores
+s, lowest piece
+Δ transducer, Δ CTC
+raw and normalized
+phonetic similarity
+sound keys
+script
+Latin or Thai keyword
+span competition
+CTC confidence, overlaps
+55 features
+thresholds
+Thai 0.6, Latin 0.3
+gradient-boosted
+trees
+accept if
+p > threshold
+overlapping candidates:
+highest p is kept
+accepted
+or dropped
+Figure 5 Verification stage. The candidate keyword is substituted into the base text, the original and edited
+transcripts are scored against the audio under both output heads, additional context features are extracted, and a
+gradient-boosted tree classifier decides whether to accept the candidate.
+6
+
+
+1 Map frames to characters
+each character of the greedy
+CTC string sits on a frame
+ตอน
+นี้
+คุณ
+ต้น
+สอน
+ไช
+อยู่
+กับ
+เรา
+frames
+accepted span, frames 12–15
+CTC substring
+สอนไช
+2 Align to the base text
+character-level Levenshtein
+alignment carries the span over
+CTC string
+base text
+…คุณต้นสอนไชอยู่กับเรา…
+…คุณต้นสอนชัยอยู่กับเรา…
+if the base text lacks the word, the keyword
+is inserted next to the nearest aligned character
+3 Snap the boundaries
+a boundary moves by up to 3 characters,
+never inside a Latin word or before a
+dependent vowel or tone mark
+raw span
+…คุณต้นสอนชัยอยู่กับเรา…
+…คุณต้นสรชัยยอยู่กับเรา…
+fragment
+left behind
+snapped
+…คุณต้นสอนชัยอยู่กับเรา…
+…คุณต้นสรชัยอยู่กับเรา…
+boundary moved
+by one character
+Figure 6 Replacement stage. The accepted frame span is mapped to characters via the greedy CTC string (Step 1),
+aligned to the base text using character-level alignment (Step 2), and snapped to valid word and syllable boundaries
+before substituting the listed keyword spelling (Step 3).
+4.3
+Replacement
+An accepted candidate specifies a frame span, whereas the base text is a character string without frame
+timestamps. The replacement stage converts the frame span into a character span in the base text in three
+steps, as shown in Figure 6.
+Step 1: Map frames to characters. Because each character in the greedy CTC output is associated
+with a frame index, the accepted frame span maps directly to a CTC substring, such as สอนไชfor
+frames 12–15.
+Step 2: Align to the base text.
+Character-level Levenshtein alignment between the greedy CTC
+string and the base text maps the CTC substring to a corresponding span in the base text. If the
+spoken word is completely missing from the base text, the keyword is inserted next to the nearest
+aligned character.
+Step 3: Snap the boundaries. The aligned span may end inside a word or before a dependent vowel
+or tone mark, which would leave stray characters behind (such as the trailing ยin Figure 6, “Pโพ
+เมโล่”, or “SiSilicon Valleyey”).
+To prevent this, each span boundary can shift by up to three
+characters toward the position that best matches the keyword phonetically, while avoiding splits
+inside a Latin word or immediately before a Thai dependent vowel or tone mark. Finally, the listed
+keyword spelling replaces the adjusted span.
+5
+Rust Inference Engine
+We release a CPU inference engine written in Rust that runs Typhoon ASR Edge in offline and streaming
+modes without Python or CUDA, and reproduces the transcripts of NeMo.1 As illustrated in Figure 7, the
+architecture consists of four layers: a serving layer, a single-utterance execution engine, low-level compute
+kernels, and the target CPU hardware. It follows the exact network computation and greedy decoding of
+NeMo while optimizing weight storage, matrix multiplication, and thread scheduling.
+5.1
+Kernels
+The low-level compute layer accelerates matrix operations and minimizes memory and scheduling overhead:
+• Matrix Multiplication. The engine dispatches matrix multiplication according to the detected CPU
+architecture, using bfloat16 (BF16) with Intel Advanced Matrix Extensions (AMX) on supported x86-64
+processors, Apple Accelerate and Arm NEON on Apple M-series processors, and 32-bit floating point
+(FP32) on other processors.
+1https://github.com/pongib/typhoon-asr-inference
+7
+
+
+Serving
+HTTP endpoint
+OpenAI-compatible
+WebSocket stream
+chunks of 1.04 s
+worker threads
+one request each
+request batching
+shared encoder pass
+Engine
+log-mel
+80 bins
+subsampling
+×8
+16 conformer layers
+linear layers on AMX
+TDT greedy decode
+blank frames in blocks
++ patch decoding (option)
+text
+CTC head
+search
+verify
+replace
+keyword boosting; verifier fitted on engine candidates
+Kernels
+BF16 matmul on AMX
+weights packed once,
+cache-line aligned
+Accelerate, NEON
+FP32, Apple M-series
+portable FP32
+AVX-512, AVX2
+fork-join pool
+workers spin while busy
+aligned allocator
+no page faults per layer
+Hardware
+x86-64 with Intel AMX
+Apple M-series
+other x86-64
+numeric path chosen at start-up from the CPU;
+same output up to BF16 rounding on AMX
+computes what NeMo computes
+reimplemented, same output
+no counterpart in NeMo
+Figure 7 Architecture of the Rust inference engine. Each request enters through the serving interface and runs
+on a worker thread using architecture-specific CPU kernels, while keyword boosting reuses the CTC posteriors from
+the same encoder pass. White blocks match NeMo’s standard pipeline, purple blocks are optimized reimplementations
+that produce identical outputs, and warm-shaded blocks denote components unique to our engine.
+• Weight Layout. When loading a checkpoint, the engine packs weights into the AMX tile format with
+cache-line alignment, which is 6.5× faster to load than unaligned tiles.
+• Weight Reuse. Since CPU inference is bottlenecked by memory bandwidth rather than compute, the
+engine computes each feed-forward block without storing intermediate matrices in memory, and loads the
+model weights only once per batch of requests.
+• Thread Pool. Transcribing an utterance involves around 200 parallel operations, each taking only tens
+of microseconds. To avoid the cost of waking threads through the operating system, worker threads spin
+while a transcription is in progress instead of sleeping between operations.
+5.2
+Engine
+On top of the compute kernels, the single-utterance execution engine runs the acoustic model, decoding, and
+keyword boosting:
+• Greedy Decoding. The engine implements NeMo’s greedy transducer decoding. Instead of evaluating
+the decoder frame by frame, it scores consecutive blank frames together in a single matrix multiplication
+and updates the decoder state only when a non-blank token is emitted.
+• Patch Decoding. We also introduce an optional decoding mode beyond NeMo’s greedy decoding. At
+frames where the top two token or duration candidates have similar scores, the decoder follows the second
+candidate until its path rejoins the greedy path. If the alternative span scores higher under both the
+transducer and CTC heads, it replaces the greedy span.
+The results of Sections 6.2.1 and 6.2.2 are
+decoded with NeMo and therefore without patch decoding, while Table 7 benchmarks throughput with
+patch decoding enabled.
+• Keyword Boosting. The engine implements the three stages of Typhoon Keyword Boosting described
+in Section 4, reusing the CTC posteriors from the same encoder pass. Its verifier is trained on candidate
+outputs from the Rust engine.
+• Streaming. Across consecutive audio chunks, the engine retains per-layer encoder caches and carries
+8
+
+
+over the decoder state without revising previously emitted text. When keyword boosting is combined
+with streaming, replacement is applied at the end of an utterance or endpointed segment rather than
+revising already emitted chunks.
+5.3
+Serving
+The engine includes a built-in server to handle concurrent client requests over standard network protocols:
+• Worker Threads. Each transcription request executes on a single worker thread. When multiple requests
+accumulate in the queue, an available worker batches them together through the encoder so that the model
+weights are read only once, while returning results identical to running each request individually.
+• Server Process.
+A single server process loads both the offline and streaming checkpoints, exposes
+an OpenAI-compatible HTTP endpoint alongside a WebSocket streaming endpoint, and uses 0.4 GB of
+memory for Typhoon ASR Edge.
+6
+Experiments
+6.1
+Setup
+6.1.1
+Benchmarks
+We evaluate our models on four benchmarks covering general transcription, keyword boosting, and meeting
+speech:
+• General Thai ASR: gigaspeech2-typhoon (Typhoon Team, SCB 10X, 2026c) (1,000 human-verified
+YouTube segments of 2–10 s) and TVSpeech (Typhoon Team, SCB 10X, 2026d) (570 talk-show segments
+of up to 30 s).
+• Keyword Boosting: thai-contextasr-bench (Wayu Research, 2026) (2,062 conversational utterances,
+roughly 33% real speech and the remainder voice-cloned synthetic speech, with oﬀicial keyword lists
+and evaluation scripts). The even-indexed half of thai-contextasr-bench was among the human-verified
+utterances used to build the training labels in Section 3.2, while the odd-indexed half is untouched by any
+training or tuning. We report results on the full set.
+• Meeting Speech: LOTUSDIS test set (Tipaksorn et al., 2026) (5,516 meeting turns evaluated across
+three close-microphone channels: lapel, tabletop conference microphone, and speakerphone).
+6.1.2
+Metrics and List Conditions
+For general ASR, we report macro-averaged CER after text normalization, which strips whitespace and
+normalizes digits versus Thai number words, Latin versus Thai loanword spellings, and colloquial particles,
+such as มั้ยand ไหม. Per-utterance CER is capped at 100% so that a single repetition loop cannot dominate
+the macro average. Applying consistent normalization across all systems separates acoustic recognition errors
+from formatting differences across Thai datasets and model conventions. For decoding, Tables 2 and 3 use
+greedy decoding for Typhoon ASR Edge and Typhoon ASR Edge Streaming, whereas Tables 4 and 5 run
+the Python/NeMo pipeline with the beam-8 CTC-rescored base text described in Section 4.
+For keyword boosting on thai-contextasr-bench, we evaluate three list conditions per utterance:
+• none: no keyword list is provided.
+• bias@50: spoken target entities plus 50 unspoken distractors.
+• bias@500: spoken target entities plus 500 unspoken distractors.
+In addition to CER, we report entity recall (the percentage of spoken target entities transcribed in the
+listed spelling) and the false-alarm rate (P(FA)) (the percentage of unspoken distractors falsely inserted
+per distractor under the corresponding list condition).
+9
+
+
+6.1.3
+Baselines
+Open-weight baselines are decoded using the settings from their model cards unless noted otherwise:
+• Offline ASR: Whisper Large V3 and its Thai fine-tunes (Tipaksorn et al., 2024; Aung et al., 2024;
+Typhoon Team, SCB 10X, 2026a), Qwen3-ASR-1.7B (Shi et al., 2026), Rumble-2-Flash (Reson8, 2026),
+Typhoon ASR Real-time (Sirichotedumrong et al., 2026a), Azure AI Speech, Gemini 3.5 Transcribe, and
+Nemotron-3.5-Transcribe (NVIDIA, 2026a) served via vLLM at temperature 0.
+• Streaming ASR: Typhoon ASR Streaming (Sirichotedumrong et al., 2026b) (0.6B) and OpenThai2.0-
+ASR-Streaming (iApp Technology, 2026) (0.64B, using its documented blank offset), both evaluated at
+0.48 s and 1.0 s look-ahead.
+• Keyword Boosting: We compare against prompt biasing on Nemotron-3.5-Transcribe, Qwen3-ASR-1.7B
+(both zero-shot and with a LoRA adapter fine-tuned on an internal 10,846-hour Thai corpus using keyword
+lists and 5% negative batches), and Rumble-2-Flash (passing the keyword list through an undocumented
+prompt input, as its model card does not document contextual biasing or Thai benchmarks). We also
+evaluate Azure AI Speech (th-TH) with phrase lists and Gemini 3.5 Transcribe with custom vocabulary,
+queried in October and November 2026 with identical lists. Finally, to test whether Typhoon Keyword
+Boosting transfers beyond Typhoon ASR Edge, we run it on Typhoon ASR Real-time by adding a 4-layer
+CTC head on top of its frozen encoder.
+6.2
+Results
+6.2.1
+General Transcription
+Table 2 shows offline transcription results across the three benchmarks using normalized macro CER. Ty-
+phoon Whisper Large V3 achieves the lowest CER on gigaspeech2-typhoon and TVSpeech, while Gemini
+3.5 Transcribe and Qwen3-ASR-1.7B lead on the close-microphone channels of LOTUSDIS. Among models
+under 1B parameters, Typhoon ASR Edge and the full-context mode of Typhoon ASR Edge Streaming out-
+perform Rumble-2-Flash (0.5B) and Thonburian Whisper Medium (769M) on both general benchmarks, and
+perform closely to the 115M-parameter Typhoon ASR Real-time on TVSpeech (7.38% and 7.51% compared
+to 7.23%) and LOTUSDIS (29.31–31.58% compared to 29.32%), while trailing it by 0.94–1.13 points on
+gigaspeech2-typhoon.
+Table 3 summarizes streaming transcription results. Typhoon ASR Edge Streaming achieves the lowest CER
+Table 2 Offline ASR results without a keyword list (normalized macro CER in %, following Section 6.1.2). LOTUSDIS
+is evaluated on the three close microphones of the test set (lapel, conference microphone, and speakerphone, 5,516
+meeting turns each, 16,548 recordings in total), reporting the mean of the per-microphone macro CERs. Nemotron-
+3.5-Transcribe is evaluated using its Thai context prompt paired with a fixed list of 50 unrelated Thai words to anchor
+the output language, though it still outputs English translations on 45% of TVSpeech clips.
+Model
+Params
+gigaspeech2-typhoon
+TVSpeech
+LOTUSDIS (close mics)
+Gemini 3.5 Transcribe
+–
+4.95
+5.06
+23.24
+Azure AI Speech
+–
+5.48
+7.10
+25.15
+Typhoon Whisper Large V3
+1.55B
+4.51
+4.74
+26.41
+Pathumma Whisper Large V3
+1.55B
+4.77
+7.03
+24.43
+Thonburian Whisper Large V3
+1.55B
+6.43
+11.22
+25.26
+Whisper Large V3
+1.55B
+9.41
+14.86
+31.98
+Thonburian Whisper Medium
+769M
+7.80
+11.49
+26.74
+Qwen3-ASR-1.7B
+1.7B
+5.35
+7.70
+24.09
+Nemotron-3.5-Transcribe
+34B
+10.71
+44.26
+36.71
+Rumble-2-Flash
+0.5B
+7.29
+9.75
+48.79
+Typhoon ASR Real-time
+115M
+5.50
+7.23
+29.32
+Typhoon ASR Edge
+33M
+6.63
+7.38
+31.58
+Typhoon ASR Edge Streaming, full-context mode
+33M
+6.44
+7.51
+29.31
+10
+
+
+Table 3 Streaming ASR results without a keyword list (normalized macro CER in %, following Section 6.1.2). Look-
+ahead denotes the algorithmic latency of the encoder, and the full-context mode of Typhoon ASR Edge Streaming is
+reported in Table 2. LOTUSDIS is evaluated on the three close microphones as in Table 2.
+Model
+Params
+Look-ahead
+gigaspeech2-typhoon
+TVSpeech
+LOTUSDIS (close mics)
+0.48 s
+8.61
+9.84
+32.12
+Typhoon ASR Edge Streaming
+33M
+0.96 s
+7.64
+8.72
+30.42
+Typhoon ASR Streaming
+0.6B
+0.48 s
+6.66
+9.97
+29.69
+1.0 s
+6.63
+9.88
+29.50
+OpenThai2.0-ASR-Streaming
+0.64B
+0.48 s
+6.67
+10.14
+21.81
+1.0 s
+6.78
+9.75
+21.58
+on TVSpeech at 0.96 s look-ahead (8.72%) and stays within 1.4 CER of the offline Typhoon ASR Edge model
+across both general benchmarks. On gigaspeech2-typhoon, Typhoon ASR Streaming achieves the lowest CER
+(6.63%), and on LOTUSDIS (close mics), OpenThai2.0-ASR-Streaming achieves the lowest CER (21.58%).
+6.2.2
+Keyword Boosting
+Table 4 presents keyword boosting results on thai-contextasr-bench. Typhoon Keyword Boosting raises the
+entity recall of Typhoon ASR Edge at bias@50 from 32.7% to 87.8% and reduces normalized CER by 1.80
+points (from 6.65% to 4.85%) while keeping false alarms at 0.03% per distractor (0.015 false alarms per
+utterance). Applying Typhoon Keyword Boosting to Typhoon ASR Edge Streaming and to Typhoon ASR
+Real-time with an added CTC head yields similar recall and CER improvements, suggesting that the pipeline
+transfers across FastConformer models.
+Table 4 Keyword boosting results on thai-contextasr-bench (full set, in %). CER applies the normalization protocol
+of Section 6.1.2 to the benchmark reference text, while Recall and P(FA) are computed by the oﬀicial benchmark
+scorer. The 95% confidence intervals of the scorer are approximately ±0.35 CER and ±1.3 recall points. P(FA) is
+reported in % per distractor at bias@50.
+none
+bias@50
+System
+CER↓
+Recall↑
+CER↓
+Recall↑
+P(FA) ↓
+Typhoon ASR Edge
+6.65
+32.7
+4.85
+87.8
+0.03
+Typhoon ASR Edge Streaming, 0.96 s
+7.07
+31.6
+5.29
+87.8
+0.05
+Typhoon ASR Real-time + CTC head
+6.59
+32.0
+4.85
+86.4
+0.07
+Table 5 Comparison of three keyword-biasing approaches on the full thai-contextasr-bench set (all values in %). CER
+applies the normalization protocol of Section 6.1.2 at bias@50, while Recall and P(FA) are computed by the oﬀicial
+benchmark scorer. P(FA) is the percentage of unspoken distractors that appear in the transcript under the list of
+that condition. Prompt-based systems receive the list as context terms in the prompt (Rumble-2-Flash is run with
+spelled-out numbers), whereas commercial services use their native vocabulary inputs.
+none
+bias@50
+bias@500
+Route
+Model
+Params
+Recall↑
+CER↓
+Recall↑
+P (FA) ↓
+Recall↑
+P (FA) ↓
+prompt
+Rumble-2-Flash
+0.5B
+31.3
+8.23
+32.4
+0.02
+16.6
+0.02
+prompt
+Qwen3-ASR-1.7B
+1.7B
+39.1
+6.18
+52.3
+0.43
+41.1
+0.01
+prompt
+Qwen3-ASR-1.7B, fine-tuned with keyword lists
+1.7B
+44.1
+4.32
+64.0
+0.01
+48.3
+0.00
+prompt
+Nemotron-3.5-Transcribe
+34B
+43.6
+5.86
+75.4
+0.15
+37.0∗
+19.4
+service
+Azure AI Speech + phrase list
+–
+45.3
+4.65
+56.4
+0.01
+55.4
+0.01
+service
+Gemini 3.5 Transcribe + custom vocab.
+–
+65.7
+2.76
+90.6
+0.01
+82.1
+0.01
+decode-time
+Typhoon ASR Edge + Typhoon Keyword Boosting
+33M
+32.7
+4.85
+87.8
+0.03
+80.2
+0.01
+∗Model copies list entries into the output instead of transcribing the audio (34% of hypotheses exceed three times the reference length,
+with CER above 1,000%).
+11
+
+
+Table 5 compares decode-time keyword boosting against prompt-based biasing and commercial cloud APIs.
+Zero-shot prompt biasing degrades on distractor-heavy lists. While Nemotron-3.5-Transcribe improves recall
+at bias@50, zero-shot prompt models drop sharply at bias@500, where Rumble-2-Flash falls into repetition
+loops (26.8% of utterances) and Nemotron-3.5-Transcribe copies unspoken list entries into the transcript
+(19.4% P(FA)). Fine-tuning Qwen3-ASR-1.7B with keyword lists improves recall at bias@50, though perfor-
+mance still drops at bias@500. Overall, Typhoon ASR Edge with Typhoon Keyword Boosting is the only
+open-weight system that maintains high entity recall and low false-alarm rates at both bias@50 (0.03% per
+distractor) and bias@500 (0.01% per distractor, or 0.05 false alarms per utterance), coming within 2.8 recall
+points of Gemini 3.5 Transcribe at bias@50 (though with a higher CER). These results show that spotting
+candidates on CTC posteriors and verifying each edit under both output heads scales far more reliably to
+hundreds of distractors than conditioning autoregressive decoders on prompt lists.
+6.2.3
+Inference Engine Parity and Performance
+We evaluate the Rust inference engine against unoptimized PyTorch FP32 NeMo on a virtual machine with
+four Intel Xeon Platinum 8481C (Sapphire Rapids) cores and eight hardware threads using Intel AMX BF16
+(the engine also supports Apple Silicon and generic FP32 CPUs, which are not benchmarked here). Table 6
+compares transcription accuracy and output agreement on gigaspeech2-typhoon and TVSpeech, confirming
+that the engine matches NeMo’s transcripts exactly in FP32 and closely in BF16 while optional patch decod-
+ing further lowers CER. Table 7 reports single-request latency, server throughput, and streaming capacity,
+showing substantial speedups over PyTorch FP32 NeMo on offline workloads alongside high streaming ca-
+pacity.
+Table 6 Comparison between NeMo and the Rust inference engine for Typhoon ASR Edge on gigaspeech2-typhoon
+/ TVSpeech. “Identical” denotes the percentage of transcripts matching FP32 NeMo character for character. CER
+follows the engine repository’s evaluation protocol (micro CER after Unicode NFC normalization, Thai sara am
+normalization, lowercasing, and removing whitespace and punctuation), which differs from the macro CER in Table 2.
+Decode
+CER (%)
+Identical (%)
+NeMo, greedy, FP32
+6.63 / 8.41
+reference
+Engine, greedy, FP32
+6.63 / 8.41
+100.0 / 100.0
+Engine, greedy, BF16
+6.61 / 8.40
+99.3 / 92.8
+Engine, patch decoding, BF16
+6.29 / 8.08
+N/A
+Table 7 Inference latency and throughput on a 4-core Intel Xeon Platinum 8481C instance (8 hardware threads, AMX
+BF16, patch decoding enabled). Single-request latency is averaged over gigaspeech2-typhoon (p99 in parentheses).
+Real-time capacity is computed as audio-seconds processed per wall-second across 16 concurrent streams.
+N/A:
+Typhoon ASR Real-time has no streaming mode.
+Typhoon ASR Edge
+Typhoon ASR Real-time
+single request, 1 thread
+15.8 ms (34)
+33.6 ms (66)
+single request, 8 threads
+6.5 ms (13)
+12.9 ms (25)
+long form, 23.7 s utterance, 8 threads
+40.4 ms
+80.1 ms
+NeMo (PyTorch FP32), 8 threads
+56.7 ms
+102.2 ms
+server, 8 workers, 8 clients
+17,019 req/min
+7,389 req/min
+server, 4 workers, saturated (batch 8)
+18,671 req/min
+10,106 req/min
+streaming, compute per chunk
+6.9 ms
+N/A
+real-time capacity (audio-s / wall-s)
+651
+N/A
+12
+
+
+7
+Limitations
+Typhoon Keyword Boosting and verifier training data.
+The verification classifier is trained on
+496 positive candidates from synthetic banking-domain speech. Transferring the verifier and its acceptance
+thresholds directly to other domains reduces entity recall unless the threshold is recalibrated on in-domain
+data.
+Evaluation scope.
+This paper does not include component-level ablations of the three Typhoon Key-
+word Boosting stages or its 55 verifier features, nor does it directly benchmark CTC-WS, shallow fusion, or
+Pathumma RNN-T under the same protocol. In addition, we do not measure the standalone runtime latency
+of keyword boosting separately from acoustic inference, and we do not evaluate code-switching or regional
+Thai dialects.
+Far-field speech and conventions.
+Our evaluation focuses on close-microphone speech and excludes
+the distant far-field channels of LOTUSDIS. Our models degrade under severe reverberation and distant
+microphones (73–84% CER on the Bluetooth microphones at 3 m and 10 m, which we exclude), leaving far-
+field Thai ASR outside the scope of this work. Finally, because Thai datasets and ASR models follow different
+writing conventions for numbers, loanwords, and colloquial particles, a standardized normalization pipeline
+is needed for fair comparison.
+8
+Conclusion
+We present Typhoon ASR Edge, a 33M-parameter FastConformer transducer with an auxiliary CTC head,
+together with Typhoon ASR Edge Streaming, Typhoon Keyword Boosting, and a Rust inference engine.
+Despite having only 33M parameters, Typhoon ASR Edge and Typhoon ASR Edge Streaming provide CER
+comparable to 115M- to 0.6B-parameter open-weight models on general Thai benchmarks. At decode time,
+Typhoon Keyword Boosting spots listed keywords on the CTC posteriors, verifies each candidate under both
+the transducer and CTC heads, and rewrites only the verified spans in the transcript, raising entity recall
+on thai-contextasr-bench from 32.7% to 87.8%. Paired with the Rust inference engine, the recognition and
+keyword-boosting pipeline runs with high throughput and low latency on x86-64 CPUs with Intel AMX, with
+support for other CPU architectures. We publicly release the model weights, Typhoon Keyword Boosting,
+and the Rust inference engine.
+Acknowledgments
+We thank Kunat Pipatanakul and Potsawee Manakul for their valuable support, feedback, and insights
+throughout this work. We also thank Wayu Research for thai-contextasr-bench, NECTEC for the LOTUSDIS
+corpus and Pathumma models, the creators of the openly licensed Thai speech corpora used in training, and
+the NVIDIA NeMo team for their open-source toolkit. Finally, we are deeply grateful to the members of the
+Typhoon team, past and present. Their ideas, their work, and their shared commitment to Thai language
+technology made this work possible, and it belongs to them as much as to its authors.
+References
+Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine Mcleavey, and Ilya Sutskever. Robust speech
+recognition via large-scale weak supervision.
+In Andreas Krause, Emma Brunskill, Kyunghyun Cho, Barbara
+Engelhardt, Sivan Sabato, and Jonathan Scarlett, editors, Proceedings of the 40th International Conference on
+Machine Learning, volume 202 of Proceedings of Machine Learning Research, pages 28492–28518. PMLR, 23–29 Jul
+2023. URL https://proceedings.mlr.press/v202/radford23a.html.
+Pattara Tipaksorn, Wayupuk Sommuang, Oatsada Chatthong, and Kwanchiva Thangthai. Pathumma Whisper Large
+V3 (TH), 2024. URL https://huggingface.co/nectec/Pathumma-whisper-th-large-v3.
+Zaw Htet Aung, Thanachot Thavornmongkol, Atirut Boribalburephan, Vittavas Tangsriworakan, Knot Pipatsrisawat,
+and Titipat Achakulvisut. Thonburian Whisper: Robust fine-tuned and distilled whisper for Thai. In Mourad Abbas
+and Abed Alhakim Freihat, editors, Proceedings of the 7th International Conference on Natural Language and Speech
+13
+
+
+Processing (ICNLSP 2024), pages 149–156, Trento, October 2024. Association for Computational Linguistics. URL
+https://aclanthology.org/2024.icnlsp-1.17.
+Typhoon Team, SCB 10X.
+Typhoon-Whisper-Large-v3: Robust Thai Automatic Speech Recognition.
+https://
+huggingface.co/typhoon-ai/typhoon-whisper-large-v3, 2026a.
+Warit Sirichotedumrong, Adisai Na-Thalang, Potsawee Manakul, Pittawat Taveekitworachai, Sittipong Sripaisarn-
+mongkol, and Kunat Pipatanakul. Typhoon ASR real-time: FastConformer-transducer for Thai automatic speech
+recognition, 2026a. arXiv:2601.13044.
+Warit Sirichotedumrong, Tanawin Samutsin, Shah Faisal Wani, Sittipong Sripaisarnmongkol, and Kunat Pipatanakul.
+Typhoon ASR streaming: Steerable low-latency Thai speech recognition with real-time shallow fusion, 2026b.
+arXiv:2609.14991.
+iApp Technology. OpenThai2.0-ASR-Streaming: streaming Thai speech recognition. Hugging Face model card, 2026.
+https://huggingface.co/iapp/OpenThai2.0-ASR-Streaming.
+Xian Shi, Xiong Wang, Zhifang Guo, Yongqi Wang, Pei Zhang, Xinyu Zhang, Zishan Guo, Hongkun Hao,
+Yu Xi, Baosong Yang, Jin Xu, Jingren Zhou, and Junyang Lin. Qwen3-ASR technical report. arXiv preprint
+arXiv:2601.21337, 2026.
+Reson8. Rumble-2-Flash. Hugging Face model card, 2026. https://huggingface.co/Reson8/Rumble-2-Flash.
+NVIDIA. NVIDIA-Nemotron-3.5-Transcribe-30B-A4B. Hugging Face model card, 2026a. https://huggingface.co/
+nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B.
+Typhoon Team, SCB 10X.
+Typhoon-Whisper-Turbo:
+Eﬀicient Thai Automatic Speech Recognition.
+https:
+//huggingface.co/typhoon-ai/typhoon-whisper-turbo, 2026b.
+NECTEC. Pathumma-stt-th-fastconformer-rnnt-large: a FastConformer transducer for Thai. https://huggingface.
+co/nectec/Pathumma-stt-th-fastconformer-rnnt-large, 2026. FastConformer-Transducer, CC-BY-4.0.
+Ding Zhao, Tara N. Sainath, David Rybach, Pat Rondon, Deepti Bhatia, Bo Li, and Ruoming Pang. Shallow-fusion
+end-to-end contextual biasing. In Proc. Interspeech, pages 1418–1422, 2019. doi: 10.21437/Interspeech.2019-1209.
+Andrei Andrusenko, Vladimir Bataev, Lilit Grigoryan, Vitaly Lavrukhin, and Boris Ginsburg. TurboBias: Universal
+ASR context-biasing powered by GPU-accelerated phrase-boosting tree, 2025. arXiv:2508.07014.
+Andrei Andrusenko, Aleksandr Laptev, Vladimir Bataev, Vitaly Lavrukhin, and Boris Ginsburg. Fast context-biasing
+for CTC and transducer ASR models with CTC-based word spotter. In Proc. Interspeech, 2024. arXiv:2406.07096.
+Kai-Chen Tsai, Tien-Hong Lo, Yun-Ting Sun, and Berlin Chen. Contextual biasing for streaming ASR via CTC-based
+word spotting, 2026. arXiv:2605.18222.
+Vahid Noroozi, Somshubra Majumdar, Ankur Kumar, Jagadeesh Balam, and Boris Ginsburg. Stateful conformer with
+cache-based inference for streaming automatic speech recognition. In Proc. ICASSP, pages 12041–12045, 2024. doi:
+10.1109/ICASSP48485.2024.10446861.
+NVIDIA. nemotron-3.5-asr-streaming-0.6b. Hugging Face model card, 2026b. https://huggingface.co/nvidia/
+nemotron-3.5-asr-streaming-0.6b.
+Dima Rekesh, Nithin Rao Koluguri, Samuel Kriman, Somshubra Majumdar, Vahid Noroozi, He Huang, Oleksii
+Hrinchuk, Krishna Puvvada, Ankur Kumar, Jagadeesh Balam, and Boris Ginsburg. Fast Conformer with linearly
+scalable attention for eﬀicient speech recognition. In 2023 IEEE Automatic Speech Recognition and Understanding
+Workshop (ASRU), pages 1–8, 2023. doi: 10.1109/ASRU57964.2023.10389701.
+Hainan Xu, Fei Jia, Somshubra Majumdar, He Huang, Shinji Watanabe, and Boris Ginsburg. Eﬀicient sequence
+transduction by jointly predicting tokens and durations. In Proceedings of the 40th International Conference on
+Machine Learning, volume 202 of Proceedings of Machine Learning Research, pages 38462–38484. PMLR, 2023.
+URL https://proceedings.mlr.press/v202/xu23g.html.
+Alex Graves, Santiago Fernández, Faustino Gomez, and Jürgen Schmidhuber. Connectionist temporal classification:
+Labelling unsegmented sequence data with recurrent neural networks. In Proc. ICML, 2006.
+Oleksii Kuchaiev, Jason Li, Huyen Nguyen, Oleksii Hrinchuk, Ryan Leary, Boris Ginsburg, Samuel Kriman, Stanislav
+Beliaev, Vitaly Lavrukhin, Jack Cook, Patrice Castonguay, Mariya Popova, Jocelyn Huang, and Jonathan M.
+14
+
+
+Cohen. NeMo: a toolkit for building AI applications using neural modules, 2019. URL https://arxiv.org/abs/
+1909.09577.
+Xinjian Li, Shinnosuke Takamichi, Takaaki Saeki, William Chen, Sayaka Shiota, and Shinji Watanabe. YODAS:
+YouTube-oriented dataset for audio and speech. In IEEE Automatic Speech Recognition and Understanding Work-
+shop (ASRU), 2023.
+William Chen, Shinnosuke Takamichi, Sayaka Shiota, Satoru Fukayama, Samuele Cornell, and Shinji Watanabe.
+YODAS v3: Over 1 million hours of high-bandwidth, stereophonic, multilingual speech, 2026. arXiv:2609.29448.
+Artit Suwanbandit, Burin Naowarat, Orathai Sangpetch, and Ekapol Chuangsuwanich. Thai Dialect Corpus and
+Transfer-based Curriculum Learning Investigation for Dialect Automatic Speech Recognition. In Proc. INTER-
+SPEECH 2023, pages 4069–4073, 2023. doi: 10.21437/Interspeech.2023-1828.
+Rosana Ardila, Megan Branson, Kelly Davis, Michael Kohler, Josh Meyer, Michael Henretty, Reuben Morais, Lindsay
+Saunders, Francis Tyers, and Gregor Weber. Common voice: A massively-multilingual speech corpus. In Proceedings
+of the 12th Language Resources and Evaluation Conference, pages 4218–4222, 2020.
+Pattara Tipaksorn, Sumonmas Thatphithakkul, Vataya Chunwijitra, and Kwanchiva Thangthai. LOTUSDIS: A thai
+far-field meeting corpus for robust conversational ASR. In Proc. ICASSP, 2026. arXiv:2509.18722.
+Jilamika Wongpithayadisai, Chompakorn Chaksangchaichot, Soravitt Sangnark, Patawee Prakrankamanant, Krit
+Gangwanpongpun, Siwa Boonpunmongkol, Premmarin Milindasuta, Dangkamon Na-Pombejra, Sarana Nutanong,
+and Ekapol Chuangsuwanich.
+Thai speech emotion recognition (THAI-SER) corpus.
+Language Resources and
+Evaluation, 60:59, 2026. doi: 10.1007/s10579-026-09932-w.
+Adisai Na-Thalang, Chanakan Wittayasakpan, Kritsadha Phatcharoen, and Supakit Buakaw. Developing an open
+conversational speech corpus for the isan language, 2025. URL https://arxiv.org/abs/2511.21229.
+Alexis Conneau, Min Ma, Simran Khan, Yu Zhang, Ankur Bapna, Marcely Zanon Boito, et al. FLEURS: Few-shot
+learning evaluation of universal representations of speech. In 2023 IEEE Spoken Language Technology Workshop
+(SLT), pages 798–805, 2023.
+Jiahui Yu, Wei Han, Anmol Gulati, Chung-Cheng Chiu, Bo Li, Tara N. Sainath, Yonghui Wu, and Ruoming Pang.
+Dual-mode ASR: Unify and improve streaming ASR with full-context modeling. In International Conference on
+Learning Representations (ICLR), 2021.
+Jerome H. Friedman. Greedy function approximation: A gradient boosting machine. The Annals of Statistics, 29(5):
+1189–1232, 2001. doi: 10.1214/aos/1013203451.
+Fabian Pedregosa, Gaël Varoquaux, Alexandre Gramfort, Vincent Michel, Bertrand Thirion, Olivier Grisel, Mathieu
+Blondel, Peter Prettenhofer, Ron Weiss, Vincent Dubourg, Jake Vanderplas, Alexandre Passos, David Cournapeau,
+Matthieu Brucher, Matthieu Perrot, and Édouard Duchesnay. Scikit-learn: Machine learning in Python. Journal
+of Machine Learning Research, 12:2825–2830, 2011.
+Typhoon Team, SCB 10X. Gigaspeech2-Typhoon: A Standardized Thai ASR Benchmark. https://huggingface.
+co/datasets/typhoon-ai/gigaspeech2-typhoon, 2026c.
+Typhoon Team, SCB 10X.
+TVSpeech:
+A Robust Thai ASR Test Set.
+https://huggingface.co/datasets/
+typhoon-ai/TVSpeech, 2026d.
+Wayu Research. thai-contextasr-bench: a contextual-biasing benchmark for Thai ASR. https://huggingface.co/
+datasets/wayu-ai/thai-contextasr-bench, 2026. Dataset, lists and frozen scorer.
+A
+Verifier Features and Parameters
+Search parameters. During the posterior search, an alignment path can stay on the same vocabulary piece
+for up to 6 frames at a per-frame score of max(blank, repeat) and can skip at most one non-initial character
+with a penalty of −5. For a keyword of length K characters, a candidate match proceeds to verification if its
+average score per character satisfies s ≥−3 and its lowest single-piece score satisfies mmin + 0.05K ≥−11.
+Verifier training and hyperparameters.
+We train the verification classifier on the internal banking
+benchmark using bias@50 and dis@50 (50 unspoken distractors only) keyword lists. The training set consists
+of all candidates that pass the search thresholds and modify the base text, totaling 2,753 candidates (496
+15
+
+
+positive) for Typhoon ASR Edge and 4,589 candidates (517 positive) for Typhoon ASR Edge Streaming.
+The classifier is a gradient-boosted decision tree ensemble with 300 trees, a maximum of 15 leaves per tree, a
+learning rate of 0.05, and at least 40 samples per leaf. For dependency-free runtime inference, the trained trees
+are exported as plain arrays. We select the acceptance thresholds via out-of-fold cross-validation on the same
+internal benchmark by sweeping {0.4, 0.5, 0.6} for Thai keywords and {0.2, 0.3, 0.4} for Latin keywords to
+minimize the mean CER across bias@50 and dis@50. This yields thresholds of 0.6 (Thai) and 0.3 (Latin) for
+Typhoon ASR Edge, and 0.6 (Thai) and 0.2 (Latin) for Typhoon ASR Edge Streaming. Table 8 summarizes
+the 55 input features used by the classifier.
+Table 8 Summary of the 55 verifier features. Here s denotes the average search score per character, mmin the lowest
+single-piece score, K the keyword length in characters, d the character edit distance between the base text and the
+edited text, ∆TDT and ∆CTC the sequence log-probability differences under the transducer and CTC heads, and
+L ∈{0, 1} the Latin-script indicator.
+Feature Group
+Included Features
+Likelihood and edit (13)
+Search scores (s and mmin + 0.05K), bounded keyword lengths (min(K, 30)
+and max(0, 6 −K)), raw and normalized log-probability changes (∆TDT and
+∆CTC in total, per character K, and per edit distance d), whether the edit
+changes the base text, bounded edit distance min(d, 40), and relative edit
+distance d/K.
+Script interaction (14)
+Latin-script indicator L, plus the product of L with each of the 13 likelihood
+and edit features above.
+Cross-script similarity (8)
+Character similarity between the replaced span and the keyword (both di-
+rectly and against its best-matching phonetic alias across scripts, plus their
+difference), phonetic key similarity, script mismatch indicator, replaced span
+length relative to K, and exact presence of the keyword in the base text or
+greedy CTC text.
+Span and list context (20)
+Frame span length (total and per character), mean and minimum greedy CTC
+posterior within the span, blank-frame ratio, emitted subword pieces per char-
+acter, number of competing candidates on overlapping frames, highest com-
+peting search score along with the candidate’s margin and rank against it,
+total candidates from the list, keyword length (in characters, subword pieces,
+and words), fraction of digits and Latin characters, fuzzy match score in the
+base text and greedy CTC text, edit distance per character, and score spread
+mmin −s.
+16
+
+
+B
+Training Hyperparameters
+Table 9 lists the full training hyperparameters for Typhoon ASR Edge and Typhoon ASR Edge Streaming.
+Both models are trained with AdamW (β=(0.9, 0.98), weight decay 10−3), gradient clipping at 1.0, a cosine
+learning-rate schedule decaying to 10−6, bfloat16 mixed precision, SpecAugment (2 frequency masks of width
+27 and 10 time masks of width 5%), FastEmit regularization (λ=10−3), duration-bucketed batches of 200 s of
+audio with gradient accumulation 2, and a fixed random seed (seed 0). Both share a 2,048-piece SentencePiece
+BPE tokenizer trained on the training labels with the full Thai character set, Latin letters (a to z, A to Z),
+and digits (0 to 9) included in the vocabulary.
+Table 9 Training hyperparameters of Typhoon ASR Edge and Typhoon ASR Edge Streaming.
+Typhoon ASR Edge
+Architecture
+FastConformer, 16 layers, d=256, 4 heads
+Heads
+TDT (durations 0–4) + CTC (weight 0.3)
+Initialization
+random
+Trainable parameters
+33.1M (all)
+Output vocabulary
+BPE, 2,048 pieces
+Attention context
+whole utterance
+Conv. / subsampling
+non-causal / non-causal (8×, 80 ms)
+Peak learning rate
+3×10−4
+Schedule
+cosine, 5,000-step warmup, min 10−6
+Batching
+200 s audio, grad. accum. 2
+Utterance length
+0.3–30 s, no concatenation
+Steps (10 epochs)
+379,747
+Training data
+4,219.4 h Thai (Table 1)
+Precision / peak mem.
+bf16 / 13.6 GB
+Hardware / wall time
+1×H100 / 15.9 h
+Typhoon ASR Edge Streaming
+Attention contexts
+[130, 12], [70, 6], [−1, −1]
+Conv. / subsampling
+causal / causal (8×, 80 ms)
+Initialization
+Typhoon ASR Edge
+Trainable parameters
+33.1M (all)
+Output vocabulary
+BPE, 2,048 pieces
+Peak learning rate
+1.5×10−4
+Schedule
+cosine, 1,000-step warmup, min 10−6
+Batching
+200 s audio, grad. accum. 2
+Concatenation
+p=0.7, factor 6, max 40 s
+Distillation
+dual-mode, KL on CTC (weight 1.0)
+Steps (8 epochs)
+303,797
+Training data
+4,219.4 h Thai (Table 1)
+Precision / peak mem.
+bf16 / 34.8 GB
+Hardware / wall time
+1×H100 / 25.3 h
+17

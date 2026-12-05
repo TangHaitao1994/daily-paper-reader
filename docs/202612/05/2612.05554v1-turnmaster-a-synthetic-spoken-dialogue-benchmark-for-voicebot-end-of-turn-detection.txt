@@ -1,0 +1,1111 @@
+TurnMaster: A Synthetic Spoken Dialogue Benchmark
+for Voicebot End-Of-Turn detection
+Camille Lavigne∗
+Orange research
+Cesson-Sévigné
+France
+lavignecamille37@gmail.com
+Youness Dkhissi
+Orange research
+Cesson-Sévigné
+France
+youness.dkhissi@orange.com
+Valentin Vielzeuf
+Orange research
+Cesson-Sévigné
+France
+valentin.vielzeuf@orange.com
+Antoine Caubrière
+Orange research
+Cesson-Sévigné
+France
+antoine.caubriere@orange.com
+Olivier Zhang
+Orange research
+Cesson-Sévigné
+France
+olivier.zhang@orange.com
+Jean-Emile Dartois
+Orange research
+Cesson-Sévigné
+France
+jeanemile.dartois@orange.com
+Abstract
+End-of-turn (EOT) detection enables real-time voicebots to respond promptly with-
+out interrupting within-turn pauses. However, existing resources may not jointly
+provide scale, task-oriented structure or temporal control required for EOT re-
+search. We introduce TurnMaster, a large-scale synthetic spoken-dialogue corpus
+derived from Taskmaster dialogues. It provides synthesized user speech, reference
+transcripts, dialogue-level speaker consistency, speaker-disjoint splits, and con-
+trollable variants incorporating disfluencies and extended pauses. The corpus is
+curated through dual-ASR validation and duration-based filtering. We also propose
+a response-time-conditioned streaming Conformer-Transducer, allowing EOT be-
+havior to be adjusted at inference time. Experiments show that budget-conditioned
+training improves the latency/cutoff trade-off over fixed-budget models, both on
+TurnMaster and out-of-domain EOT-Bench evaluation.
+1
+Introduction
+Voice-based interfaces are increasingly used for tasks such as information retrieval, device control,
+scheduling, and customer support [34]. As speech-to-speech systems become more and more able to
+operate in real time [10, 1], voicebots must decide not only what to say, but also when to answer.
+This timing decision is particularly challenging because spoken interaction has no explicit turn
+boundaries. A silence may indicate that the user has finished speaking, but it may also correspond to
+a hesitation. Therefore, responding too early can interrupt the user and responding too late increases
+latency and makes the interaction feel unnatural. End-of-turn (EOT) detection must therefore balance
+responsiveness against the risk of false cutoffs.
+∗The author performed the work during an internship
+40th Conference on Neural Information Processing Systems (NeurIPS 2026). Workshop: Real-Time Multimodal Conversa-
+tional AI.
+arXiv:2612.05554v1  [cs.AI]  3 Dec 2026
+
+
+Early approaches were mainly based on acoustic cues such as voice activity and silence duration and
+their evaluation cost was low [14, 29]. Modern approaches are integrating higher-level information
+[24, 6, 5, 28], necessitating a larger scale training and enabling competitive performance [6, 5].
+However, this comparison remains difficult because prior studies rely on heterogeneous datasets,
+annotation schemes, and evaluation protocols.
+To address this lack, we propose to: (a) build TurnMaster2, a reproducible, robust and configurable
+dataset for training and evaluating end-of-turn detection systems and (b) design and validate a training
+protocol that allows the model to adapt its response time to user requirements.
+2
+Related work
+2.1
+End-of-turn Modeling
+End-of-turn (EOT) detection determines whether a silence should be considered the end of speaker’s
+turn or only an intermediate pause [28]. Early systems relied on silence thresholds and acoustic or
+prosodic cues [14, 30], whereas neural approaches include lexical and dialogue context [23, 24].
+More recent models integrate end-of-turn prediction with streaming ASR, either by jointly predicting
+transcription and end-of-turn tokens [6, 5], verifying candidate end-of-turn in a second pass [28], or
+using timing supervision [12]. Although these methods better distinguish hesitations from end-of-turn
+silences, they commonly require transcription and, in some cases, its alignment. On the other hand,
+there are also audio-only alternatives including Voice Activity Projection (VAP) [13] and neural-
+codec models with label-delayed training [38], but their latency-cutoff is generally controlled with a
+threshold of fixed training delay. This clear limitation motivates our work to directly condition the
+end-of-turn model on a dynamic response-time budget, enabling one model to adapt its latency-cutoff
+behavior at inference time.
+2.2
+Datasets
+Existing datasets for spoken dialogue research differ in terms of interaction structure, modality,
+scale, and annotation quality. We briefly review these resources with a focus on their suitability for
+task-oriented end-of-turn detection.
+Human-human conversational speech corpora such as Fisher [8], Switchboard [15], the AMI
+Meeting Corpus [4], and the ICSI Meeting Corpus [19] provide large amounts of speech and
+transcribed conversations. However, they are not primarily designed to represent human-machine
+interaction or task completion. Their open-ended conversational dynamics differ from those of
+voice assistants, where users typically produce short requests, structured constraints, and partial
+reformulations addressed to a system. In addition, these corpora generally lack task semantics and
+dialogue-state annotations that would support a controlled analysis of the relationship between intent
+and end-of-turn decisions.
+Text-based task-oriented dialogue datasets, such as MultiWOZ [2] and Taskmaster [3], provide
+rich semantic and dialogue-state information but do not contain speech or time-aligned annotations.
+They therefore cannot capture hesitation timing, pause duration, prosodic continuation, or the acoustic
+realization of disfluencies.
+Some spoken task-oriented datasets provide the required modalities and annotations but remain
+limited in scale. For example, [25] contains only 28 hours of original audio before augmentation and
+does not release the dataset or the code required for reproduction, while [35] contains 38 hours of
+audio. Such volumes limit the training of robust data-intensive ASR or language modeling systems
+and the study of generalization across speakers and interaction contexts.
+More recent large-scale spoken task-oriented datasets still present important limitations. Spo-
+kenWOZ [33] does not provide clean reference transcripts, which are important for training and
+evaluating modern end-of-turn models often involving an ASR component. EasyTurn [21] focuses on
+Mandarin, does not follow a standard user-agent dialogue structure, and relies on LLM-generated
+transcripts. TurnBench [20] offers large-scale training data and standardized evaluation for end-of-
+2Dataset and code are shared at https://huggingface.co/datasets/turnmaster/TurnMaster.
+2
+
+
+Taskmaster 1-4
+user transcripts
+LibriSpeech
+reference voices
+Qwen3-TTS
+voice cloning
+text
+voice
+Quality checks
+Whisper
+Parakeet
+Dual ASR
+reject if both WER > .2
+Duration
+keep 1-18 s
+exclude outliers
+TurnMaster
+audio + text + metadata
+uh
+Hesitation
+insert uh / hmm
+Pause duration
+extend silence 0.1-2 s
+EVALUATION VARIANTS
+Figure 1: Illustration of TurnMaster construction pipeline.
+turn detection, but focuses on human-human conversations rather than asymmetric, task-oriented
+user-agent interaction.
+These characteristics limit their direct applicability to English voice-assistant research and controlled
+studies of user-agent turn-taking. Overall, existing resources provide complementary coverage of
+conversational speech, task-oriented semantics, and temporal information, but do not consistently
+combine these properties within a single English task-oriented corpus.
+3
+Building TurnMaster
+As existing datasets do not simultaneously provide the scale, task-oriented interaction structure,
+clean transcripts, and temporal variability required for English spoken end-of-turn research, we
+design TurnMaster to fill this gap by combining these properties within a unified user-agent dialogue
+resource. This section describes how the dataset is built.
+Generation
+TurnMaster is constructed by synthesizing the user turns extracted from dialogues
+of the four versions of the Taskmaster dataset [3]. Taskmaster-1 and Taskmaster-2 contain realistic
+spoken and written task-oriented dialogues across domains such as restaurants, travel, entertainment,
+and services, while Taskmaster-3 focuses on movie-ticket booking and Taskmaster-4 provides coffee-
+ordering dialogues.
+The pipeline, illustrated in Figure 1, aims to preserve the correspondence between transcripts and
+audio while providing speaker diversity and preventing speaker overlap across dataset splits.
+We use Qwen3-TTS [18] for speech synthesis and voice cloning, with reference speakers selected
+from LibriSpeech [26]. Assistant turns are not synthesized, since the benchmark focuses on detecting
+the end of the user turn. In a voicebot, the assistant response is generated from text that is already
+available internally; consequently, ASR is only required for the user speech. Thus, synthesizing
+assistant turns would add complexity without directly contributing to the target task.
+To prevent speaker leakage, we assign LibriSpeech speakers to the synthetic splits according to the
+original LibriSpeech partition: training speakers are used only for training, development speakers
+only for development, and test speakers only for testing. Within each split, a single cloned voice is
+assigned to each Taskmaster dialogue, and all user turns from that dialogue are synthesized with the
+same voice. This preserves dialogue-level speaker consistency while avoiding unrealistic speaker
+changes between turns.
+Curation
+Synthetic speech is not always a faithful realization of its input transcript. TTS systems
+may introduce omissions, repetitions, pronunciation errors, or other artifacts. Since our benchmark
+targets controlled end-of-turn evaluation, we curate the generated corpus to ensure sufficient consis-
+tency between speech and text. The curation combines dual-ASR validation with duration-based
+heuristics.
+Each utterance is transcribed independently by Whisper-large-v3 [27] and Parakeet-CTC-1.1B
+[31]. The WER is computed between each hypothesis and the original Taskmaster transcript after
+normalization with the Whisper normalizer. These ASR systems provide complementary validation
+3
+
+
+signals because they rely on different architectures and decoding mechanisms. An utterance is
+discarded only when its WER exceeds the threshold for both systems, reducing the risk of removing
+valid samples because of an error specific to a single recognizer.
+We set the WER threshold to 0.2. Approximately 80% of the utterances fall below this threshold for
+each ASR system individually. We also remove utterances shorter than one second or longer than 18
+seconds. Even if real short utterances may also play a substantial role in turn-taking context [17], we
+remove very short ones because we observe that they were more prone to hallucinations during the
+synthesis. Unusually long utterances may indicate abnormal generations near the synthesis duration
+limit.
+More details on the filtering process are provided in Appendix 8.4
+Table 1: Dataset statistics
+TurnMaster variants
+Duration (h)
+# Samples
+Mean Sample Duration (s)
+Raw
+399
+549107
+2.6159
+Filtered
+305
+374691
+2.9334
+Filtered + silence
+522
+374691
+5.0181
+Disfluences raw
+508
+549107
+3.3332
+Disfluences filtered
+311
+300370
+3.727
+Disfluences filtered + silence
+430
+300370
+5.1610
+Before curation, the benchmark contains approximately 500,000 utterances, corresponding to 400
+hours of speech, with an average duration of 2.6 seconds, as shown in Table 1.
+Evaluation variants
+To enable more complete evaluation of end-of-turn robustness, we derive
+three variants from the curated corpus:
+Silence variant is synthesized from the original Taskmaster transcripts with additional within-turn
+silence to model intermediate pauses. Silence regions are detected in the synthesized audio using
+energy-based VAD [39], after which a subset is sampled uniformly and extended by inserting zero-
+valued frames. The added duration is sampled either uniformly or from an exponentially decaying
+distribution, with duration from 0.1 to 2 seconds. This approach offers a simple and effective means
+of generating temporally challenging examples for end-of-turn decisions. Note that the resulting
+pauses do not capture every acoustic detail of natural hesitation, such as breathing, microphone noise,
+or room-tone variations. Nevertheless, they provide a useful controlled baseline and a foundation for
+developing more acoustically realistic dataset variants.
+Disfluences variants inserts simple fillers, such as *uh* or *hmm*, into the transcripts before
+speech synthesis. Insertion points are sampled uniformly, except for the final position, based on the
+assumption that speakers do not hesitate once their turn is complete. This lightweight and controllable
+strategy provides a practical way to systematically study the impact of lexical disfluencies, while also
+leaving room for future variants that better model their natural distribution [32].
+Silence + Disfluences combines disfluencies and silence insertions described above.
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+4.5
+5.0
+0%
+5%
+10%
+15%
+20%
+25%
+30%
+TurnMaster (ours)
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+4.5
+5.0
+SpokenWOZ
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+4.5
+5.0
+DSTC11-dev TTS
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+4.5
+5.0
+LS train-clean-100
+Mean Opinion Score (MOS)
+Percentage of observations
+Mean
+Figure 2: Illustration of the Mean Opinion Score (MOS) distribution of our dataset compared to the
+other datasets.
+4
+
+
+Analysis
+After building the dataset, we also analyze its quality by inspecting two complementary
+dimensions: speaker separation across dataset splits and perceptual audio quality. We first verify
+whether speaker identities are effectively separated across splits, despite the use of different voices
+during data generation. To this end, we use the SpeechBrain implementation of the ECAPA-TDNN
+[11] to extract speaker embeddings from the generated audio files (Appendix 8.2). The average posi-
+tive and negative cosine similarities are stable across split pairs and well separated (positives ≈0.68,
+negatives ≈0.15). The Equal Error Rate (EER) remained stable at approximately 3%. Although this
+is higher than the sub-1% EER commonly reported for ECAPA-TDNN on matched VoxCeleb-style
+benchmarks, it is consistent with the results reported under cross-domain and mismatch conditions.
+For example, [36] obtained a 3.1% EER when applying a VoxCeleb-trained ECAPA-TDNN to
+Hungarian forensic speech, with cross-task comparisons reaching 3.6%. Overall, these results suggest
+limited cross-split speaker confusion and reasonably stable within-speaker representations.
+We then assess perceptual audio quality to determine whether synthetic speech is comparable to
+human task-oriented speech datasets. We estimate the Mean Opinion Score using the WhisQA model
+[9] and compare TurnMaster’s score distribution with those of other datasets. As shown in Figure 2,
+TurnMaster’s distribution is closer to that of SpokenWOZ. By contrast, DSTC11-dev TTS, which
+also contains synthetic speech, is closer to clean LibriSpeech speech and may therefore be less
+representative of real conversational conditions.
+4
+Designing an end-of-turn detection system
+transcription + <eot>
+joint network
+acoustic encoder
+prediction network
+acoustic
+features
+budget
+prompt
+previous
+tokens
+Legend
+0
+Start Silence
+1
+Speech
+2
+Intermediate Silence
+3
+End Of Turn
+WAVEFORM
+with silences
+0
+0
+0
+0 0 1
+1
+1
+1
+1
+1
+1
+1
+2
+2
+2 1
+1
+1
+1
+1
+1
+1
+1
+2
+2
+2 1
+1
+1
+1
+1 1
+3
+3
+3
+3
+3
+Time (s) 0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+4.5
+5.0
+Yes
+that’s
+correct
+please
+<eot>
+Figure 3: Overview of the proposed End-Of-Turn detection system with controlled delay version.
+System Baseline
+Our baseline is a streaming Conformer-Transducer model [16] with dedicated
+end-of-turn supervision, in the spirit of [5]. The architecture comprises a causal acoustic encoder,
+a transducer prediction network, and a joint network. Causal attention and causal downsampling
+ensure that all decisions depend only on the current and preceding acoustic frames.
+The transducer is trained to emit a dedicated end-of-turn (EOT) symbol appended to the end of each
+target sequence. At inference, greedy streaming decoding is used, and an utterance is considered
+complete when the EOT symbol is emitted. The training objective is the standard RNN-T loss,
+Lbase = LRNNT.
+(1)
+The duration of the final silence of the training utterances provides an acoustic cue to distinguish
+within-turn pauses from turn completions. However, a fixed silence duration may implicitly determine
+5
+
+
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Cutoff Rate
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+Mean Latency
+Model name
+Ours
+Smart-Turn-V3
+UltraVAD
+(a) Silence
+0.00
+0.05
+0.10
+0.15
+0.20
+0.25
+0.30
+0.35
+0.40
+Cutoff Rate
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+Mean Latency
+Model name
+Ours
+Smart-Turn-V3
+UltraVAD
+(b) Disfluences
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Cutoff Rate
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+Mean Latency
+Model name
+Ours
+Smart-Turn-V3
+UltraVAD
+(c) Silence + Disfluences
+Figure 4: Comparison for latency-cutoff tradeoff between our proposed response-time aware system
+and two state-of-the-art methods on the different variants of TurnMaster.
+the latency/accuracy trade-off: longer silences generally reduce premature cut-offs but delay EOT
+predictions.
+Response-Time Aware System
+To make this trade-off controllable, we introduce a response-time-
+aware variant in which the duration of the final silence is sampled during training. For each utterance
+b, a response-time budget rb, in seconds, is sampled from a predefined interval, for example,
+rb ∼U(0.5, 1.5),
+(2)
+and the corresponding amount of trailing silence is appended to the signal.
+The scalar rb is provided as an additional conditioning feature to the encoder representations after
+downsampling. An auxiliary Binary Cross-Entropy (BCE) loss between the target labels (class 3 vs
+others in Figure 3’s waveform part) and the predicted EOT probabilities is then added to encourage
+the model not only to emit EOT early, but most importantly to deduce from rb its eagerness to predict
+EOT, i.e., otherwise it may not emit EOT within the permitted emisision interval rb, due to a too
+prudent behavior, and would be penalized by the BCE. The complete objective after warmup becomes
+L = LRNNT + λLdelay,
+(3)
+where λ controls the contribution of the auxiliary timing objective. This way, delay rb injection and
+BCE loss are explicitly guiding the model to adapt its promptness to predict the EOT token with
+respect to rb.
+This loss is a frame-level surrogate, taking as input the probability assigned to the EOT symbol at a
+particular transducer state, rather than the exact alignment-marginal probability of emitting EOT at
+frame t. Nevertheless, it directly shapes the temporal distribution of EOT scores. At inference, the
+desired response-time budget is supplied through the same conditioning mechanism, allowing latency
+to be adjusted without retraining the model.
+5
+Results
+Implementation details
+The acoustic encoder is a six-layer causal Conformer with model dimen-
+sion dmodel = 256, eight attention heads, and feed-forward dimension dffn = 1024. We use rotary
+positional multi-head attention (RoPE MHA), GELU activations, and a dropout rate of 0.1. Causal
+masking and causal padding ensure streaming operation. The transducer joint network has dimension
+djoint = 640, and the prediction network uses an embedding dimension of ddec = 256. Dropout
+rates of 0.2 and 0.1 are applied to the prediction-network embeddings and layers, respectively. We
+train a unigram tokenizer on the Taskmaster transcripts, resulting in a vocabulary of 1,000 symbols,
+including the blank and dedicated EOT symbols. All models are trained for up to 60 epochs with
+1,000 warm-up steps, a peak learning rate of 8 × 10−4, weight decay of 0.01, and gradient clipping
+with maximum norm 5.0. We use batches of 32 utterances and accumulate gradients over two batches,
+yielding an effective batch size of 64. An auxiliary CTC loss, weighted by 0.3, is applied to the
+encoder during the first 30 epochs. The loss weight λ is fixed to 0.5. Training is performed in FP16
+precision. Input audio is converted to 80-dimensional log Mel-filterbank features at a sampling rate
+of 16 kHz, using a 512-point FFT and a 32 ms analysis window.
+Protocol and metrics for EOT detection evaluation
+For all experiments, models are trained on
+TurnMaster. They are evaluated following the protocol of EOTBench (more details in appendix 8.1)
+6
+
+
+0.0%
+2.0%
+4.0%
+6.0%
+8.0%
+10.0%
+12.0%
+14.0%
+16.0%
+18.0%
+Cutoff rate
+500
+1000
+1500
+2000
+2500
+3000
+Latency (ms)
+VAD baseline
+Cartesia Ink 2
+Deepgram Flux
+AssemblyAI
+OpenAI GPT Realtime 2
+LiveKit Turn Detector v1 mini
+SmartTurn v3.2
+ultraVAD
+Soniox
+LiveKit Turn Detector v1
+Latency Cutoff Trade-off
+EOT-BENCH
+VAD baseline
+Cartesia Ink 2
+Deepgram Flux
+AssemblyAI
+OpenAI GPT Realtime 2
+LiveKit Turn Detector v1 mini
+SmartTurn v3.2
+ultraVAD
+Soniox
+Ours
+Figure 5: The EOT-bench ranking model by model for the latency-cutoff tradeoff.
+on both TurnMaster and EOTBench [22] datasets. The latter dataset is released by the company
+Livekit and contains 400 user turns in English in the context of user-agent conversation. It provides
+timestamps for silences which allows for frame wise processing. A large family of open and close
+sourced models have been benchmarked on it. This protocol especially focuses on the three following
+metrics.
+Response-time is the raw time at which the model emits an EOT token. Its goal is to assess whether
+the response-time-aware model adapts its prediction timing to the budget supplied at inference.
+Cutoff rate is the proportion of intermediate silence spans during which the system takes the floor
+before the user resumes speaking. It measures premature interruptions and includes both model-
+induced and timeout-induced cutoffs.
+EOT latency is measured only on final end-of-turn silences and corresponds to the delay between
+the true end of user speech and the effective endpointing decision. When no valid EOT prediction is
+produced before the timeout, the timeout value is assigned as latency.
+Benchmark with TurnMaster
+To illustrate the usefulness of TurnMaster and its variants, we
+evaluate two open-weight baselines alongside our best model, trained with dynamic response-time
+budgets, on three dataset variants. UltraVAD3 is a multimodal model combining conversational
+text history with the audio of the current user turn. Although its training procedure and data are
+not publicly documented, it provides an informative comparison despite its substantially larger size.
+Smart-Turn-V34 offers a closer comparison: it is fully open-source and comprises approximately 8
+million parameters obtained by fine-tuning the Whisper Tiny encoder.
+The resulting latency/cutoff-rate curves of Silence, Disfluences and Silence + Disfluences are
+shown in Figure 4.
+The results indicate that the dataset variants differ in difficulty. Disfluences is the easiest variant,
+with the two models achieving comparable performance. Their performance is also similar on
+Silence + Disfluences, although the latency/cutoff-rate trade-off is less favorable. This may
+indicate that disfluencies provide useful cues for endpointing.
+By contrast Silence variants excludes disfluencies and intentionally removes acoustic cues associated
+with intermediate pauses. UltraVAD may benefit in this setting from its access to conversational
+context and its pretrained language-modeling capabilities. Smart-Turn-V3, which relies solely
+on an audio encoder, may be more affected by the absence of these cues. These differences in
+difficulty across variants and models suggest that TurnMaster is a promising benchmark for evaluating
+endpointing robustness.
+3https://huggingface.co/fixie-ai/ultraVAD
+4https://huggingface.co/pipecat-ai/smart-turn-v3
+7
+
+
+0
+200
+400
+600
+800
+1000
+1200
+1400
+Latency budget (ms)
+0
+200
+400
+600
+800
+1000
+1200
+1400
+Response time (ms)
+Response time vs Latency budget
+Response time < Latency budget
+Response time > Latency budget
+(a) TurnMaster
+(b) EOTBench
+Figure 6: Response time as a function of the prompt budget for the response-time-aware system. Red
+area denotes the case when the response-time budget is not respected, green area when it is.
+Out of domain evaluation
+Performance of the evaluated models is shown in Figure 5. On this
+out-of-domain dataset, our system exhibits reasonable generalization performance. At cutoff rates
+near 1.8%, it achieves the sixth-lowest latency among the ten models shown in the figure. Our model
+also performs comparably to or outperforms the energy-based VAD baseline over the range of cutoff
+rates evaluated. While our best model did not benefit from pretraining, it is still able to reach close to
+the performance of Smart-Turn-V3 at its best ranking around 1.8% cutoff, lagging behind by 90ms.
+Note that the benchmark results should be interpreted in light of the limited information available on
+several of the evaluated systems. Deepgram Flux, Soniox, LiveKit Turn Detector v1, AssemblyAI,
+Cartesia Ink 2, and OpenAI GPT Realtime 2 are proprietary or closed-source systems. For these
+models, information about their architecture, training data, training procedure, and learned weights is
+not publicly available, making a detailed like-for-like comparison with our model difficult.
+The dataset also appears to contain a potentially important non-linguistic confound: click-like
+sounds occur near the beginning of some end silence segments. These sounds may be associated
+with the user disabling their microphone at the end of a turn and therefore may correlate with the
+endpoint timestamps. We did not intentionally fit this cue during training. Nevertheless, this dataset
+characteristic may explain part of the performance gap between our model and some of the strongest
+systems in the benchmark that may fit this bias during training. Interestingly, listening to Smart-Turn-
+V3 samples from its training set5 showed the presence of the same recording artifacts that may help
+the model perform well on this benchmark.
+Overall, the model trained on the TurnMaster variant with inserted silences and response-time-budget
+conditioning achieved clear generalization on the out-of-domain test set. This result suggests that
+our proposed dataset contains sufficient acoustic and linguistic variability to support the training
+of endpointing models and that the learned behaviour is not limited to the training domain. These
+findings provide evidence that the TurnMaster dataset is suitable for EOT detection research.
+Supplementary analysis of our system on TurnMaster
+A central question is whether training
+with the auxiliary EOT-timing loss enables the model to adapt its EOT timing to the response-time
+budget specified at inference. We therefore analyze whether the model adjusts when it emits an EOT
+token as the requested budget changes, independently of whether the resulting endpoint is correct.
+Figure 6 shows response time as a function of the requested response-time budget for our best-
+performing model, trained with budgets sampled from [500, 1500] ms. Points indicate mean response
+times, while error bars denote the non-outlier range according to Tukey’s rule..
+Two observations indicate that the model adapts its response time to the requested budget. First, the
+upper end of the non-outlier response-time range stay near the requested budget in green, indicating
+that the model can make use of a larger available latency budget. Second, both the mean response
+time and its non-outlier dispersion increase as the requested budget increases. This suggests that
+5https://huggingface.co/datasets/pipecat-ai/smart-turn-data-v3.2-train
+8
+
+
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Cutoff rate
+500
+1000
+1500
+2000
+2500
+Latency (ms)
+Latency vs. Cutoff Rate Colored by Budget
+Policy type
+Fixed budget
+Dynamic budget
+0
+250
+500
+750
+1000
+1250
+1500
+1750
+2000
+Budget
+(a) TurnMaster
+0.000
+0.025
+0.050
+0.075
+0.100
+0.125
+0.150
+0.175
+0.200
+Cutoff rate
+1000
+1500
+2000
+2500
+3000
+Latency (ms)
+Latency vs. Cutoff Rate Colored by Budget
+Policy type
+Fixed budget
+Dynamic budget
+250
+500
+750
+1000
+1250
+1500
+1750
+2000
+Budget
+(b) EOTBench
+Figure 7: Latency-cutoff-rate trade-off for fixed-budget and range-conditioned EOT models on
+TurnMaster and EOTBench. Crosses denote models trained with a single fixed response-time budget,
+with color indicating the fixed training budget. Circles denote a single model trained with budgets
+sampled from [500, 1500] ms, with color indicating the prompt budget specified at inference.
+the model does not simply adopt a fixed response time, but adjusts its EOT timing according to the
+specified constraint.
+We next investigate whether conditioning on a range of response-time budgets improves the trade-off
+between latency and cutoff rate. Figure 7 compares models trained with a single fixed response-time
+budget against a model trained with a range of budgets.
+Cross markers denote models trained with a single fixed budget of 500, 750, 1000, 1250, or 1500 ms.
+Their color indicates the training budget. Circular markers denote our best-performing model, trained
+with budgets sampled from [500, 1500] ms. Their color indicates the response-time budget specified
+at inference. All other training hyperparameters are kept identical. Across most of the evaluated
+latency range, the range-conditioned model achieves a lower cutoff rate than the fixed-budget models
+at comparable response latencies. Moreover, the circular markers span a range of inference-time
+budget color, demonstrating that a single model can be adjusted to different latency-cutoff trade-offs
+at inference time. In contrast, the fixed-budget models require a separately trained model for each
+target operating point.
+Overall, these results indicate that training a single EOT model with a distribution of response-time
+budgets is preferable to training separate models for individual fixed budgets.
+6
+Limitations
+TurnMaster relies on synthetic speech and conversations, which enable controlled, large-scale data
+generation but may not fully capture the acoustic, prosodic, temporal, and interactional variability
+of real human-machine conversations. In particular, pause distributions, disfluencies, hesitations,
+and turn-taking patterns may differ from those observed in real-world interactions. In addition, the
+benchmarking of the proposed variants remains incomplete, and the evaluation was conducted under
+emulated streaming conditions rather than within a complete real-time voicebot pipeline.
+7
+Conclusions
+We introduced TurnMaster, a large-scale synthetic benchmark for both training and evaluating
+end-of-turn detection in English task-oriented dialogue. The dataset combines speech, transcripts,
+dialogue structure, speaker variation, and controlled temporal perturbations. We also proposed a
+streaming Conformer-Transducer conditioned on a response-time budget. Experiments show that
+the model can adjust its response-time at inference time and achieve a competitive latency/cutoff
+trade-off. Moreover, the proposed model trained on TurnMaster generalizes well on EOTBench, an
+out-of-domain test set.
+9
+
+
+Future work will extend the evaluation to the additional TurnMaster variants already generated,
+including LLM-augmented versions. Word-level timestamps could support more realistic pause
+modelling and silence insertion. Context-sensitive LLM-based disfluency generation may likewise
+provide more natural hesitations, repetitions, and self-repairs. Finally, further experiments could in-
+vestigate pretrained initialization and evaluate the models in integrated voicebot systems. Preliminary
+results obtained by fine-tuning a GigaSpeech-pretrained Conformer-Transducer XL model [7] on
+several TurnMaster variants are promising.
+References
+[1] Loïc Barrault, Yu-An Chung, Mariano Coria Meglioli, David Dale, Ning Dong, Mark Dup-
+penthaler, Paul-Ambroise Duquenne, Brian Ellis, Hady Elsahar, Justin Haaheim, et al. Seamless:
+Multilingual expressive and streaming speech translation. arXiv preprint arXiv:2312.05187,
+2023.
+[2] Paweł Budzianowski, Tsung-Hsien Wen, Bo-Hsiang Tseng, Iñigo Casanueva, Stefan Ultes,
+Osman Ramadan, and Milica Gaši´c. MultiWOZ - a large-scale multi-domain Wizard-of-Oz
+dataset for task-oriented dialogue modelling. In Ellen Riloff, David Chiang, Julia Hockenmaier,
+and Jun’ichi Tsujii, editors, Proceedings of the 2018 Conference on Empirical Methods in
+Natural Language Processing, pages 5016–5026, Brussels, Belgium, October-November 2018.
+Association for Computational Linguistics.
+[3] Bill Byrne, Karthik Krishnamoorthi, Chinnadhurai Sankar, Arvind Neelakantan, Ben Goodrich,
+Daniel Duckworth, Semih Yavuz, Amit Dubey, Kyu-Young Kim, and Andy Cedilnik.
+Taskmaster-1: Toward a realistic and diverse dialog dataset. In Kentaro Inui, Jing Jiang,
+Vincent Ng, and Xiaojun Wan, editors, Proceedings of the 2019 Conference on Empirical
+Methods in Natural Language Processing and the 9th International Joint Conference on Natural
+Language Processing (EMNLP-IJCNLP), pages 4516–4525, Hong Kong, China, November
+2019. Association for Computational Linguistics.
+[4] Jean Carletta, Simone Ashby, Sebastien Bourban, Mike Flynn, Maël Guillemot, Thomas Hain,
+Jaroslav Kadlec, Vasilis Karaiskos, Wessel Kraaij, Melissa Kronenthal, Guillaume Lathoud,
+Mike Lincoln, Agnes Lisowska, Iain A. McCowan, Wilfried Post, Dennis Reidsma, and Pierre
+Wellner. The ami meeting corpus: A pre-announcement. In Machine Learning for Multimodal
+Interaction: Second International Workshop, MLMI 2005, 2005.
+[5] Shuo-Yiin Chang, Bo Li, Tara Sainath, Chao Zhang, Trevor Strohman, Qiao Liang, and
+Yanzhang He. Turn-Taking Prediction for Natural Conversational Speech. In Interspeech 2022,
+pages 1821–1825, 2022.
+[6] Shuo-Yiin Chang, Rohit Prabhavalkar, Yanzhang He, Tara N Sainath, and Gabor Simko. Joint
+endpointing and decoding with end-to-end models. In ICASSP 2019-2019 IEEE International
+Conference on Acoustics, Speech and Signal Processing (ICASSP), pages 5626–5630. IEEE,
+2019.
+[7] Guoguo Chen, Shuzhou Chai, Guan-Bo Wang, Jiayu Du, Wei-Qiang Zhang, Chao Weng, Dan
+Su, Daniel Povey, Jan Trmal, Junbo Zhang, Mingjie Jin, Sanjeev Khudanpur, Shinji Watanabe,
+Shuaijiang Zhao, Wei Zou, Xiangang Li, Xuchen Yao, Yongqing Wang, Zhao You, and Zhiyong
+Yan. Gigaspeech: An evolving, multi-domain asr corpus with 10,000 hours of transcribed audio.
+In Interspeech 2021, pages 3670–3674, 2021.
+[8] Christopher Cieri, David Graff, Owen Kimball, Dave Miller, and Kevin Walker. Fisher english
+training speech part 1 speech, 2004. LDC2004S13.
+[9] George Close, Kris Hong, Thomas Hain, and Stefan Goetze. Whisqa: Non-intrusive speech
+quality prediction using whisper encoder features. In International Conference on Speech and
+Computer, pages 39–51. Springer, 2025.
+[10] Alexandre Défossez, Laurent Mazaré, Manu Orsini, Amélie Royer, Patrick Pérez, Hervé Jégou,
+Edouard Grave, and Neil Zeghidour. Moshi: a speech-text foundation model for real-time
+dialogue. arXiv preprint arXiv:2410.00037, 2024.
+10
+
+
+[11] Brecht Desplanques, Jenthe Thienpondt, and Kris Demuynck. Ecapa-tdnn: Emphasized channel
+attention, propagation and aggregation in tdnn based speaker verification. In Interspeech 2020,
+page 3830–3834. ISCA, Oct 2020.
+[12] Karthik Pandia Durai, Jeena Prakash, Manickavela Arumugam, Kadri Hacioglu, S Pavankumar
+Dubagunta, Andreas Stolcke, Shankar Venkatesan, Aravind Ganapathiraju, et al. Improving
+endpoint detection in end-to-end streaming asr for conversational speech. arXiv preprint
+arXiv:2505.17070, 2025.
+[13] Erik Ekstedt and Gabriel Skantze. Voice Activity Projection: Self-supervised Learning of
+Turn-taking Events. In Interspeech 2022, pages 5190–5194, 2022.
+[14] Luciana Ferrer, Elizabeth Shriberg, and Andreas Stolcke. A prosody-based approach to end-
+of-utterance detection that does not require speech recognition. In 2003 IEEE International
+Conference on Acoustics, Speech, and Signal Processing, 2003. Proceedings.(ICASSP’03).,
+volume 1, pages I–I. IEEE, 2003.
+[15] John J. Godfrey and Edward Holliman. Switchboard-1 release 2, 1993. LDC97S62.
+[16] Anmol Gulati, James Qin, Chung-Cheng Chiu, Niki Parmar, Yu Zhang, Jiahui Yu, Wei Han,
+Shibo Wang, Zhengdong Zhang, Yonghui Wu, and Ruoming Pang. Conformer: Convolution-
+augmented transformer for speech recognition. In Interspeech 2020, pages 5036–5040, 2020.
+[17] Mattias Heldner, Jens Edlund, Anna Hjalmarsson, and Kornel Laskowski. Very short utterances
+and timing in turn-taking. In Interspeech, pages 2837–2840, 2011.
+[18] Hangrui Hu, Xinfa Zhu, Ting He, Dake Guo, Bin Zhang, Xiong Wang, Zhifang Guo, Ziyue
+Jiang, Hongkun Hao, Zishan Guo, Xinyu Zhang, Pei Zhang, Baosong Yang, Jin Xu, Jingren
+Zhou, and Junyang Lin. Qwen3-tts technical report, 2026.
+[19] Adam Janin, Don Baron, Jane Edwards, Dan Ellis, David Gelbart, Nelson Morgan, Barbara
+Peskin, Thilo Pfau, Elizabeth Shriberg, Andreas Stolcke, and Chuck Wooters. The icsi meeting
+corpus. In Proceedings of the IEEE International Conference on Acoustics, Speech, and Signal
+Processing (ICASSP 2003), pages I–364–I–367, 2003.
+[20] Freeman Jiang, Ramon Sanabria, Soham Deshmukh, Bandhav Veluri, Simon Michael Vuch
+Williams, Elliott K Suen, Garreth Lee, Kevin Yoonho Choi, Takuya Umeki, Riku Kubo, et al.
+Turnbench: A multi-domain benchmark for turn-taking dynamics in spoken dialogue. arXiv
+preprint arXiv:2608.25218, 2026.
+[21] Guojian Li, Chengyou Wang, Hongfei Xue, Shuiyuan Wang, Dehui Gao, Zihan Zhang, Yuke
+Lin, Wenjie Li, Longshuai Xiao, Zhonghua Fu, and Lei Xie. Easy turn: Integrating acoustic
+and linguistic modalities for robust turn-taking in full-duplex spoken dialogue systems, 2025.
+[22] LiveKit.
+Eot-bench
+metrics
+implementation.
+GitHub
+repository,
+2026.
+eot_harness/metrics.py, accessed August 31, 2026.
+[23] Angelika Maier, Julian Hough, and David Schlangen. Towards deep end-of-turn prediction for
+situated spoken dialogue systems. Proceedings of INTERSPEECH 2017, 2017.
+[24] Ryo Masumura, Tomohiro Tanaka, Atsushi Ando, Ryo Ishii, Ryuichiro Higashinaka, and Yushi
+Aono. Neural dialogue context online end-of-turn detection. In Proceedings of the 19th Annual
+SIGdial Meeting on Discourse and Dialogue, pages 224–228, 2018.
+[25] Hyunjong Ok, Suho Yoo, and Jaeho Lee. Speculative end-turn detector for efficient speech chat-
+bot assistant. In Proceedings of the 64th Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers), pages 45184–45197, 01 2026.
+[26] Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur. Librispeech: An
+asr corpus based on public domain audio books. In 2015 IEEE International Conference on
+Acoustics, Speech and Signal Processing (ICASSP), pages 5206–5210, 2015.
+[27] Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya
+Sutskever. Robust speech recognition via large-scale weak supervision, 2022.
+11
+
+
+[28] Anirudh Raju, Aparna Khare, Di He, Ilya Sklyar, Long Chen, Sam Alptekin, Viet Anh Trinh,
+Zhe Zhang, Colin Vaz, Venkatesh Ravichandran, et al. Two-pass endpoint detection for speech
+recognition. In 2023 IEEE Automatic Speech Recognition and Understanding Workshop (ASRU),
+pages 1–8. IEEE, 2023.
+[29] Antoine Raux and Maxine Eskenazi. Optimizing endpointing thresholds using dialogue features
+in a spoken dialogue system. In Proceedings of the 9th SIGdial Workshop on Discourse and
+Dialogue, pages 1–10, 2008.
+[30] Antoine Raux and Maxine Eskenazi. Optimizing endpointing thresholds using dialogue features
+in a spoken dialogue system. In David Schlangen and Beth Ann Hockey, editors, Proceedings
+of the 9th SIGdial Workshop on Discourse and Dialogue, pages 1–10, Columbus, Ohio, June
+2008. Association for Computational Linguistics.
+[31] Dima Rekesh, Nithin Rao Koluguri, Samuel Kriman, Somshubra Majumdar, Vahid Noroozi,
+He Huang, Oleksii Hrinchuk, Krishna Puvvada, Ankur Kumar, Jagadeesh Balam, and Boris
+Ginsburg. Fast Conformer with Linearly Scalable Attention for Efficient Speech Recognition.
+arXiv e-prints, page arXiv:2305.05084, May 2023.
+[32] Elizabeth Shriberg. To “errrr” is human: Ecology and acoustics of speech disfluencies. Journal
+of the International Phonetic Association, 31(1):153–169, 2001.
+[33] Shuzheng Si, Wentao Ma, Haoyu Gao, Yuchuan Wu, Ting-En Lin, Yinpei Dai, Hangyu Li, Rui
+Yan, Fei Huang, and Yongbin Li. Spokenwoz: A large-scale speech-text benchmark for spoken
+task-oriented dialogue agents. In A. Oh, T. Neumann, A. Globerson, K. Saenko, M. Hardt,
+and S. Levine, editors, Advances in Neural Information Processing Systems, volume 36, pages
+39088–39118. Curran Associates, Inc., 2023.
+[34] Gabriel Skantze. Turn-taking in conversational systems and human-robot interaction: a review.
+Computer Speech & Language, 67:101178, 2021.
+[35] Hagen Soltau, Izhak Shafran, Mingqiu Wang, Abhinav Rastogi, Wei Han, and Yuan Cao. DSTC-
+11: Speech aware task-oriented dialog modeling track. In Yun-Nung Chen, Paul Crook, Michel
+Galley, Sarik Ghazarian, Chulaka Gunasekara, Raghav Gupta, Behnam Hedayatnia, Satwik
+Kottur, Seungwhan Moon, and Chen Zhang, editors, Proceedings of the Eleventh Dialog System
+Technology Challenge, pages 226–234, Prague, Czech Republic, September 2023. Association
+for Computational Linguistics.
+[36] Dávid Sztahó and Attila Fejes. Effects of language mismatch in automatic forensic voice
+comparison using deep learning embeddings. Journal of Forensic Sciences, 68(3):871–883,
+2023.
+[37] Steve Tauroza and Desmond Allison. Speech rates in british english. Applied Linguistics,
+11(1):90–105, March 1990.
+[38] Sathvik Udupa, Shinji Watanabe, Petr Schwarz, and Jan Cernocky. Streaming endpointer for
+spoken dialogue using neural audio codecs and label-delayed training. In 2025 IEEE Automatic
+Speech Recognition and Understanding Workshop (ASRU), pages 1–8. IEEE, 2025.
+[39] Yan Zhang, Zhen-min Tang, Yan-ping Li, and Yang Luo. A hierarchical framework approach for
+voice activity detection and speech enhancement. The Scientific World Journal, 2014(1):723643,
+2014.
+12
+
+
+8
+Appendix
+8.1
+EOT-Bench Evaluation Protocol
+The evaluation follows the implementation provided by LiveKit’s EOT-Bench [22]. Its basic unit is
+a silence span, identified by an utterance identifier and a span index. Each span is labelled either
+hold, corresponding to an intermediate pause during which the system should continue listening, or
+eot, corresponding to a genuine end of turn. Hold spans are filtered according to the duration range
+specified by the evaluation protocol, whereas EOT spans are retained.
+For a confidence threshold θ, the model firing time is the first time at which the predicted EOT
+probability exceeds θ:
+τi(θ) = inf{t : pi(t) > θ},
+(4)
+with τi(θ) = +∞if the threshold is never crossed. Let an action delay a, which specifies the
+minimum silence duration that must elapse before the system is allowed to act on an EoT prediction.
+Then the effective action time is
+eτi(θ, a) = max (a, τi(θ)) .
+(5)
+For a hold span h of duration Dh, a cutoff occurs if the model acts before the span ends or if the
+timeout T expires first:
+Ch(θ, a, T) = I [Dh > T ∨eτh(θ, a) < Dh] .
+(6)
+The cutoff rate is computed over hold spans only:
+CutoffRate(θ, a, T) =
+1
+Nh
+Nh
+X
+h=1
+Ch(θ, a, T),
+(7)
+where Nh denotes the number of evaluated hold spans. Thus, a turn with several intermediate pauses
+contributes several observations to this metric.
+For an EoT span e, the assigned latency is the effective firing time if the model fires before the
+timeout, and T otherwise:
+Le(θ, a, T) =
+eτe(θ, a),
+if eτe(θ, a) ≤T,
+T,
+otherwise.
+(8)
+The mean EoT latency is computed over EoT spans:
+MeanLatency(θ, a, T) = 1
+Ne
+Ne
+X
+e=1
+Le(θ, a, T).
+(9)
+The benchmark sweeps the threshold, action delay, and timeout, and each valid triplet (θ, a, T) yields
+one operating point:
+(CutoffRate(θ, a, T), MeanLatency(θ, a, T)) .
+(10)
+The latency-cutoff trade-off is therefore obtained from a discrete set of policies.
+Note that the resulting operating points are not necessarily uniformly spaced along the cutoff-rate
+axis. Indeed, although the policy parameters may be sampled on regular grids, the cutoff rate is an
+empirical quantity computed from a finite set of hold spans. For fixed temporal parameters, a span
+changes its cutoff status only when the threshold crosses an observed model score. The cutoff rate is
+therefore a stepwise function of the threshold, with possible plateaus and abrupt jumps. If Nh hold
+spans are evaluated, its changes occur in increments of 1/Nh, or in larger increments when several
+spans have identical scores.
+The timeout introduces a similar discreteness, since it affects the cutoff rate only when it crosses
+observed span durations. In addition, in the streaming setting, changing the threshold modifies the first
+threshold-crossing time and can therefore affect both hold-span cutoffs and EoT latency. Different
+policy triplets may consequently produce identical cutoff rates but different latencies. Plateaus,
+repeated points, and non-uniform spacing are thus expected consequences of the finite evaluation set
+and the discrete joint policy sweep.
+13
+
+
+8.2
+Speaker verification methodology
+Because the dataset is large, we sample up to 100 utterances per speaker per split. In addition, we
+keep only audio segments with duration ≥3 seconds, as very short utterances generally degrade
+speaker verification reliability.
+After embedding extraction, we construct 40,000 positive pairs and 40,000 negative pairs for each
+split pair (train-dev, train-test, dev-test). Positive pairs are built from two utterances of the same
+speaker within the same split, while negative pairs are built from utterances of different speakers
+across the two splits. We then compute the Equal Error Rate (EER) and operating thresholds. Results
+are shown in Table 2
+Table 2: Per split-pair speaker verification calibration results
+Split pair
+Pos mean
+Neg mean
+EER (%)
+Thr@EER
+TPR (%)
+train-dev
+0.6696
+0.1543
+3.36
+0.3601
+94.71
+train-test
+0.6740
+0.1509
+3.54
+0.3512
+94.87
+dev-test
+0.6755
+0.1557
+4.17
+0.3455
+94.09
+8.3
+Speech Synthesis with Qwen3-TTS
+A necessary step in constructing a synthetic spoken version of the Taskmaster datasets is the selection
+of an appropriate text-to-speech (TTS) system. The TTS model had to satisfy several practical and
+methodological requirements.
+First, the generated speech had to be of sufficiently high perceptual quality to approximate the
+interaction conditions of a modern voice assistant. Early experiments with XTTS6, including manual
+inspection of hundreds of generated utterances, showed that its output quality was not sufficiently
+convincing for the present use case, especially with respect to the natural rendering of disfluencies.
+In contrast, Qwen3-TTS consistently produced more natural and intelligible speech, with noticeably
+better handling of hesitation phenomena and overall prosodic quality. Although this comparison was
+not conducted as a formal evaluation study, the difference was clear enough in practice to motivate
+the adoption of Qwen3-TTS for the full synthesis pipeline.
+Second, the model had to support voice cloning or speaker conditioning in order to control speaker
+identity and avoid leakage effects across dataset splits. Qwen3-TTS-12Hz-1.7B-Base generates
+speech with a cloned voice and requires a reference audio recording plus its corresponding transcript.
+Finally, the system had to be open-source and lightweight enough to be deployed at scale within
+the computational constraints of this work. The Qwen3-TTS 1.7B-parameter version remains
+computationally manageable for generating several hundred hours of speech with the resources
+available for this work.
+8.4
+Filtering result
+Duration
+Figures 8a and 8b show the relation between the number of words in the reference
+transcript and the duration of the synthesized audio. For better readability, the figure uses a density-
+based representation in logarithmic scale. Three main observations can be drawn from this analysis.
+First, the red regression line indicates a stable positive relationship between transcript length and
+generated speech duration. The corresponding slope is consistent with an average speech rate of
+roughly three words per second, which is broadly plausible for English conversational speech [37].
+This suggests that the majority of the generated utterances behave as expected.
+Second, a dense horizontal band is visible near the maximum duration, largely independent of
+transcript length. This means that some short transcripts are associated with unusually long synthe-
+sized utterances, while some long transcripts appear compressed against the duration ceiling. The
+former cases are suggestive of synthesis failures or severe generation artifacts, whereas the latter may
+correspond to truncated realizations that could not be fully generated within the duration limit of 20
+seconds.
+6https://huggingface.co/coqui/XTTS-v2
+14
+
+
+(a) Entire raw dataset. Suspicious samples at the 20
+second ceiling and 1 word count are visible.
+(b) Entire curated dataset. Supicious samples at the 20
+second ceiling and 1 word count are mostly removed.
+Figure 8: Word count and duration per sample.
+Third, the figure reveals outliers, especially among short transcripts. In particular, some utterances
+containing only one or a few words have durations extending far beyond what would be expected
+under normal speech timing. These cases are again indicative of potentially abnormal generations.
+bin
+Parakeet_count
+Parakeet_percent
+Whisper_count
+Whisper_percent
+0-0.1
+381845
+69.57
+413006
+75.24
+0.1-0.2
+58028
+10.57
+49938
+9.10
+0.2-0.3
+38968
+7.10
+30542
+5.56
+0.3-0.5
+27546
+5.02
+20731
+3.78
+0.5-1.0
+20524
+3.74
+16092
+2.93
+1.0+
+21985
+4.01
+18587
+3.39
+Table 3: WER Bin Distribution for Whisper-Large-V3 and Parakeet-CTC-1.1B on the raw TurnMaster
+dataset
+Dual ASR Filtering
+The goal is to decide on a WER threshold that is selective enough to remove
+obvious synthesis failures while remaining conservative enough to preserve the bulk of the dataset,
+including moderately difficult but valid samples. To guide this choice Table 3 reports the distribution
+of utterances across several WER bins for both ASR systems.
+15

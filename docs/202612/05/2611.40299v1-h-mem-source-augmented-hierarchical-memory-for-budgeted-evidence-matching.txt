@@ -1,0 +1,1921 @@
+1
+H-Mem+: Source-Augmented Hierarchical Memory
+for Budgeted Evidence Matching
+Shaoning Zeng, Wen Huang, Haoran Sun, Jianhang Zhou, Bob Zhang, and Yong Xu
+Abstract—Long-term dialogue question answering requires
+matching a query to source records that may be distributed
+across sessions. Finding the highest-scoring record can still leave
+out evidence needed for the answer. H-Mem+ uses source-
+augmented hierarchical memory to combine candidates from
+episode summaries and original dialogue windows. It reranks
+them with a local cross-encoder, and packs the linked source turns
+within a fixed evidence budget of 2,048 BERT wordpieces. We
+derive conditional bounds on ancestor-index retention and hier-
+archical routing scores, and distinguish missing candidates from
+evidence omitted during ranking and packing. On LoCoMo10, H-
+Mem+ answers all 1,986 questions, achieving factual F1 of 0.5995
+on 1,540 non-adversarial questions and 75.11% correct refusal
+on 446 adversarial questions. On a retrospective paired sample
+of 50 questions from one development conversation, H-Mem+
+uses 95.04% fewer retrieval-plus-answer API tokens than our
+HiGMem integration, with factual F1 of 0.4695 versus 0.3911 on
+the 40 factual questions in the sample. The token comparison
+covers online retrieval and answering and excludes memory
+construction and local computation. Source code of this paper
+can be found at https://github.com/UESTC-HZ/H-Mem.
+Index Terms—Coarse-to-fine retrieval, hierarchical memory,
+information-theoretic analysis, llm agents, long-term memory,
+memory compression, pattern recognition.
+I. INTRODUCTION
+L
+ONG-TERM dialogue memory helps large language
+model (LLM) agents maintain coherent interactions
+across sessions [55]. An assistant can recall preferences stated
+in an earlier conversation, carry forward decisions about an
+ongoing task, and connect a new request with relevant past
+events [5], [6]. Such continuity is valuable when a task evolves
+over weeks or months, as new information can be interpreted
+in the context of the user’s earlier goals. Longitudinal bench-
+marks such as LoCoMo evaluate these capabilities through
+questions and summaries that draw on events across sessions
+[7]. Reliable access to earlier exchanges is therefore critical
+factor to building assistants that support sustained interactions.
+Retrieval-based memory systems organize interaction histo-
+ries for later access. MemoryBank retrieves stored memories
+by similarity, while RAPTOR and HiGMem use summary
+hierarchies to guide access to text [9], [11], [22]. Information
+bottleneck and multi-resolution analysis provide complemen-
+tary views of what a compact representation can retain at
+different scales [24], [33]. Coarse-to-fine search uses those
+scales to narrow the candidate set and limit scoring work, as
+in H-Mem’s position-index routing [14], [38]. LoCoMo and
+LongMemEval assess long-term memory on questions drawn
+S. Zeng and W. Huang contributed equally to this work and share first
+authorship.
+from interactions across sessions [7], [48]. However, retrieving
+the highest-scoring record does not show that the selected
+set covers the evidence needed to answer. Identifying who
+attended an event and when it occurred can require records
+from different sessions or subtrees. Candidate generation can
+miss a relevant record entirely. Ranking and packing can
+also omit a record already retrieved. The question is how
+retrieval can recover the records that jointly support an answer
+under a fixed context budget. Addressing this question requires
+distinguishing candidate availability from evidence delivery,
+and evaluating answer quality separately from retrieval-score
+guarantees and resource consumption.
+We propose H-Mem+, a source-augmented hierarchical
+memory for budgeted evidence matching in long-term dia-
+logues. H-Mem narrows the search through top-down index
+routing [14]. H-Mem+ retains the summary hierarchy and
+adds a separate retrieval path over original dialogue windows,
+so source evidence can enter the candidate pool even when
+summary search misses it. A local cross-encoder reranks
+the combined candidates, and the packing step admits dedu-
+plicated source turns within a fixed evidence budget. The
+contributions are as follows.
+• Conditional Hierarchical Memory Guarantees. We
+derive conditional results for ancestor-index retention,
+routing scores, depth, and averaging stability. We show
+why preserving the best similarity score can leave set
+recall low.
+• Source-Augmented Evidence Selection. We develop a
+source-augmented retrieval pipeline and distinguish ev-
+idence missing from the candidate set from evidence
+omitted during ranking and packing.
+• Answer Quality and API-Token Efficiency. We evaluate
+answer quality on LoCoMo10 and API token use on
+fixed paired samples. Matched ablations assess the source
+candidate path and the reranker.
+The remainder of this paper is organized as follows. Related
+work and the gap are stated in Section II-A. Section III
+presents the architecture and derives the four results, each
+architectural component followed by the analysis of that com-
+ponent. Section IV reports the measured results, the model-
+level validation, and a discussion of what the evidence does
+and does not establish. Section V concludes this paper.
+II. RELATED WORK
+A. Long-Term Memory for LLM Agents
+Retrieval-augmented generation established the pattern of
+storing external text and fetching it at inference time [2], [15],
+arXiv:2611.40299v1  [cs.AI]  30 Nov 2026
+
+
+2
+Domain
+N₁
+Category
+N₂
+Trace
+N₃
+Episode
+N₄
+Example path
+Query
+L = 4, branching factor k = 10
+Each unit stores (z, p, C)
+Query q
+Episode summaries
+Original dialogue windows
+Dense and lexical search
+Lexical search
+Candidate union  C (q)  Cₓ(q)
+ₛ
+∪
+Cross-encoder reranking
+Source-turn packing
+Top 10 candidates considered, 2,048 BERT wordpieces
+(a)
+(b)
+Fig. 1. Hierarchical index and evidence selection. (a) H-Mem index and routing. The inherited index organizes units at four levels. A unit stores a semantic
+vector z, a position index p, and child indices C. The highlighted path illustrates coarse-to-fine routing through a subset of branches. (b) H-Mem+ evidence
+selection. H-Mem+ combines candidates from episode summaries and original dialogue windows, reranks the union with a cross encoder, and packs linked
+source turns. Packing considers the ten highest-ranked candidates within a 2,048-wordpiece budget (see Section III-D).
+and agent memory inherits it while adding write and update,
+because memory is produced by the agent’s own interaction
+stream and changes as that stream continues [5]. Memory is
+accordingly treated as one of the core modules that must keep
+adapting if an agent is to learn over its lifetime [16], and
+memory-augmented agents have been built for embodied open-
+world tasks as well as for dialogue [17].
+The conference baselines also include the LoCoMo full-
+context setting [7] and ReadAgent [53], which combines gist
+memory with access to the original passages. Work on agent
+memory can be grouped by the structure imposed on the
+store. Flat systems keep all units at one level and retrieve
+by similarity. MemoryBank encodes memories as vectors and
+retrieves by cosine similarity [9], Generative Agents scores
+a single stream by recency, importance and relevance [6],
+and Mem0 combines vector and graph storage [18]. Their
+cost is structural. The similarity computation is against the
+whole store, so cost grows with the number of stored units,
+which is the regime quantified in Section IV-C. Structured
+systems trade that cost for organization, relating units through
+explicit edges as in A-MEM’s self-organizing note network
+[19] or HippoRAG’s hippocampal-index analogue [20]. They
+represent relations faithfully but must maintain and traverse the
+structure, and their retrieval guarantees are not characterized.
+Hierarchical systems are the closest to this paper. MemGPT
+pages information between a small main context and external
+storage under an operating-system analogy [10]. MemoryOS
+develops that analogy into explicit tiers [12], and RAPTOR
+recursively clusters and summarizes text into a tree, retrieving
+at several levels of abstraction [11]. Work in this direction
+continues. HiMem builds a two-level episode–note hierarchy
+for long-horizon dialogue and reconsolidates knowledge that
+later turns contradict [21], and HiGMem uses event summaries
+as semantic anchors so that the model reads only the turns
+worth reading [22]. Both report LoCoMo results with GPT-
+4o-mini as their main backbone, HiGMem adding a Qwen2.5-
+3B comparison, whereas our protocol (see Section IV-A)
+runs every method under one setting across six open-weight
+backbones, so cross-paper headline numbers are not directly
+comparable. A third system has to be separated by name.
+H-Mem [23] appeared in the same EACL volume as our
+conference version, shares our acronym, evaluates on the same
+benchmark and cites this line of work, but is a distinct system;
+throughout this paper H-MEM means ours [14]. It identifies
+coarse evidence localization as a limitation of hierarchical
+retrieval. Section III-C characterizes this limitation through
+a bound on the gap to exhaustive search and conditions for
+exact descent. HiGMem’s motivation bears directly on this
+paper. It observes that hierarchical systems which rank solely
+by vector similarity return redundant evidence sets, in which
+many superficially similar turns add little recall while lowering
+precision and raising answer-stage cost. That is the qualitative
+form of the problem whose quantitative form we give in
+Section III-C. What these systems share with H-MEM is
+the multi-level organization. What they lack is an analysis
+saying how much information a level may discard, how good
+a descending retrieval is relative to exhaustive search, or how
+deep the hierarchy should be.
+B. Information-Theoretic and Multi-Scale Views
+The information bottleneck formalizes representation as a
+trade-off between compressing an input and retaining what
+
+
+3
+is relevant to a target [24], both as an explanatory account
+of deep network training [25] and as a training principle
+through variational bounds [26], with the data processing
+inequality constraining information along any deterministic
+chain [27] and caveats arising when the deterministic case
+is pushed too far [28], [29]. Amjad and Geiger [29] identify
+ill-posed or piecewise-constant IB objectives in deterministic
+networks and limitations of using that objective to characterize
+desirable representations. We therefore distinguish conditional
+index-entropy statements from claims about task-optimal se-
+mantic representations. Hu et al. [31] survey IB theory and
+applications to pattern analysis and representation learning.
+Task-specific extensions include the two-stream bottleneck
+of Wu and Deng [30] for unknown-object detection, where
+standard and reverse objectives separate relevant and irrelevant
+representations. That visual-learning setting differs from our
+memory pipeline, but illustrates why an information objective
+must be tied to its downstream task. Representing a signal
+at several resolutions is equally classical. Scale-space theory
+builds a family of smoothed representations [32] and multires-
+olution analysis formalizes the resulting decomposition [33],
+with hierarchical feature pyramids as the learned counterpart
+[34] and agglomerative clustering as the algorithmic one [35].
+This literature supplies our tools, but its objects are not ours.
+An information bottleneck analysis often studies encoders
+against a task variable. Our focus instead is a stack of
+coarsening layers whose unit counts are fixed by a branching
+factor and whose entries are reached by index rather than
+by exhaustive scoring. Conversely, the memory work above
+invokes compression informally without stating a bound. What
+is missing is the composition of the two, namely a chain of
+deterministic abstractions whose retention, total compression
+and information ordering can be written in terms of the
+architecture’s own quantities. Section III-B also makes explicit
+that the data processing inequality constrains the direction of
+information flow only, and therefore cannot by itself support
+an optimality claim.
+The closest work to this paper is a recent formalism that
+decomposes hierarchical memory into extraction, coarsening
+and traversal operators and uses that decomposition to compare
+eleven existing systems [36]. Its notation is compatible with
+ours, and it supplies a shared vocabulary for the design space.
+What it leaves open is the quantitative side, namely how much
+a level retains, how much worse a descending retrieval is than
+exhaustive search, and how deep a hierarchy should be; its au-
+thors also record the static-hierarchy assumption as the central
+limitation of the account. The same openness is acknowledged
+from a systems perspective, one recent lifecycle-memory study
+stating that its design does not depend on a particular number
+of layers being uniquely optimal [37].
+C. Coarse-to-Fine Retrieval and the Cost of Memory
+Retrieval from a multi-level structure is coarse-to-fine
+search. Descend through progressively finer partitions instead
+of scanning the finest level, an idea with a long history
+in detection [38] and with approximate nearest-neighbour
+search as its scalable form, from locality-sensitive hashing
+[39] through graph and quantization indexes [40] to large-
+scale vector search libraries [41], [42]. These methods bound
+distance error to the true nearest neighbour under probabilistic
+assumptions about the index. Our Assumption 2 is a different
+condition in the same spirit, in that it bounds how well
+a coarse unit’s similarity proxies the best similarity in its
+subtree, but its purpose is to make the bound estimable on
+a query sample, so that the retrieval guarantee can be checked
+rather than assumed. A further difference is that our units are
+semantic abstractions produced by a language model rather
+than geometric partitions of a metric space, which is why
+the condition is stated as a measurable error rather than as
+a probabilistic guarantee. Figure 2 illustrates one such routing
+transition.
+(a)
+Subtree A
+Subtree B
+Similarity score
+Proxy s
+Envelope V
+Proxy ± εℓ
+(b)
+V(A) − V(B) ≤ 2εℓ
+Rank active
+set Aℓ
+Retain
+top-k
+Expand
+their children
+Accumulated score gap ≤ 2 Σ εℓ
+Fig. 2. Subtree-envelope error for one routing transition. (a) Proxy scores and
+subtree envelopes. In the active set Aℓ, subtree A has the largest envelope V
+and subtree B has the highest proxy score s. The horizontal intervals show
+the admissible error εℓ. (b) One routing transition. The proxy ranking and the
+two envelope errors bound the score gap by 2εℓ. Routing retains the top-k
+candidates and expands their children to form the next active set. Summing
+the transition bounds gives Theorem 2.
+Memory decay and reinforcement have likewise been stud-
+ied extensively. The forgetting curve gives an exponential
+account of retention over time [43] and is adopted directly
+by MemoryBank. Consolidation describes how initially la-
+bile traces stabilize, and catastrophic forgetting motivates
+regularization- and rehearsal-based update rules [44], with
+complementary learning systems explaining why an architec-
+ture would separate a fast, detail-rich store from a slow, struc-
+tured one [45] and hierarchical process memory proposing
+temporally receptive hierarchies as the organizing principle
+[46]. A recent preprint takes the complementary route on
+the update side, fusing a sliding window with an exponential
+moving average for preference weights and justifying the fused
+estimator statistically, once as a posterior expectation and once
+as a simplified Kalman filter [47]. That justification concerns
+the estimator under a noise model, whereas the multiplicative
+feedback rule analysed below is not an estimator, so the two
+are not substitutes. Our Theorem 4 isolates one mechanism by
+which a hierarchy obtains stability for free, since averaging
+over children damps a sparse update, which is a property of
+the aggregation operator rather than of a learning rule, and
+
+
+4
+which is what separates content stability from the structural
+observation that a coarser layer has fewer units to touch in the
+first place.
+Retrieval quality is itself a two-stage problem in the broader
+literature, and that literature bears directly on what this paper
+measured. A first stage generates candidates with a cheap
+representation – sparse, as in BM25 [3], or dense, as in dual-
+encoder retrieval [2] – and a second scores the candidates
+against the query with a model that reads both. Re-ranking
+with a cross encoder [1] is the standard form of the second
+stage, and the measured gap between the two stages is what
+motivates it. A bi-encoder compresses the query and the pas-
+sage separately, so it can only compare where the compressed
+representations happen to align.
+For long-term dialogue, candidate generation must balance
+broad semantic matching with the recovery of specific names,
+dates, and relations. H-Mem+ searches episode summaries and
+original dialogue windows, then jointly scores the question
+and each candidate before packing its linked source turns. The
+ablations in Section IV-D test the source candidate path and
+the choice of reranker. Separately, Proposition 1 shows how a
+routing rule that commits to one subtree can preserve the best
+match while losing other relevant items. This explains why a
+score certificate alone leaves the evidence set undetermined.
+D. Benchmarks and Positioning
+Evaluation has driven much of the progress. LoCoMo
+[7] provides multi-session dialogues with question–answer
+pairs spanning recall, multi-hop synthesis, temporal reasoning,
+open-domain knowledge and unanswerable queries, and is
+the benchmark we use. LongMemEval [48] targets long-term
+interactive memory in assistants. A parallel line measures
+whether long inputs are used at all. RULER [49] probes
+effective context length and the “lost in the middle” effect
+[8] shows that a long context can be present yet unused,
+which is a reason to evaluate memory architectures on retrieval
+rather than on context length. None of these benchmarks
+measures the quantities our analysis predicts, such as per-layer
+entropy and retention, subtree envelope error, the dominance
+profile of content over structural change, and the information
+ordering across layers, so benchmark scores cannot stand in
+for evidence about the theory.
+The gap this paper addresses is thus not the absence of
+hierarchical memory systems, of which there are several,
+but the absence of an analysis of them. We do three things
+differently. First, we state the retention, retrieval, depth and
+stability results in terms of the architecture’s own parameters,
+so that design decisions follow from a cost model rather than
+from tuning. Second, we state each assumption as a quantity
+that can be estimated on data, such as layer occupancy, subtree
+envelope error and minority change, to support empirical
+assessment of the bounds. Third, we separate measured from
+model-level evidence throughout, because performance on a
+benchmark does not by itself establish why a system works.
+III. GUARANTEES FOR HIERARCHICAL MEMORY
+A. Overall Architecture and Notation
+The inherited H-Mem index organizes interaction memory
+into L layers of semantic resolution (see Section II-B for
+the multi-scale lineage this follows). We formalize it as
+H = (L, A, E), where L = {M1, . . . , ML} is the layer
+sequence, A = {A1, . . . , AL−1} are the abstraction (aggre-
+gation) operators with Aℓ: Mℓ+1 →Mℓ, and E = {Eℓ} are
+the per-layer encoders.
+Layer ℓcontains Mℓ= {mℓ,1, . . . , mℓ,Nℓ} memory units.
+Throughout, we index layers so that ℓ= 1 is the coarsest and
+ℓ= L the finest, i.e. N1 < N2 < · · · < NL, and the parent–
+child direction runs from coarse to fine. Each unit mℓ,i stores
+a semantic vector zℓ,i = Eℓ(·) ∈RD, a positional index pℓ,i,
+and child indices Cℓ,i pointing to its sub-units in layer ℓ+ 1.
+With branching kℓwe have Nℓ+1 = Nℓkℓ, and for uniform
+branching k,
+Nℓ= Ntotal k ℓ−L,
+(1)
+where Ntotal = NL is the number of stored episodes. Equa-
+tion (1) is an idealized balanced-tree model, not an invariant of
+the measured stores. H-Mem+ additionally retains source turns
+and their provenance links outside this summary index. Fig-
+ure 3 previews the routing surrogate that combines this layer-
+size model with a penalty for abstraction (see Section III-E).
+Depth increment u = L − 1
+(a) Entry scoring
+(b) Per-layer terms
+cNtotal / ku
+uB
+Geometric decrease
+Linear increase
+J(u) = cNtotal / ku + uB
+Clip the optimum, then compare floor and ceiling.
+Fig. 3. Depth trade-off in the routing surrogate (see Eq. (11)). As u = L−1
+increases, (a) the entry scoring cost decays geometrically and (b) the per-level
+cost and abstraction penalty grow linearly. Their sum J(u) is strictly convex.
+The feasible integer solution follows by clipping the stationary point to the
+feasible interval and comparing its floor and ceiling.
+H-Mem [14] uses four semantic scales, from global do-
+mains and thematic categories to traces that summarize local
+sequences and episodes that store fine-grained interactions and
+the user profile. The top three layers index the episode content.
+Semantic aggregation defines the scales, and a shared sentence
+encoder supports similarity comparisons across them. In the
+balanced model, Nℓcounts the units at each scale and k gives
+the ratio between adjacent scales (see Eq. (1)).
+B. Hierarchical Encoding and Information Compression
+The implementation extracts layer-specific text and embeds
+those texts; a parent can be reused by a similarity-based
+insertion rule. It does not recompute every parent embedding
+
+
+5
+as the mean of its children. We therefore distinguish the
+implemented summary index from the following conditional
+aggregation model. In that model,
+zℓ,i = Eℓ
+
+1
+kℓ,i
+X
+j∈Cℓ,i
+zℓ+1,j
+
+,
+wℓ,i =
+1
+kℓ,i
+X
+j∈Cℓ,i
+wℓ+1,j.
+(2)
+Determinism suffices for a data-processing statement; averag-
+ing is an additional assumption needed for the stability result.
+Neither condition is established for free-form LLM summary
+updates merely by organizing nodes into a tree. Figure 4
+illustrates the distinction between touching an ancestor and
+changing its scalar weight (see Section III-F).
+One update changes m episodes
+(a) Structural reach
+Fixed parent membership
+ΔNℓ / Nℓ ≤ min(m, Nℓ) / Nℓ
+(b) Content change
+Uniform averaging with m < k
+δℓ ≤ (m/k)L−ℓ δL
+Fig. 4. Structural reach and content change after an update to m episodes. (a)
+With fixed parent membership, each changed leaf can touch one ancestor per
+level, giving an upper bound of min(m, Nℓ)/Nℓon the touched fraction. (b)
+Under uniform averaging and minority change, the maximum scalar weight
+change contracts toward coarser levels by the factor m/k at each transition.
+The two branches show analytical bounds under their respective assumptions.
+To make the unit-count entropy statements precise, fix a
+store and a distribution over its episodes. Let UL be a sampled
+episode identifier and Uℓits unique ancestor identifier at layer
+ℓ. For the retention analysis only, Mℓin an entropy or mutual
+information expression denotes Uℓ, not the full vector-valued
+contents of that layer. There are at most Nℓpossible identifiers
+and Uℓis a deterministic function of Uℓ+1. Thus these results
+quantify loss of index resolution. They do not bound the
+semantic information in a source span or the number of API
+tokens it takes to encode it. Assume positive denominator
+entropies whenever a retention ratio is used.
+For adjacent layers, define retention as the mutual informa-
+tion normalized by the entropy of the finer identifier:
+Rℓ= I(Mℓ; Mℓ+1)
+H(Mℓ+1)
+.
+(3)
+Lemma
+1
+(Deterministic
+aggregation).
+Rℓ
+=
+H(Mℓ)/H(Mℓ+1)
+≤
+1, with equality if and only if
+Aℓis injective on the support of Mℓ+1.
+Proof. Determinism gives I(Mℓ; Mℓ+1) = H(Mℓ). By the
+entropy chain rule, equality holds exactly when the finer
+identifier is recoverable from its parent on the support.
+Assumption 1 (Layer occupancy). For an exact count-based
+bound at a given transition, the finer ancestor identifier is
+uniformly distributed: H(Uℓ+1) = log Nℓ+1. Near-uniform
+occupancy alone does not imply this equality; otherwise the
+actual entropy must remain in the denominator.
+Theorem 1 (Information retention bound). Under Assump-
+tion 1 and branching kℓ,
+Rℓ≤
+log Nℓ
+log Nℓ+1
+< 1
+(kℓ> 1).
+(4)
+Proof. Apply the entropy ratio in Lemma 1, using H(Uℓ) ≤
+log Nℓ, H(Uℓ+1) = log Nℓ+1, and Nℓ+1 = kℓNℓ.
+Corollary 1 (Telescoping retention). Rtotal =
+L−1
+Y
+ℓ=1
+Rℓ=
+H(M1)
+H(ML). Under Assumption 1, Rtotal ≤log N1/ log Ntotal.
+Proof. Multiply the adjacent entropy ratios and use H(U1) ≤
+log N1 and H(UL) = log Ntotal.
+Corollary 2 (Depth and index-resolution loss). For a balanced
+tree with uniform branching k > 1, a uniform finest identifier,
+and Ntotal > 1,
+1 −Rtotal(L) ≥(L −1) log k
+log Ntotal
+.
+(5)
+Equality requires uniform occupancy also at the coarsest layer.
+Proof. Substitute log N1 = log Ntotal −(L −1) log k in the
+bound of Corollary 1. Balanced branching and uniform leaves
+give uniform coarse occupancy and attain equality.
+With fixed parents, the interaction record X and its sampled
+episode identifier give the Markov chain X →UL →· · · →
+U1. Data processing yields I(U1; X) ≤· · · ≤I(UL; X), with
+I(Uℓ; X) ≤H(Uℓ) ≤log Nℓ. These inequalities quantify in-
+dex resolution. Extending them to summary contents requires
+a Markov chain among those summaries, a condition that
+separate prompts from X do not establish. H-Mem+’s source
+path retains X, subject to candidate and packing omissions
+(see Proposition 3 and Eq. (8)). Task-specific rate–distortion
+or information-bottleneck optimality remains open.
+C. Top-Down Retrieval and Approximation Optimality
+Retrieval descends the hierarchy. At layer ℓthe algorithm
+scores candidate units against the query q, keeps the best,
+and continues only inside the selected unit’s children, so that
+similarity is never evaluated against all Ntotal episodes.
+To bound the quality of this descent we need a condition
+stating that a coarse unit’s similarity to the query is a usable
+proxy for the best similarity reachable anywhere in its subtree.
+For a unit m ∈Mℓ, define its subtree envelope
+Vℓ(m) =
+max
+c ∈leaves(desc(m)) sim(q, c),
+Φ = max
+m∈ML sim(q, m).
+(6)
+Assumption 2 (Envelope approximation). There exist εℓ≥0
+such that for every query q and every m ∈Mℓ, |sim(q, m) −
+
+
+6
+Algorithm 1 Conditional hierarchical routing (H-Mem refer-
+ence)
+Require: query q, layers M1..ML, beam width k ≥1
+1: A1 ←M1
+2: for ℓ= 1 to L −1 do
+3:
+Bℓ←top -k(Aℓ, q)
+4:
+Aℓ+1 ←S
+m∈BℓCm
+5: end for
+6: return arg maxm∈AL sim(q, m)
+Vℓ(m)| ≤εℓ. Note εL = 0, since at the episode layer the
+envelope is the similarity itself.
+The envelope condition measures how closely the learned
+proxy estimates the best score in an active subtree (as shown
+in Fig. 2). Its error can be estimated on sampled queries.
+Theorem 2 (Retrieval approximation). Under Assumption 2,
+the episode m∗returned by Algorithm 1 satisfies
+sim(q, m∗) ≥Φ −2
+L−1
+X
+ℓ=1
+εℓ.
+(7)
+Proof. Let Mℓ= maxm∈AℓVℓ(m). Initially M1 = Φ. Choose
+a ∈Aℓattaining Mℓand let b maximize proxy similarity over
+Aℓ; b is retained because k ≥1. The envelope condition gives
+Vℓ(b) ≥sim(q, b) −εℓ≥sim(q, a) −εℓ≥Mℓ−2εℓ. Its
+children are expanded, so Mℓ+1 ≥Mℓ−2εℓ. At the leaves
+VL = sim; induction proves the bound.
+Corollary 3 (Exact routing under exact envelopes). If every
+envelope error is zero, Algorithm 1 returns a maximum-
+similarity leaf. This does not imply exact answers to multi-
+source questions.
+Remark 1 (Reader-independent conditional statements). The
+routing and coverage statements contain no reader parameters,
+but their assumptions and the constructed memory still depend
+on the encoders and extraction process. Reader-independent
+notation is not a guarantee of backbone-invariant F1.
+The bound applies to any nonempty beam and controls only
+the best similarity score returned by the reference router. It
+gives no guarantee on beam nesting, set recall, or H-Mem+’s
+packed evidence and answer accuracy.
+Proposition 1 (Set recall is not implied by the score bound).
+Let the stored units have similarities s1 ≥s2 ≥· · · and
+let Tk be the k units of highest similarity. Let a descending
+retrieval commit at layer 2 to a subtree S and return D, the
+k highest-scoring units inside S. Suppose the members of Tk
+are spread over b distinct subtrees at that layer. Then ∆=
+Φ −maxm∈D sim(q, m) = 0 whenever the top unit lies in S,
+while |D ∩Tk| ≤⌈k/b⌉when the members are evenly spread,
+and |D∩Tk| = 1 when each of them lies in a different subtree.
+Proof. ∆depends only on s1 and on whether 1 ∈S; the
+overlap depends on where the remaining k−1 units lie. Placing
+unit 1 in S and units 2, . . . , k outside it gives ∆= 0 and
+|D ∩Tk| = 1, so no bound on ∆implies a bound on the
+overlap.
+The consequence is limited but useful: the score inequality
+alone places no bound on set recall. Additional assumptions
+about how the required evidence is distributed among candi-
+date subtrees are necessary.
+A second consequence follows once a question needs more
+than one memory. Proposition 1 concerns a single answer-
+bearing unit; a multi-hop or enumeration question needs
+several, and each one must survive retrieval on its own.
+Proposition 2 (Cardinality-c coverage). Let a question require
+c distinct memories and let pi be the probability that memory i
+reaches the reader. Then the probability that all c are available
+is at most mini pi, and equals Q
+i pi when the retrieval
+events are independent. Under that independence condition
+and a common per-item recall p, joint coverage is pc. Without
+independence this expression is not an upper bound.
+Proof. The joint event T
+i{i retrieved} is contained in each
+of its marginals, which gives the bound; independence factors
+the joint probability into the product.
+Under independent per-item retrieval with common recall
+p, reaching joint coverage 1 −δ requires p ≥(1 −δ)1/c. This
+is a conditional requirement, not a prescription for a fixed
+candidate depth: the mapping from candidate count to evidence
+coverage has to be measured, and packing can discard retrieved
+sources.
+Corollary 4 (Retrieval cost). Scoring cost is N1+PL
+ℓ=2 kℓfor
+single-path descent and N1 +PL
+ℓ=2 k kℓwhen expanding top-
+k per layer, against NL for exhaustive search. In the historical
+H-Mem configuration [14] (a domains, 100 children per unit
+below the top layer, top-k with k = 10), exhaustive search
+costs O(a · 106 · D) while hierarchical retrieval costs O((a +
+k · 300) · D).
+D. H-Mem+: Source-Augmented Evidence Selection
+H-Mem+ augments the hierarchical summary index with
+a separate candidate path over original dialogue windows.
+It retains each text turn with its session date, speaker, and
+source identifier. Each stored episode links to its contiguous
+source turns. Imported episodes are admitted only when their
+source sequence belongs to the current dialogue. The source
+path retrieves candidates directly from the original turns and
+bypasses summary compression and top-down routing.
+Let Cs(q) be the union of the dense top-50 and idf-overlap
+top-50 episode summaries. Each candidate is rendered with
+its linked source turns. Independently, form a window around
+each original turn using its immediate previous and next
+turns within the same session, and retain the lexical top-
+50 windows, Cx(q). The candidate documents are C(q) =
+Cs(q) ∪Cx(q), with source provenance retained. Ties use
+deterministic input order. There are at most 150 candidate
+documents before source deduplication. The implementation
+uses BERT-based embeddings for summary search and a local
+ms-marco-MiniLM-L-6-v2 cross encoder for question–
+document scoring.
+The cross encoder orders the candidates jointly with the
+question. Only the ten highest-scoring documents are consid-
+ered for packing. In that order, the algorithm proposes their
+
+
+7
+not-yet-selected source turns, sorts the resulting source set
+chronologically, and admits the proposal only if its rendered
+context has at most 2,048 local BERT wordpieces. A rejected
+document does not cause the algorithm to scan candidates
+ranked below ten. The reader sees deduplicated original turns
+and their provenance, not a concatenation of every candidate
+summary. This is a deterministic feasible packing rule, not an
+optimizer of a submodular objective or a knapsack approxi-
+mation scheme.
+Proposition 3 (Source bypass and candidate coverage). For
+a finite-valued interaction record X, summary S, and target
+answer Y , H(Y | X, S) ≤H(Y | S). If S = f(X) is
+deterministic, then I(X; (X, S)) = H(X). Further, if Γ(C)
+denotes the source identifiers linked to a candidate set, then
+Γ(Cs) ⊆Γ(Cs ∪Cx).
+Proof. Conditioning cannot increase conditional entropy; the
+joint representation includes X explicitly. The final inclusion
+is the set-union identity.
+These are availability statements. They neither say that
+summaries alone preserve all facts nor that the larger candidate
+pool improves the packed context: added documents can
+displace useful candidates in the top ten, and a useful source
+can exceed the packing budget.
+Proposition 4 (Candidate and packing omissions). For a query
+with a nonempty set G(q) of required source identifiers, let
+A(q) = Γ(C(q)) and let E(q) ⊆A(q) be the packed source
+identifiers. Define rC = |G ∩A|/|G| and rE = |G ∩E|/|G|.
+Then
+1 −rE = |G \ A|
+|G|
++ |G ∩(A \ E)|
+|G|
+.
+(8)
+If ai = Pr(i /∈A) and bi = Pr(i ∈A, i /∈E) for each i ∈G,
+then Pr(G ⊆E) ≥max{0, 1 −P
+i∈G(ai + bi)}.
+Proof. Because E
+⊆A, the missing evidence partitions
+disjointly into evidence absent from the candidates and evi-
+dence present but not delivered. The probability inequality is
+the union bound over per-source omissions and requires no
+independence assumption.
+The reference evidence is used only to define a diagnostic,
+never as retrieval input. The second term includes both top-
+ten ranking and budget rejection. Thus reducing summary loss
+or improving candidate recall alone does not guarantee higher
+F1. The experiment reports final answers rather than claiming
+this decomposition was measured on every query.
+Local retrieval and reranking make no generative API calls.
+For a query q, the metered online cost is
+Tonline(q) =
+X
+c∈Cret(q)∪Cans(q)
+(T in
+c + T out
+c
+),
+(9)
+where calls include failed attempts with known usage. For
+H-Mem+, Cret is empty; memory-writing cost is a separate
+quantity, not zero. The BERT-wordpiece packing constraint
+is not an API-token bound because the tokenizers differ. Nor
+does it bound the reader’s output length or total prompt, which
+also contains instructions and the question.
+E. Depth of a Conditional Routing Surrogate
+In the balanced occupancy model, deeper hierarchies lose
+more index resolution (see Corollary 2) and are cheaper to
+enter (see Eq. (1)), but they add scoring work at every level
+and discard information. We make this trade-off explicit.
+Model 1 (Retrieval cost). Scoring costs c per similarity
+computation. The entry layer is scored once in full. At each
+subsequent level the algorithm scores not the whole layer but
+the children of the k retained candidates, up to k kℓunits. The
+full-beam scoring surrogate is
+C(L) = c
+ N1 +
+L−1
+X
+ℓ=1
+k kℓ
+
+kℓ=k
+=
+c
+ Ntotalk−(L−1) + (L −1)k2
+.
+(10)
+Actual scoring can be smaller when fewer nodes are avail-
+able; this expression is the idealized full-beam cost. The
+distinction matters. Scanning whole layers would give P
+ℓNℓ,
+which grows with depth, whereas scoring candidate sets gives
+Eq. (10), whose first term decays geometrically. It is this decay,
+not the per-level overhead, that makes a deep hierarchy worth
+building.
+The two terms therefore pull in opposite directions, the first
+decaying geometrically with depth and the second growing
+linearly, which is what allows an interior optimum to exist at
+all (see Fig. 3).
+Combining with Corollary 2, we define a routing surrogate
+using the linear index-loss expression, with penalty λ ≥0.
+This surrogate is not H-Mem+’s measured API-token objective
+and is not an exact semantic-loss objective outside the uniform
+balanced model. Writing u = L −1,
+J(u) = c Ntotalk−u
+|
+{z
+}
+entry cost
++ u
+
+ck2 +
+λ log k
+log Ntotal
+
+|
+{z
+}
+B
+.
+(11)
+Theorem 3 (Unique optimal depth). For c > 0, Ntotal > 1,
+and k > 1, J(u) is strictly convex. Its stationary point on the
+real line is
+L∗= 1 + logk
+
+
+
+
+c Ntotal ln k
+ck2 + λ
+log k
+log Ntotal
+
+
+
+.
+(12)
+Proof. k−u = e−u ln k is strictly convex and adding the linear
+term Bu preserves strict convexity, so the first-order condition
+is necessary and sufficient. Solving it gives Eq. (12). If the
+stationary point is negative, the constrained optimum on u ≥0
+is zero. The bounded feasible solution is specified below.
+The depth is additionally bounded by feasibility, since N1 =
+Ntotalk−(L−1) ≥1 requires L ≤Lmax = 1 + ⌊logk Ntotal⌋.
+Clip the stationary depth to [1, Lmax] for the continuous
+optimum. For integer depth, evaluate J at the feasible floor and
+ceiling of that clipped value and choose the lower objective;
+ordinary rounding is not in general exact.
+
+
+8
+Corollary 5 (Depth grows with memory size). L∗increases
+monotonically (logarithmically) in Ntotal. Larger memories
+justify deeper hierarchies.
+Corollary 6 (Illustrative four-layer working point). With k =
+10, Ntotal = 106 and c = 1, Eq. (12) gives L∗= 5.36 at
+λ = 0, L∗= 4.94 at λ = 103, and L∗= 4.12 at λ = 104.
+In this surrogate only, L = 4 corresponds to the regime in
+which avoiding abstraction loss dominates retrieval cost, i.e.
+λ ≈1.2 × 104 in this cost model, which does not identify
+the deployment penalty from data or prove the measured four-
+layer store optimal.
+The complementary question, how wide each level should
+be, has been answered at fixed depth. With cost proportional to
+Lkb and n = bL, the cost falls as b/ ln b, is minimised at b = e,
+and the depth then follows as ⌈ln n/ ln b∗⌉[36]. Depth and
+branching are separate design variables, so the two analyses
+do not compete, and they differ in what they can say to a store
+that grows. That account fixes depth only indirectly, through
+the branching optimum, and its prescription for branching is
+independent of n. The objective above is instead optimised
+over depth, is strictly convex with a unique minimiser, and
+moves with the store, prescribing a deeper hierarchy as Ntotal
+grows. Our cost model also carries the branching factor in
+both of its terms, since B = ck2 + λ log k/ log Ntotal, so it
+implies an optimum for k as well, namely the solution of
+2ck + λ/(k log Ntotal) = cNtotalk−L. That optimum depends
+on Ntotal, which a prescription of b = e for every store cannot
+reproduce, and the difference traces to the geometric entry
+term that their cost model does not carry.
+F. Memory Update and Hierarchy Stability
+In the conditional averaging model, new episodes are in-
+serted at layer L. Higher layers are refreshed by re-applying
+Eq. (2) along the affected paths. Memory weights follow
+wi(t) = wi(t −1) f(feedback),
+f =
+
+
+
+
+
+> 1,
+user approves (reinforcement),
+e−λ∆t,
+no feedback (Ebbinghaus decay),
+< 1,
+user rebuts (weakening).
+(13)
+The mechanism adjusts external memory weights only. The
+base language model is never updated.
+Stability has two notions that behave in opposite directions
+across the hierarchy, so it is important to separate structural
+stability, which counts how many units an update touches,
+from content stability, which measures how far each unit’s
+representation moves (see Fig. 4).
+Proposition 5 (Structural change). For a fixed tree with
+unchanged parent memberships, if one update event modifies
+m episodes at layer L, the number of touched units at layer
+ℓis at most min(m, Nℓ).
+Proof. Each modified episode has exactly one ancestor at layer
+ℓ, so the touched set is a subset of those m ancestors and is
+also bounded by Nℓ.
+Because Nℓincreases with ℓ, the relative share ∆Nℓ/Nℓ
+is in fact larger at coarse layers. Structural counting therefore
+cannot support the claim that coarse layers are more stable.
+That claim has to be made about content, which is where we
+turn next.
+Assumption 3 (Minority change). In a single update event,
+at most m children of any unit change, with m < k, and each
+changed child moves by at most δL.
+Theorem 4 (Content stability increases towards coarse lay-
+ers). Under the uniform-weight aggregation of Eq. (2) and
+Assumption 3, the per-unit scalar weight change at layer ℓ
+obeys
+δℓ= max
+i
+∥∆wℓ,i∥≤
+m
+k
+L−ℓ
+δL.
+(14)
+Proof. At most m children of any unit change (Assumption 3),
+and the aggregate moves by their average, so ∥∆wℓ,i∥≤
+(m/k) δℓ+1. Iterating from ℓ= L −1 down to 1 gives
+Eq. (14).
+Since m < k the damping compounds with depth. The
+domain layer’s perturbation is smaller than the episode layer’s
+by the factor (k/m)L−1, which is the sense in which abstract
+layers are the stable ones.
+Remark 2 (Update certificate and its limits). The averaging
+result bounds scalar weights. The same argument applies to
+representation vectors only with fixed child membership and
+nonexpansive linear aggregation; an encoder with operator
+norm Kℓintroduces an additional factor Kℓat that tran-
+sition. Free-form summary rewrites need not satisfy either
+model. After an update, Theorem 2 can be reapplied if the
+new envelope errors are bounded, yielding a new certificate
+2 P
+ℓε′
+ℓ. A change in that certificate is not a bound on the
+difference between two selected answers. Such a claim would
+additionally require control of leaf-score drift, proxy Lipschitz
+constants, and ranking margins.
+IV. EXPERIMENTAL EVALUATION
+We evaluate H-Mem+ as the new method of this paper. The
+primary evidence is a complete LoCoMo10 run and a sepa-
+rate paired token substudy. Historical H-Mem results, earlier
+configuration diagnostics, and conditional-model calculations
+are kept distinct.
+A. Experimental Setup
+LoCoMo10 [7] contains ten conversations and 1,986 ques-
+tions: 841 single-hop, 282 multi-hop, 321 temporal, 96 open-
+domain, and 446 adversarial. We average normalized token-
+overlap F1 and BLEU-1 over the 1,540 factual questions;
+BLEU-1 is unigram precision without a brevity penalty. Ad-
+versarial items have no factual answer span, so we report
+the proportion recognized as correct refusals separately. A
+question-weighted mean is the arithmetic mean of per-question
+scores, while a dialogue macro mean gives equal weight to
+each conversation. Neither is the unweighted mean of four
+category scores.
+
+
+9
+TABLE I
+TEN-DIALOGUE LOCOMO RESULTS WITH DEEPSEEK-V4.1-FLASH-1017.
+System
+Questions
+Single-hop
+Multi-hop
+Temporal
+Open-domain
+Factual F1
+BLEU-1
+Correct refusal
+LoCoMo [7]
+1,986
+0.4791
+0.3185
+0.2339
+0.1717
+0.3794
+0.3020
+357/446
+ReadAgent [53]
+1,986
+0.4618
+0.3166
+0.3076
+0.2508
+0.3899
+0.3229
+216/446
+MemoryBank [9]
+1,986
+0.3645
+0.2562
+0.1751
+0.1215
+0.2900
+0.2380
+351/446
+A-Mem [19]
+1,986
+0.3118
+0.2103
+0.2562
+0.1646
+0.2725
+0.3049
+288/446
+H-Mem [14]
+1,986
+0.1207
+0.0803
+0.0749
+0.0909
+0.1019
+0.0757
+396/446
+MemFit [54]
+1,986
+0.4509
+0.2175
+0.3782
+0.1726
+0.3757
+0.4150
+248/446
+HiGMem [22]
+1,986
+0.5417
+0.4479
+0.5777
+0.1792
+0.5094
+0.5533
+328/446
+H-Mem+
+1,986
+0.6887
+0.4348
+0.5877
+0.3418
+0.5995
+0.6387
+335/446
+The
+final
+H-Mem+
+run
+uses
+DeepSeek-V4.1-Flash-
+1017
+with
+temperature
+zero,
+a
+4,096-token
+completion
+cap,
+and
+local
+seed
+zero.
+No
+API
+seed
+is
+supplied.
+Local retrieval uses bert-base-uncased embeddings
+and cross-encoder/ms-marco-MiniLM-L-6-v2 on
+CPU. The exact evidence-selection rule is specified in Sec-
+tion III-D. The 2,048-wordpiece context cap is distinct from
+the API completion cap. Experiments use text turns with
+session-date provenance, without adding image captions un-
+available to the other integrations. Dates are rendered explicitly
+to resolve expressions such as yesterday, and readers are
+instructed to give short answers.
+Conv-26 was used during method development. Its 199 suc-
+cessful responses are reused unchanged. Parameters were then
+frozen; a fixed 90-question check across the remaining nine
+conversations preceded completing their remaining questions.
+Existing summaries and embeddings were reused, with source
+sequences filtered to their own dialogue. Historical caches con-
+tained some episodes from other conversations; their removal
+is a provenance correction and prevents attributing all old-
+to-new differences to a single algorithmic component. Each
+API response and usage record is saved durably; interrupted
+execution resumes without reanswering successful questions.
+B. Full-Benchmark Accuracy
+Table I uses the same ten dialogues and 1,986 question
+IDs for every system. Its overall F1 and BLEU-1 average the
+1,540 factual questions; correct refusal uses the separate 446-
+question adversarial denominator. Open-domain cells cover all
+96 questions in that category, even when another category is
+pending. For H-Mem+, all 1,986 expected unique questions
+succeed. H-Mem+ reaches factual F1 0.5995 and BLEU-1
+0.6387; dialogue-macro factual F1 is 0.5993. It correctly re-
+fuses 335/446 adversarial questions (75.11%), with no empty
+evidence contexts. Factual F1 on the nine non-development
+conversations is 0.6036, compared with 0.5628 on conv-
+26. This split supports applicability beyond the development
+conversation but is not an independent-dataset or multi-seed
+evaluation. Single-hop F1 is 0.6887, followed by temporal F1
+0.5877, multi-hop F1 0.4348, and open-domain F1 0.3418
+(see Table I). The gaps from single-hop are 0.2539 for multi-
+hop and 0.3469 for open-domain questions, identifying these
+categories as the principal remaining accuracy weaknesses.
+We compare H-Mem+ with the saved ten-dialogue rerun of
+the H-Mem conference method (see Table I). The saved H-
+Mem rerun obtains factual F1 0.1019 and BLEU-1 0.0757,
+compared with 0.5995 and 0.6387 for H-Mem+; however,
+it correctly refuses more adversarial questions (396/446, or
+88.79%, versus 335/446, or 75.11%). The factual-accuracy
+improvement therefore coexists with a 13.68-percentage-point
+decrease in correct refusal. The different historical construc-
+tion and reader settings prevent attributing the change to a
+single algorithmic component. The completed LoCoMo full-
+context integration contributes all 1,986 question outcomes,
+including four metered length-limit failures scored as zero. Its
+factual F1 is 0.3794, BLEU-1 is 0.3020, and correct refusal
+is 357/446. The completed A-Mem and MemFit integrations
+are also reported in Table I. ReadAgent, MemoryBank, and
+HiGMem each report outcomes for all ten dialogues. Comple-
+tion counts every retained question outcome, including failed
+answers scored as zero.
+To assess whether the aggregate improvement is concen-
+trated in a few conversations, we compare factual F1 separately
+across all ten conversations. H-Mem+ ranges from 0.5522 on
+conv-42 to 0.6820 on conv-41, whereas the saved H-Mem
+rerun ranges from 0.0576 on conv-48 to 0.1688 on conv-
+30. H-Mem+ has higher factual F1 on every conversation;
+the absolute gains range from 0.4146 on conv-30 to 0.6066
+on conv-47. Thus the higher aggregate score is accompanied
+by gains across all evaluated conversations, although the
+magnitude varies substantially (see Figure 5(a)).
+We further compare individual answers on the same 152
+factual questions in conv-26. Relative to H-Mem, H-Mem+
+improves F1 on 126 questions, ties on 14, and regresses on 12.
+The corresponding higher/equal/lower counts are 91/47/14
+against A-Mem, 87/53/12 against MemFit, and 50/79/23
+against HiGMem (see Figure 5(b)). Against the strongest
+aggregate baseline, HiGMem, H-Mem+ therefore improves
+32.9% of questions and regresses on 15.1%, while 52.0% are
+unchanged. The aggregate gain reflects a favorable balance of
+paired changes, rather than uniform improvement on individual
+questions.
+In Table II, the Open-domain micro mean weights questions,
+whereas the macro mean weights equally the nine conversa-
+tions containing Open-domain questions. Bold identifies H-
+Mem+ throughout the matched comparisons.
+Across all ten dialogues, ReadAgent attains factual F1
+of 0.3899 with 216/446 correct refusals, and MemoryBank
+attains 0.2900 with 351/446. On the same questions, H-
+Mem+ attains 0.5995 and 335/446. MemoryBank achieves
+more correct refusals than ReadAgent while recording lower
+factual overlap. The HiGMem run summary reports factual F1
+
+
+10
+26*
+30
+41
+42
+43
+44
+47
+48
+49
+50
+Conversation ID (* development)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Factual F1
+(a) Performance across ten conversations
+H-Mem
+H-Mem+
+0
+20
+40
+60
+80
+100
+120
+140
+Number of factual questions (conv-26)
+H-Mem
+A-Mem
+MemFit
+HiGMem
+126
+91
+87
+50
+14
+47
+53
+79
+12
+14
+12
+23
+(b) H-Mem+ changes relative to each baseline
+Higher F1
+Equal F1
+Lower F1
+Fig. 5. Measured accuracy beyond aggregate scores. Left: factual F1 on each of ten conversations, with the development conversation marked by an asterisk.
+Right: the numbers of conv-26 factual questions for which H-Mem+ has higher, equal, or lower F1 than each baseline. The paired view exposes regressions
+hidden by a mean improvement. Historical integration and failure-recovery differences remain as stated in the text.
+TABLE II
+MATCHED-SCOPE ANSWER QUALITY ON LOCOMO10 WITH
+DEEPSEEK-V4.1-FLASH-1017.
+System
+Single-hop
+Multi-hop
+Temporal
+Open-
+domain
+Factual F1
+(a) Development conversation: conv-26
+A-Mem [19]
+0.2955
+0.1173
+0.2763
+0.2071
+0.2458
+H-Mem [14]
+0.1748
+0.0792
+0.1325
+0.0845
+0.1366
+MemFit [54]
+0.2984
+0.1255
+0.3502
+0.1687
+0.2635
+HiGMem [22]
+0.5617
+0.3744
+0.5429
+0.1683
+0.4841
+H-Mem+
+0.6471
+0.4012
+0.6788
+0.1766
+0.5628
+Improvement
++15.2%
++7.1%
++25.0%
+−14.7%
++16.3%
+(b) Five complete conversations (999 questions, 762 factual)
+System
+Single-hop
+Multi-hop
+Temporal
+Open-
+domain
+Factual F1
+A-Mem [19]
+0.3082
+0.1923
+0.2709
+0.1312
+0.2683
+H-Mem [14]
+0.1587
+0.0969
+0.1111
+0.0992
+0.1338
+MemFit [54]
+0.4102
+0.1921
+0.4095
+0.0940
+0.3503
+H-Mem+
+0.6745
+0.4425
+0.6127
+0.2428
+0.5926
+(c) All ten conversations (96 Open-domain questions)
+System
+Questions
+Micro F1
+Macro F1
+BLEU-1
+Failures
+A-Mem [19]
+96
+0.1646
+0.1648
+0.2060
+0
+H-Mem [14]
+96
+0.0909
+0.0864
+0.0666
+0
+MemFit [54]
+96
+0.1726
+0.1692
+0.1999
+2
+H-Mem+
+96
+0.3418
+0.3492
+0.4314
+0
+of 0.5094, BLEU-1 of 0.5533, and 328/446 correct refusals,
+with 51 failed question outcomes retained. HiGMem attains
+higher multi-hop F1 than H-Mem+ (0.4479 versus 0.4348).
+We report the current A-Mem and MemFit runs on all 999
+questions in the five completed conversations conv-26, conv-
+30, conv-41, conv-42, and conv-43 (see Table II(b)). Their
+762 factual questions yield F1 0.2683 for A-Mem, 0.3503 for
+MemFit, 0.1338 for H-Mem, and 0.5926 for H-Mem+. All
+seven MemFit failures are scored as zero. The scope is fixed
+by completed conversations rather than performance and is
+not presented as a random sample or as a substitute for the
+ten-dialogue evaluation.
+The entire Open-domain category is now available for these
+four methods: 96 questions across the nine conversations
+containing this category; conv-30 has none (see Table II(c)).
+Pooled F1 is 0.1646 for A-Mem, 0.1726 for MemFit, 0.0909
+for H-Mem, and 0.3418 for H-Mem+. The two MemFit
+retrieval truncations remain zero-score failures in the original
+denominator. A-Mem exceeds H-Mem+ on conv-44 (0.1795
+versus 0.1657). Micro and conversation-macro averages are
+reported separately; no partial full-benchmark score is substi-
+tuted for a completed run. The rebuilt baseline memories and
+16,384-token completion allowance define a separate run from
+the historical conv-26 integrations in panel (a).
+We compare H-Mem+ with the preserved A-MEM, Mem-
+Fit, and HiGMem integrations on conv-26. H-Mem+ reaches
+0.5628 factual F1 against HiGMem’s 0.4841 (see Table II(a)).
+A-Mem, MemFit, and H-Mem obtain factual F1 0.2458,
+0.2635, and 0.1366, respectively. Against HiGMem, H-Mem+
+improves single-hop F1 from 0.5617 to 0.6471, multi-hop
+F1 from 0.3744 to 0.4012, and temporal F1 from 0.5429 to
+0.6788. Open-domain F1 is 0.1766, below A-Mem’s 0.2071,
+so the advantage does not extend to every category. HiGMem
+finalizes all 419 turns and recovers eight of 199 initially
+truncated answers by increasing the completion allowance
+from 2,048 to 4,096. A-MEM and MemFit retain 11 and
+13 failed questions, respectively, scored as zero. This com-
+parison evaluates recorded integrations with unequal failure
+recovery and therefore does not establish a fully controlled
+architectural ranking. A ten-dialogue H-Mem+ aggregate is
+not substituted for its conv-26 score. The improvement row
+uses the strongest other system separately in each category;
+the overall factual improvement is 16.3%, while open-domain
+changes by −14.7% relative to A-Mem. Bold marks H-Mem+,
+not an assertion that it wins every category. The current A-
+Mem and MemFit integrations have now completed all 1,986
+questions across ten conversations and passed independent
+source, metric, and cost audits (see Table I). Over 1,540
+factual questions, their micro-average F1 scores are 0.2725
+and 0.3757, respectively, with BLEU-1 scores of 0.3049 and
+0.4150. A-Mem completes all questions successfully; MemFit
+retains 14 metered length-limit failures as zero scores in
+
+
+11
+TABLE III
+ONLINE API TOKEN COSTS ON LOCOMO10.
+System
+API tokens
+Tokens/query
+API calls
+conv-26 (50 questions)
+LoCoMo [7]
+1,590,587
+31,811.7
+50
+ReadAgent [53]
+331,391
+6,627.8
+54
+MemoryBank [9]
+303,739
+6,074.8
+50
+A-Mem [19]
+51,357
+1,027.1
+50
+H-Mem [14]a
+89,957
+1,799.1
+50
+MemFit [54]
+240,431
+4,808.6
+100
+HiGMem [22]
+1,240,392
+24,807.8
+750
+H-Mem+
+61,467
+1,229.3
+50
+conv-30/49 (45 questions)
+LoCoMo [7]
+1,463,291
+32,517.6
+45
+ReadAgent [53]
+260,694
+5,793.2
+47
+A-Mem [19]
+45,039
+1,000.9
+45
+H-Mem [14]a
+79,730
+1,771.8
+45
+MemFit [54]
+209,709
+4,660.2
+88
+HiGMem [22]b
+1,421,379
+31,586.2
+681
+H-Mem+
+56,351
+1,252.2
+45
+the original denominators. Correct refusals are 288/446 and
+248/446, respectively.
+C. Paired API Token Substudy
+To measure token consumption without rebuilding the entire
+HiGMem benchmark, we analyze existing responses on conv-
+26. Within each of the five categories, questions are ordered
+by SHA256 of seed/category/qid, with seed zero, and
+the first ten are selected. This retrospective sample uses only
+category and question identifiers, not answers, F1, or token
+costs. It is a balanced 50-question substudy of one develop-
+ment conversation, not a random sample of conversations.
+Superscript a marks H-Mem’s answer-only usage recovered
+from consecutive cumulative counters, and b marks HiGMem’s
+incomplete-input condition (see Table III). LoCoMo, ReadA-
+gent, and MemoryBank use a 4,096-token completion cap.
+The same fixed question IDs also admit complete online
+costs for the newly audited integrations. On the 50-question
+conv-26 sample, LoCoMo, ReadAgent and MemoryBank use
+1,590,587, 331,391 and 303,739 API tokens in 50, 54 and 50
+calls, respectively. On the fixed 45 questions from conv-30/49,
+LoCoMo uses 1,463,291 tokens in 45 calls and ReadAgent
+uses 260,694 tokens in 47 calls. MemoryBank has no complete
+matched 45-question sample, so no value is imputed. These
+columns sum the original online responses and any failures,
+exclude construction and local computation, and do not require
+new API calls. An old ReadAgent conv-50 HTTP402 request
+has unknown usage; it is outside both fixed samples, remains
+disclosed as a ledger gap, and its separate 33,616-token
+reservation is not reported as measured cost.
+We sum API-reported input and output tokens for every
+retrieval and answer call attached to a selected question, in-
+cluding recorded failed attempts and recovery. Reasoning and
+cache tokens are subsets and are not added again. H-Mem+
+uses 61,467 tokens in 50 calls; HiGMem uses 1,240,392 tokens
+in 750 calls. The ratio of summed costs gives a 95.04%
+reduction. A 5,000-draw paired bootstrap within categories
+gives a conditional 95% interval of 94.50%–95.51%. It does
+not capture uncertainty across conversations or new runs. The
+same 40 factual questions have F1 0.4695 for H-Mem+ and
+0.3911 for HiGMem; the ten adversarial questions produce
+eight and six correct refusals, respectively. Thus the observed
+online token reduction is not accompanied by lower factual
+F1 in this sample.
+We examine the distributions of online token costs and
+paired F1 differences to assess whether aggregate savings are
+consistent across questions. H-Mem+ has a median online cost
+of 1,212 tokens per question (range 711–2,198), compared
+with 22,102 for HiGMem (range 10,631–67,175). The cor-
+responding medians are 811 for A-Mem, 3,032.5 for MemFit,
+and 1,765 for the recorded H-Mem answer counters (see
+Figure 6). These distributions confirm that the lower summed
+cost relative to HiGMem is accompanied by a lower median,
+while A-Mem remains less costly by both measures. On the 40
+factual questions, the mean F1 difference between H-Mem+
+and HiGMem is 0.0784 (0.4695 versus 0.3911); this aggregate
+advantage does not imply that every paired answer improves.
+For the same question identifiers, we recover H-Mem’s answer
+tokens by differencing consecutive cumulative usage snapshots
+within each conversation (see Table III). Consecutive question
+IDs, one added call per question, nonnegative increments,
+and constant memory counters are checked. The audited A-
+Mem and MemFit runs provide costs for all 50 questions.
+They use 51,357 and 240,431 online tokens, respectively: H-
+Mem+ uses 74.43% fewer tokens than MemFit but 19.68%
+more than A-Mem on this sample. Thus the cost advantage
+is comparator-specific. A-Mem and MemFit use a 16,384-
+token completion allowance after known, metered truncations
+in technical validation, whereas H-Mem+ and HiGMem use
+4,096 for their readers. These are measured integration costs,
+not an equal-output-cap causal comparison. The separately
+audited memory-stage costs are 1,730,356 and 113,401 tokens,
+respectively, and are excluded from the online table.
+The fixed 50-question comparison covers online costs and
+excludes local computation. Selected query-stage usage is
+complete. H-Mem+ reuses historical memory with an incom-
+plete construction ledger, and the HiGMem conv-26 ledger
+lacks usage for its first 45 turns and an interrupted legacy
+call. The paired comparison therefore does not establish end-
+to-end savings. Different reader-cap recovery and construction
+histories remain qualifications. All 1,986 H-Mem+ answer
+calls separately record 2,323,938 tokens, but that number is
+not an end-to-end cost and is not compared with HiGMem’s
+construction-plus-query cost. The HiGMem ten-dialogue run
+summary records 46,747 calls and 88,980,962 observed to-
+kens, including failed and recovered attempts. Eighteen of
+those calls did not return prompt-token counts, so the figure
+is a lower bound on its cost rather than a closed total.
+D. Reader Sensitivity and Controlled Ablations
+With the evidence held fixed across all 1,986 questions,
+factual F1 is 0.5995 with DeepSeek and 0.4417 with Qwen.
+The difference shows that answer quality depends on the
+reader even when both models receive the same evidence.
+For Table IV, factual F1, BLEU-1, and paired ∆F1 use
+percentage points; adversarial questions are excluded from
+
+
+12
+103
+104
+API tokens per question (log scale)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Cumulative fraction
+(a) Token distribution (50 questions)
+H-Mem+
+H-Mem (answer only)
+HiGMem
+A-Mem
+MemFit
+0
+10
+20
+30
+40
+HiGMem / H-Mem+ token ratio
+−1.0
+−0.5
+0.0
+0.5
+1.0
+Paired factual F1 difference
+(b) Paired cost and F1 (40 factual questions)
+Single-hop
+Multi-hop
+Temporal
+Open-domain
+Fig. 6.
+Per-question API cost and answer quality on the fixed conv-26 sample. (a) Cumulative online token distributions for 50 questions. H-Mem uses
+historical answer-only counters. The other curves count retrieval and answering. (b) HiGMem-to-H-Mem+ token ratios and paired factual F1 differences
+(H-Mem+ minus HiGMem) on the 40 factual questions. Ratios above one indicate lower token use for H-Mem+. H-Mem+ uses fewer tokens on all 40
+questions, with higher F1 on 15, equal F1 on 19, and lower F1 on six. The costs exclude memory construction and local computation.
+TABLE IV
+CONTROLLED H-MEM+ ABLATIONS ON 180 QUESTIONS FROM NINE NON-DEVELOPMENT CONVERSATIONS.
+Configuration
+Evidence budget
+Factual F1
+∆F1
+BLEU-1
+Correct refusal
+Tokens/question
+H-Mem+ (control)
+2,048
+54.80
++0.00
+60.87
+25/36
+1,235.4
+Without raw candidate bypass
+2,048
+49.90
+-4.90
+57.22
+25/36
+1,502.1
+Without CE (weighted RRF)
+2,048
+43.55
+-11.24
+49.72
+25/36
+1,362.4
+Without CE (candidate-index order)
+2,048
+12.41
+-42.39
+17.49
+33/36
+1,300.5
+Smaller evidence budget
+1,024
+55.04
++0.24
+61.26
+25/36
+1,221.4
+Larger evidence budget
+4,096
+54.80
++0.00
+60.87
+25/36
+1,235.4
+factual scores and their correct refusals are reported as counts.
+Evidence budgets use BERT wordpieces, distinct from API
+tokens. Tokens per question include prompt and completion
+usage, with reused reference usage counted in each arm’s
+effective cost, and exclude memory construction and local
+retrieval. The no-cross-encoder replacement uses weighted
+reciprocal-rank fusion on the same candidate pool, with k =
+60, summary dense/lexical weights 0.25/0.25, and raw lexical
+weight 0.5. Candidate-index order is retained separately as a
+degradation diagnostic. Identical prompts reuse saved control
+responses. In particular, the 4,096-wordpiece setting changes
+no prompt relative to the 2,048-wordpiece control and requires
+zero new API calls; the larger evidence budget is non-binding
+on this sample and is not an independent replicate.
+We additionally evaluate single-factor ablations on a fixed
+180-question non-development sample (see Table IV). Re-
+moving the raw candidate bypass reduces factual F1 by
+4.90 percentage points (paired dialogue-cluster bootstrap 95%
+interval: [−8.64, −0.63]); replacing cross-encoder reranking
+with the fixed weighted-RRF rule changes F1 by −11.24
+points ([−17.23, −5.78]). The candidate-index-order diagnos-
+tic yields F1 of 12.41, but truncates away all raw-window
+candidates and cannot isolate the contribution of the cross-
+encoder. Reducing the evidence budget to 1,024 wordpieces
+changes F1 by +0.24 points ([−0.17, +0.88]), whereas the
+larger-budget row follows the exact-reuse policy described
+above. These conditional intervals use nine dialogue clusters
+and 5,000 bootstrap draws; a single response per distinct
+prompt does not establish variation across repeated genera-
+tions. Blank result cells indicate pending complete audits, not
+zero scores; no partial run or projected result is substituted for
+a completed evaluation.
+For the same 45-question sample, A-Mem uses 45,039
+online tokens in 45 calls and MemFit uses 209,709 tokens
+in 88 calls, including metered failures. H-Mem+ therefore
+uses more online tokens than A-Mem on this sample; its cost
+advantage is not uniform across baselines. On the 45 paired
+questions from conv-30 and conv-49 (see Table III), H-Mem+
+uses 56,351 online API tokens versus 1,421,379 for HiGMem,
+a 96.04% reduction in retrieval-plus-answer costs. On the 35
+factual questions, micro-average F1 is 0.5744 and 0.5548,
+respectively. HiGMem omits four explicitly recorded turns
+after truncated memory-generation responses: turns 171, 181,
+and 353 of conv-30 and turn 380 of conv-49. These responses
+are not retried; their costs remain included in the construction
+ledger. Thus, this result is conditional on incomplete HiGMem
+
+
+13
+memory input. Its observed construction cost is 5,944,634
+tokens, including imported and failed calls. Construction and
+local computation are excluded from the online comparison;
+the sample does not establish full-benchmark HiGMem accu-
+racy or end-to-end cost savings.
+E. Discussion
+H-Mem+ separates memory organization from evidence
+delivery. A hierarchy can organize summaries while the reader
+selects source facts through broad candidates and local rank-
+ing. HiGMem is also hierarchical; its performance does not
+support a general claim that hierarchy cannot help accuracy.
+Our comparison instead demonstrates a different allocation of
+online API work: local candidate generation and reranking re-
+place generative retrieval calls, and the preserved 50-question
+sample uses substantially fewer API tokens at higher factual
+F1. Whether that trade-off transfers across conversations re-
+mains an empirical question.
+The theoretical statements have different scopes. Ancestor-
+index entropy is not semantic-content entropy. A determin-
+istic summary chain obeys data processing, but the original-
+record bypass avoids making it the only information path. A
+beam-routing score certificate is not a set-recall or answer-F1
+guarantee. The mean-aggregation stability result is conditional
+and is not established for the implementation’s LLM-generated
+summaries. Likewise, the depth optimum is for a routing
+surrogate, not an optimum for H-Mem+’s API bill. These
+distinctions preserve the useful design consequences without
+assigning unproved guarantees to the implementation. Multi-
+source coverage and budget packing, rather than best-score
+approximation alone, are the quantities most directly aligned
+with answering.
+V. CONCLUSION
+H-Mem+ combines a hierarchical summary index with a
+source-preserving evidence path, broad candidate generation,
+local reranking, and bounded context packing. The analysis
+separates conditional properties of abstraction and routing
+from candidate availability, packing omissions, and metered
+API costs. On LoCoMo10, the final method achieves fac-
+tual F1 0.5995 and correct refusal 335/446. On a fixed
+retrospective 50-question sample from conv-26, retrieval-plus-
+answer API tokens fall by 95.04% relative to our HiGMem
+integration, without lower factual F1 on that sample. This
+is not a full-benchmark end-to-end cost claim. Future work
+should measure construction cost with complete ledgers, repeat
+paired cost comparisons outside the development conversation,
+and evaluate the frozen method across backbones and inde-
+pendent datasets. Rate–distortion optimality and online regret
+remain open, rather than being consequences of the conditional
+hierarchy bounds.
+REFERENCES
+[1] R.
+Nogueira
+and
+K.
+Cho,
+“Passage
+re-ranking
+with
+BERT,”
+arXiv:1901.04085 [cs.IR], 2019.
+[2] V. Karpukhin, B. O˘guz, S. Min, P. Lewis, L. Wu, S. Edunov, D.
+Chen, and W.-t. Yih, “Dense passage retrieval for open-domain question
+answering,” in Proc. EMNLP, 2020.
+[3] S. Robertson and H. Zaragoza, “The probabilistic relevance framework.
+BM25 and beyond,” Foundations and Trends in Information Retrieval,
+vol. 3, no. 4, pp. 333–389, 2009.
+[4] P. Rajpurkar, J. Zhang, K. Lopyrev, and P. Liang, “SQuAD: 100,000+
+questions for machine comprehension of text,” in Proc. EMNLP, 2016.
+[5] Z. Zhang, Q. Dai, X. Bo, C. Ma, et al., “A Survey on the Memory Mech-
+anism of Large Language Model-based Agents,” ACM Transactions on
+Information Systems (arXiv:2404.13501), 2025.
+[6] J. S. Park, J. O’Brien, C. J. Cai, M. R. Morris, et al., “Generative Agents.
+Interactive Simulacra of Human Behavior,” Proc. ACM Symp. on User
+Interface Software and Technology (UIST), 2023.
+[7] A. Maharana, D.-H. Lee, S. Tulyakov, M. Bansal, et al., “Evaluating
+Very Long-Term Conversational Memory of LLM Agents,” Proc. Annual
+Meeting of the Association for Computational Linguistics (ACL), 2024.
+[8] N. F. Liu, K. Lin, J. Hewitt, A. Paranjape, et al., “Lost in the Mid-
+dle. How Language Models Use Long Contexts,” Transactions of the
+Association for Computational Linguistics (TACL), 2024.
+[9] W. Zhong, L. Guo, Q. Gao, H. Ye, et al., “MemoryBank. Enhancing
+Large Language Models with Long-Term Memory,” Proc. AAAI Conf.
+on Artificial Intelligence (AAAI), vol. 38, pp. 19724-19731, 2024.
+[10] C. Packer, S. Wooders, K. Lin, V. Fang, et al., “MemGPT. Towards
+LLMs as Operating Systems,” arXiv:2310.08560 [cs.CL], 2023.
+[11] P. Sarthi, S. Abdullah, A. Tuli, S. Khanna, et al., “RAPTOR. Recursive
+Abstractive Processing for Tree-Organized Retrieval,” arXiv:2401.18059
+[cs.CL], 2024.
+[12] J. Kang, M. Ji, Z. Zhao, and T. Bai, “Memory OS of AI Agent,” Proc.
+Conf. on Empirical Methods in Natural Language Processing (EMNLP),
+2025.
+[13] Y. Hu, S. Liu, Y. Yue, G. Zhang, B. Liu, F. Zhu, J. Lin, et al., “Memory
+in the age of AI agents. A survey on forms, functions and dynamics,”
+arXiv:2512.13564 [cs.CL], 2025.
+[14] H. Sun, S. Zeng, and B. Zhang, “H-MEM. Hierarchical memory for
+high-efficiency long-term reasoning in LLM agents,” in Proc. 19th
+Conf. of the European Chapter of the Association for Computational
+Linguistics (EACL), Vol. 1. Long Papers, 2026, pp. 341–350.
+[15] P. Lewis, E. Perez, A. Piktus, F. Petroni, et al., “Retrieval-Augmented
+Generation for Knowledge-Intensive NLP Tasks,” Advances in Neural
+Information Processing Systems (NeurIPS) 33, 2020.
+[16] J. Zheng, C. Shi, X. Cai, Q. Li, D. Zhang, C. Li, D. Yu, and Q. Ma,
+“Lifelong learning of large language model based agents. A roadmap,”
+IEEE Trans. Pattern Anal. Mach. Intell., vol. 48, no. 5, pp. 5552–5571,
+2026.
+[17] Z. Wang, S. Cai, A. Liu, Y. Jin, et al., “JARVIS-1. Open-world multi-task
+agents with memory-augmented multimodal language models,” IEEE
+Trans. Pattern Anal. Mach. Intell., vol. 47, pp. 1894–1907, 2025.
+[18] P. Chhikara, D. Khant, S. Aryan, T. Singh, et al., “Mem0. Build-
+ing Production-Ready AI Agents with Scalable Long-Term Memory,”
+Frontiers in Artificial Intelligence and Applications (arXiv:2504.19413),
+2025.
+[19] W. Xu, Z. Liang, K. Mei, H. Gao, et al., “A-Mem. Agentic Memory
+for LLM Agents,” Advances in Neural Information Processing Systems
+(NeurIPS), 2025.
+[20] Y. Gu, Y. Shu, Y. Su, et al., “HippoRAG. Neurobiologically Inspired
+Long-Term Memory for Large Language Models,” Advances in Neural
+Information Processing Systems (NeurIPS), 2024.
+[21] N. Zhang, X. Yang, Z. Tan, W. Deng, and W. Wang, “HiMem.
+Hierarchical
+long-term
+memory
+for
+LLM
+long-horizon
+agents,”
+arXiv:2601.06377, 2026.
+[22] S. Cao, J. He, and F. Tan, “HiGMem. A hierarchical and LLM-guided
+memory system for long-term conversational agents,” in Findings of the
+Association for Computational Linguistics. ACL 2026, 2026, pp. 33853–
+33862.
+[23] Z. Ye, J. Huang, W. Chen, and Y. Zhang, “H-Mem. Hybrid multi-
+dimensional memory management for long-context conversational
+agents,” in Proc. 19th Conf. of the European Chapter of the Association
+for Computational Linguistics (EACL), Vol. 1. Long Papers, 2026,
+pp. 7756–7775.
+[24] N. Tishby, F. C. Pereira, and W. Bialek, “The information bottleneck
+method,” arXiv:physics/0004057, 2000.
+[25] N. Tishby and N. Zaslavsky, “Deep learning and the information
+bottleneck principle,” Proc. IEEE Information Theory Workshop (ITW),
+2015.
+[26] A. A. Alemi, I. Fischer, J. V. Dillon, and K. P. Murphy, “Deep Variational
+Information Bottleneck,” arXiv:1612.00410 [cs.LG], 2016.
+[27] T. M. Cover and J. A. Thomas, “Elements of Information Theory (2nd
+ed.),” Wiley-Interscience, 2005.
+
+
+14
+[28] A. Kolchinsky, B. Tracey, and S. Van Kuyk, “Caveats for information
+bottleneck in deterministic scenarios,” arXiv:1808.07593 [cs.LG], 2018.
+[29] R. A. Amjad and B. C. Geiger, “Learning Representations for Neural
+Network-Based Classification Using the Information Bottleneck Princi-
+ple,” IEEE Trans. Pattern Anal. Mach. Intell., vol. 42, no. 9, pp. 2225–
+2239, 2020, doi: 10.1109/TPAMI.2019.2909031.
+[30] A. Wu and C. Deng, “TIB: Detecting Unknown Objects via Two-Stream
+Information Bottleneck,” IEEE Trans. Pattern Anal. Mach. Intell.,
+vol. 46, no. 1, pp. 611–625, 2024, doi: 10.1109/TPAMI.2023.3323523.
+[31] S. Hu, Z. Lou, X. Yan, and Y. Ye, “A survey on information bottleneck,”
+IEEE Trans. Pattern Anal. Mach. Intell., vol. 46, no. 8, pp. 5325–5344,
+2024.
+[32] A. Witkin, “Scale-space filtering,” Readings in Computer Vision, Else-
+vier, pp. 329-332, 1987.
+[33] S. Mallat, “A theory for multiresolution signal decomposition. The
+wavelet representation,” IEEE Transactions on Pattern Analysis and
+Machine Intelligence, 1989.
+[34] T.-Y. Lin, P. Dollar, R. Girshick, K. He, et al., “Feature Pyramid
+Networks for Object Detection,” Proc. IEEE Conf. on Computer Vision
+and Pattern Recognition (CVPR), 2017.
+[35] D. Mullner, “Modern hierarchical, agglomerative clustering algorithms,”
+arXiv:1109.2378 [cs.DS], 2011.
+[36] Y. Talebirad, A. Parsaee, C. Y. Szepesvari, A. Nadiri, and O. Zaiane,
+“Toward a theory of hierarchical memory for language agents,” in
+ICLR 2026 Workshop on Memory for LLM-Based Agentic Systems
+(MemAgents), 2026.
+[37] J.
+Han,
+“Retention
+consequence
+in
+lifecycle
+memory
+control,”
+arXiv:2604.16774 [cs.CL], 2026.
+[38] F. Fleuret and D. Geman, “Coarse-to-Fine Face Detection,” International
+Journal of Computer Vision, 2001.
+[39] P. Indyk and R. Motwani, “Approximate Nearest Neighbors. Towards
+Removing the Curse of Dimensionality,” Proc. ACM Symp. on Theory
+of Computing (STOC), 1998.
+[40] Y. A. Malkov and D. A. Yashunin, “Efficient and Robust Approximate
+Nearest Neighbor Search Using Hierarchical Navigable Small World
+Graphs,” IEEE Transactions on Pattern Analysis and Machine Intelli-
+gence, 2018.
+[41] J. Johnson, M. Douze, and H. Jegou, “Billion-Scale Similarity Search
+with GPUs,” IEEE Transactions on Big Data, 2019.
+[42] M. Douze, A. Guzhva, C. Deng, J. Johnson, et al., “The Faiss Library,”
+IEEE Transactions on Big Data (arXiv:2401.08281, 2024), 2025.
+[43] H. Ebbinghaus, “Memory. A Contribution to Experimental Psychology,”
+Teachers College, Columbia University (repr. Annals of Neurosciences,
+2013), 1913.
+[44] J. Kirkpatrick, R. Pascanu, N. C. Rabinowitz, J. Veness, et al., “Over-
+coming catastrophic forgetting in neural networks,” Proceedings of the
+National Academy of Sciences (PNAS), 2017.
+[45] J. L. McClelland, B. L. McNaughton, and R. C. O’Reilly, “Why there
+are complementary learning systems in the hippocampus and neocortex.
+Insights from the successes and failures of connectionist models of
+learning and memory,” Psychological Review, vol. 102, no. 3, pp. 419-
+457, 1995.
+[46] U. Hasson, J. Chen, and C. J. Honey, “Hierarchical process memory.
+Memory as an integral component of information processing,” Trends
+in Cognitive Sciences, 2015.
+[47] H. Sun, Z. Zhang, and S. Zeng, “Preference-aware memory update for
+long-term LLM agents,” arXiv:2510.09720 [cs.CL], 2025.
+[48] D.
+Wu,
+H.
+Wang,
+W.
+Yu,
+Y.
+Zhang,
+et
+al.,
+“LongMemEval.
+Benchmarking Chat Assistants on Long-Term Interactive Memory,”
+arXiv:2410.10813 [cs.CL], 2024.
+[49] C.-P. Hsieh, S. Sun, S. Kriman, S. Acharya, et al., “RULER. What’s
+the Real Context Size of Your Long-Context Language Models?,”
+arXiv:2404.06654 [cs.CL], 2024.
+[50] Qwen
+Team
+(A.
+Yang
+et
+al.),
+“Qwen2.5
+Technical
+Report,”
+arXiv:2412.15115 [cs.CL], 2024.
+[51] H. Touvron, T. Lavril, G. Izacard, X. Martinet, et al., “LLaMA. Open
+and Efficient Foundation Language Models,” arXiv:2302.13971 [cs.CL],
+2023.
+[52] D. Guo, D. Yang, H. Zhang, J. Song, et al., “DeepSeek-R1 incentivizes
+reasoning in LLMs through reinforcement learning,” Nature, 2025.
+[53] K.-H. Lee, X. Chen, H. Furuta, J. Canny, et al., “A Human-
+Inspired Reading Agent with Gist Memory of Very Long Contexts,”
+arXiv:2402.09727 [cs.CL], 2024.
+[54] M. Piehl and M. Ye, “MemFit. Efficient long-term agentic memory,”
+arXiv:2610.00872 [cs.CL], 2026.
+[55] W. Yao, M. M. Renqiang, V. George, L., L. Erran, and Y., M. Ying,
+“MPlanner3D: LLM-enhanced graph prior meets 3D indoor scene ex-
+plicit regularization,” IEEE transactions on pattern analysis and machine
+intelligence, 2025.

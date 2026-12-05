@@ -1,0 +1,1307 @@
+Tartar: A Lightweight Raw-Waveform
+Keyword Spotting Model
+Charalampos Bezaitis1, Magnus Sj¨alander1, Di Liu1, and Yaman Umuroglu1
+Norwegian University of Science and Technology
+FirstName.LastName@NTNU.no
+Abstract—Keyword spotting (KWS) is a common always-on,
+machine-learning workload for edge devices. End-to-end models
+that classify raw waveforms avoid expensive preprocessing, pre-
+viously shown to be a bottleneck, but lightweight deployment still
+requires jointly tuning accuracy against both MAC and non-MAC
+costs. We present Tartar, a raw-waveform KWS model that is
+“tunable” with a carefully selected set of architectural param-
+eters, enabling trading accuracy against hardware cost. When
+evaluating Tartar, we find that non-MAC layers significantly
+impact the hardware cost. We introduce a lossless compression
+technique and its hardware implementation that significantly
+reduces the non-MAC cost. Tartar achieves 95.93% accuracy on
+the Google Speech Commands Dataset v2 with an implementation
+of only 4,028 LUTs, 8 DSPs, and 16 BRAMs. Compared against
+the closest competing KWS model, Tartar uses 7× fewer LUTs
+and 10× fewer DSPs, while remaining competitive in accuracy.
+I. INTRODUCTION
+Keyword spotting (KWS) is an always-on machine learning
+(ML) application that detects one or more keywords in a
+stream of audio. The always-on feature enables spoken words
+to activate further functionality, but requires low-power solu-
+tions to avoid high energy usage. As KWS is widely used
+in many devices, from mobile phones to smart speakers, it is
+important to be as efficient and low-power as possible. How-
+ever, ML inference is only one part of the end-to-end KWS
+pipeline, and the preprocessing stage can have a significant
+impact on the application’s latency, power, and memory usage.
+Therefore, accelerating only the neural network itself offers
+limited improvements and is subject to Amdahl’s law [1].
+The preprocessing step typically consists of computing
+mel-frequency cepstral coefficient (MFCC) [2] features; see
+??. Previous works [3], [4] have proposed efficient implemen-
+tations of the MFCC, but even then it remains a bottleneck
+for keyword spotting. Fariselli et al. proposed a solution
+that uses fixed-point operations on a microcontroller (MCU)
+platform, where the MFCC still accounts for 50% of the total
+latency [3]. Similar results are found in application-specific
+integrated circuit (ASIC) implementations, where the MFCC
+consumes twice as much power as the neural network [4].
+Some earlier works avoid the MFCC altogether and instead
+use a neural network to learn custom convolution filters that
+operate directly on the raw pulse-code modulation (PCM)
+waveform [5]–[7], also referred to as end-to-end KWS models.
+One such model is SincConv [8], which achieves state-of-the-
+art accuracy by training parametrized sinc filters as the first
+layer of the network.
+This work presents Tartar, an end-to-end KWS machine-
+learning model that enables lightweight implementations.
+Tartar is tunable with a small set of key architectural
+parameters; see Figure 1, enabling accuracy and hardware cost
+to be traded for different always-on targets. With a system-
+atic approach, we evaluate the impact of the parameters on
+Tartar’s resource cost in terms of both multiply-accumulate
+(MAC) and non-MAC operations, as well as memory usage.
+Based on this approach, Tartar can be optimized for a range
+of throughputs, hardware resources, and accuracies.
+Our main contributions are:
+• A tunable, fully quantized end-to-end KWS model oper-
+ating on raw audio waveforms.
+• A systematic exploration across a set of key architectural
+parameters that showcase their importance for lightweight
+KWS implementations.
+• A novel delta-compression scheme for lossless compres-
+sion of activation thresholds and its hardware implemen-
+tation, reducing non-MAC resource cost by up to 4×.
+• A comparison against the closest competing FPGA KWS
+model [9] showing 7× fewer LUTs and 10× fewer DSPs,
+while retaining competitive accuracy.
+II. TA R T A R: A RAW-WAVEFORM KWS MODEL
+Tartar operates directly on raw PCM input, analogous
+to culinary tartare being served raw. By jointly optimizing
+accuracy and resource consumption in a single unified model,
+Tartar produces a lightweight design tailored for resource-
+constrained deployment (Section III). The model follows a
+three-stage layout: (i) a SincConv layer, (ii) a sequence of
+depthwise separable convolution (DSConv) layers, and (iii) a
+fully connected (FC) output layer. Tartar uses a similar
+layout to SincConv [8], adding a small final FC layer while
+reducing the SincConv layer’s memory and computational cost
+and tuning the total number of layers.
+On Google Speech Commands Dataset (GSCD) v2, each
+example is a one-second-long PCM waveform sampled at 16
+kHz. The first learned layer, the SincConv, maps the 16,000
+PCM signed 8-bit samples to a smaller set of feature maps,
+which the DSConvs process. Finally, a fully connected layer
+with 12 output channels produces the final response. The
+whole model architecture is shown in Figure 1.
+arXiv:2611.38733v1  [cs.SD]  28 Nov 2026
+
+
+SincConv
+8W
+DSConv
+4W
+DSConv
+4W
+DSConv
+4W
+DSConv
+4W
+×nds
+Fully Connected
+8W
+Output
+8A
+aA
+aA
+6A
+Conv1D(ic=1, oc=oc, ks=51, s=s)
+log(|x| + 1), BN, ReLU(aA),
+MaxPool, Dropout
+DW Conv1D(ic=oc, oc=oc, ks=9)
+BN, ReLU(aA)
+PW Conv1D(ic=oc, oc=160, ks=1)
+BN, ReLU(aA), MaxPool, Dropout
+DW Conv1D(ic=160, oc=160, ks=9)
+ReLU(aA)
+PW Conv1D(ic=160, oc=160, ks=1)
+BN, ReLU(aA), Dropout
+FC(ic=160, oc=12)
+Fig. 1: The Tartar KWS model architecture. Bold values denote tunable architectural parameters: output channels oc and
+stride s of the first convolution; nds the number of repeated depthwise separable convolution (DSConv) blocks after the first;
+and a the activation bit-width. 6A indicates 6-bit activation quantization and 8W indicates 8-bit weight quantization.
+A. SincConv
+Tartar employs sinc functions in the first layer that oper-
+ate directly on the PCM waveform. In the case of audio, a sinc
+function in the time domain is a rectangular function in the
+frequency domain and acts as a band-pass filter. SincNet [5]
+uses this idea to learn the filter coefficients f1 and f2 through
+backpropagation.
+g(n, f1, f2) = 2f2sinc(2πf2n) −2f1sinc(2πf1n)
+(1)
+Depending on the number of filters N, which is selected by the
+user, each filter h(i) uses its own learned cut-off frequencies
+f (i)
+1
+and f (i)
+2 , while its dimension is D:
+H = [h(1); . . . ; h(N)]
+h(i) = [h(i)
+0 , . . . , h(i)
+D−1]
+(2)
+In convolution terms, the number of filters N is the number of
+output channels and the dimension D is the kernel size. The
+filters are transposed to be the weights of a 1D convolution.
+The output of the convolution is then passed through log-
+compression (i.e., log(|x| + 1)) [8].
+The SincConv filters of Equation 2 are first realized as a
+1D convolution with floating-point weights. The floating-point
+weights are then passed through a trainable quantization node.
+The trainable quantization node and the sinc generation from
+the learned frequency ranges stay in the computational graph
+during quantization-aware training (QAT). After training, the
+weights are transformed and kept as 8-bit signed weights of
+an ordinary 1D convolution. Further reducing the weights’ bit-
+width causes a significant loss in accuracy. This 1D convolu-
+tion serves as the first layer of Tartar.
+B. Depthwise Separable Convolution
+Tartar
+employs
+depthwise
+separable
+convolutions
+(DSConvs), which were first popularized for efficient mobile
+vision [10] and later adopted for audio keyword spotting [2].
+A DSConv combines a depthwise convolution, which applies
+a kernel to each input channel, with a pointwise convolution
+using a small kernel. For this audio deployment, both
+convolutions are 1D. Each DSConv block is trained with
+QAT to 4-bit weights, with activations quantized after both
+the
+depthwise
+and
+pointwise
+convolutions.
+Post-training
+quantization (PTQ) is avoided as this type of low-parameter
+convolution is difficult to calibrate after training, especially
+for low bit-widths [11].
+C. Fully Connected Layer
+Following common practice in low bit-width deep neural
+networks [12], the final fully connected layer is kept at higher
+precision than the DSConv blocks: 8-bit signed weights with
+6-bit activations.
+III. EVERY BIT AND BIT-OPERATION COUNT
+Keyword spotting (KWS) is a utility function that, in prin-
+ciple, can wake up any system with a microphone, provided
+its hardware implementation has negligible area and power
+requirements. To achieve such a low-cost and low-power
+design, every bit and operation count.
+A. Lightweight Raw-Waveform KWS
+Techniques such as low-precision quantization reduce the
+cost of performing MAC operations, but they can increase the
+relative overhead of non-MAC operations. These costs come
+from floating-point scaling factors and normalization layers.
+In models with larger convolutions, this overhead is often
+negligible. In a lightweight design like Tartar, the non-
+MAC operations can drive resource cost, so we parametrize
+the activation bit-width a, which controls the non-MAC cost.
+An expensive first layer, such as SincConv, influences the
+hardware mapping of the entire pipeline disproportionately,
+which is why we select the number of output channels oc and
+the stride s as input parameters to the model. Beyond hardware
+cost, iterative training shows that these parameters have a
+significant impact on accuracy, as seen in Section VI-A. A
+final architectural parameter is the number of DSConv blocks
+nds, which enables deeper networks with higher accuracy. All
+four parameters, oc, s, a, and nds, are tunable, as seen in
+Figure 1. These architectural parameters determine hardware
+resource usage as seen in Section III-B and Section III-C,
+while they also determine the accuracy of the model as seen
+in Section VI-A.
+We keep the SincConv kernel size fixed at ks = 51 as
+smaller kernels lose accuracy, while larger ones (71–151) raise
+the expensive SincConv’s cost with no accuracy gain. We keep
+the DSConv architectural parameters fixed, following previous
+work [8], to keep the search space tractable.
+
+
+B. Convolutional Resource Cost
+The following sections describe how the oc, s, a, and nds
+parameters impact resource usage of the convolutions in terms
+of compute and memory cost.
+1) Architectural Parameter Impact on Bit-Operations:
+Since the cost of a 4-bit MAC is not the same as an 8-bit
+MAC, we adopt the bit-operations metric, which is commonly
+used to measure MAC cost in low bit-width neural networks
+(NNs) [13] . A 4-bit multiplication performs 4 × 4 = 16 bit-
+operations while an 8-bit multiplication performs 8 × 8 = 64,
+resulting in a four-fold difference in bit-operations.
+For a typical convolution, the number of MACs is a function
+of the input size n, output channels oc, input channels ic,
+stride s, and kernel size ks that can be approximated as:
+#MAC ≈n
+s × oc × ic × ks. For the first convolution, with
+the SincConv’s 8-bit activations and weights, a single MAC is
+equivalent to 64 bit-operations. For the case of a small number
+of output channels oc = 7, s = 20, and ks = 51, then the
+number of bit-operations is approximately 18 million. For the
+same stride and kernel size, but with oc = 14, the number
+of bit-operations significantly increases to approximately 36
+million. Increasing oc raises the bit-operation cost of the
+SincConv significantly. The oc parameter also determines
+the number of input channels for the first DSConv, but
+it contributes to a smaller fraction of the total number
+of bit-operations. Partly because the lower-precision 4-bit
+weights of the first DSConv result in fewer bit-operations.
+Besides oc and s, the activation bit-width a also scales the
+bit-operation cost of the DSConv blocks, since each MAC
+costs 4×a bit-operations under 4-bit weights.
+2) Architectural Parameter Impact on Memory-Bits:
+Though the number of bit-operations varies widely, the overall
+model parameter count is mostly fixed, since the kernel size
+is fixed throughout the network. The SincConv parameter
+count depends on the number of output channels oc and the
+kernel size ks and is approximately #param1 ≈oc × ks.
+For the first DSConv, the depthwise convolution has one
+filter per input channel, and the pointwise convolution has
+one filter per output channel. Output channels are fixed at
+160, as a middle ground among previous work’s models
+that use DSConv [2]. The parameter count is approximately
+#param2 ≈oc × 9 + oc × 160 = 169 × oc. The rest of
+the DSConvs have a fixed parameter count, as does the final
+fully connected layer. The stride does not affect the parameter
+count. So, only the number of output channels of the SincConv
+oc affects it. For nds = 2, the total parameter count is
+approximately #param ≈220oc + 56,000. For oc = 7, the
+total parameter count is approximately 57,540. For oc = 30,
+the total parameter count is approximately 62,600. Changing
+oc therefore moves the total only a little relative to the large
+fixed DSConv body; see Section VI. Increasing nds adds a
+constant number of parameters per extra DSConv.
+C. Layer Tail Resource Cost
+Batch normalization, quantization scaling, and quantized
+activations that follow the convolution are commonly referred
+TABLE I: Resources of Composite and Thresholding
+Module
+Origin
+LUT DSP BRAM
+Composite
+a = any bits
+1659
+8
+1
+Threshold
+a = 8 bits
+100
+0
+32
+Threshold
+a = 6 bits
+104
+0
+18
+Threshold
+a = 5 bits
+93
+0
+9
+Threshold
+a = 4 bits
+63
+0
+2.5
+to as the “layer tail” or non-MAC operations. SIRA [14] and
+other low-precision studies [15], [16] have shown that when
+matrix multiplications are accelerated and quantized to low
+bit-widths, element-wise operations and layer tails dominate
+the total resource footprint, latency, and energy. We note that
+this problem is particularly acute for small models used in
+TinyML deployments, such as Tartar, and is shown in our
+resource breakdown (Table III in Section VI).
+One can implement the layer tail with the composite ap-
+proach [14]. In this case, each non-MAC operation is imple-
+mented as a standalone module operating on floating-point
+numbers or on sufficiently accurate fixed-point arithmetic.
+Table I reports hardware cost for a floating-point composite
+layer tail. The total cost is already expensive for a lightweight
+design, especially considering that there are multiple layer tails
+in a given model. The cost is relatively constant regardless of
+the activation bit-width a.
+Instead of the composite approach, one can opt for thresh-
+olding. Thresholding is a technique for quantizing the accumu-
+lated values of the convolution output [14], [17]. In a typical
+layer tail of a NN, all non-MAC operations can be absorbed
+into thresholding. Although Table I shows an exponential de-
+pendency on a for thresholding, thresholding remains clearly
+preferable to composite for a under six bits. Previous work
+also shows that thresholding is cheaper than fixed-point com-
+posite layer tails at low activation bit-widths [14].
+In typical low-bit-width quantized networks, the first and
+last layers are kept at 8-bit activation. However, even a single
+8-bit activation can turn a lightweight model into a resource-
+heavy implementation. Motivated by Table I, Tartar keeps
+a low (a ≤6) and only uses thresholding. The activation bit-
+width of the final fully connected layer is also kept at six bits
+for the same reason.
+1) Architectural Parameter Impact on the Layer Tail:
+Tartar parametrizes the activation bit-width a as it has
+a significant impact on the layer tail cost. Thresholding
+compares the input against sorted thresholds and adds one
+for each threshold it exceeds. Each channel c has up to
+K = 2a −1 sorted thresholds. Each threshold must match
+the accumulator bit-width α (16–24 bits), while unused steps
+are padded with unreachable values (+∞) [14]. Then, storing
+uncompressed thresholds requires M = α · (2a −1) bits per
+channel. Even for a ≤6, a large storage bottleneck can be
+observed. To overcome this storage bottleneck, we introduce
+delta-compressed thresholding.
+
+
+IV. DELTA-COMPRESSED THRESHOLDING
+To overcome the thresholding bottleneck, we observe that
+in networks with quantized ReLU activations like Tartar,
+thresholds follow an almost-linear sequence: affine scaling
+is perturbed by integer rounding, yielding a linear sequence
+offset by a small accumulated error similar to Bresenham’s
+line drawing algorithm in graphics [18]. Defining the nominal
+step size as step = mini ∆i, the second-order error vector
+ei = ∆i −step strictly satisfies ei ∈{0, 1}. Setting e0 = 0,
+the full threshold sequence is losslessly encoded by: (i) an
+α-bit base = T0, (ii) an α-bit step, (iii) a 1-bit error vector
+e ∈{0, 1}K, and (iv) an a-bit valid step count = K ≤2a−1.
+Reconstruction is then exact:
+T0 = base,
+Ti = Ti−1 + step + ei.
+(3)
+Consider a concrete example with a = 3 bits (K = 7).
+For trained thresholds T = [100, 125, 150, 176, 201, 226, 252],
+first differences are ∆= [25, 25, 26, 25, 25, 26]. With base =
+100 and step = min(∆) = 25, the error vector is e =
+[0, 0, 0, 1, 0, 0, 1]. Reconstruction reproduces the exact values:
+T1 = 100+25+0 = 125, while e3 = 1 yields T3 = 150+25+
+1 = 176. This reduces per-channel storage from 7×16 = 112
+bits to 16 (base) + 16 (step) + 7 (e) + 3 (count) = 42 bits
+(2.67× reduction). For a = 4 (K = 15), storage drops from
+240 to 51 bits (4.7×), and for a = 6 (K = 63), from 1,008
+to 101 bits (10.0×). We apply this compression technique
+to all layers in Tartar, except the first SincConv layer,
+which incorporates non-linear log(|x|+1) compression before
+quantization [8] and is not suitable for delta compression.
+A. Hardware Architecture
+We translate this scheme into a Verilog hardware implemen-
+tation, processing C channels with a configurable number of
+processing element (PE) operating in parallel, as illustrated in
+Figure 2. For simplicity, we assume that the variables base,
+step, and the current threshold T are represented as α-bit
+integers, although they could be implemented with different
+bit widths. For each channel, the PE maintains four memory
+arrays: base mem (A bits), step mem (α bits), error mem
+(2a −1 bits), and count mem (a bits), requiring storage of:
+Mdelta = 2α + a + (2a −1)
+bits per channel,
+(4)
+removing the multiplicative factor α from the exponential
+(2a −1) term. When input x arrives, threshold reg loads
+base, and count reg resets to 0. Over K = count cycles, the
+comparator evaluates x ≥Ti, incrementing count reg. The
+next threshold is computed as Ti+1 = Ti + step + e[i + 1].
+e[i + 1] ∈{0, 1} is wired directly to the carry-in (cin) of
+the α-bit adder, requiring no extra adder logic. The datapath
+per PE requires only one α-bit adder with carry-in, one α-bit
+comparator, and one α-bit accumulator register.
+V. METHODOLOGY
+This section describes how we train Tartar (Section V-A)
+and how we evaluate it on field-programmable gate array
+(FPGA) (Section V-B).
+Acc.
+input_reg
+[α]
+≥
+&
+Acc. ≥Ti
+count_reg
++1
+A
+[a]
+base_mem
+[α]
+step_mem
+[α]
+error_mem
+[1]
+count_mem
+[a]
+Threshold Generator
+mux
+init
+thres_reg
++
+cin
+Ti [α]
+[α]
+[α]
+e[i]
+i < count
+[α]
+valid
+Fig. 2: Architecture of the delta-compressed thresholding unit
+(single PE datapath). Each cycle, the threshold accumulator
+increments by step + e[i], where the 1-bit error acts directly
+as carry-in (cin). [ ] indicates bit-width.
+A. Training Tartar
+To train the PCM model, we use Brevitas [19] and extend
+it with the quantized sinc convolution layer. For all the layers,
+we use learned step size quantization (LSQ) for learning the
+scales. The scales are initialized based on the statistics and
+then learned during training as in other QAT works [12].
+Throughout the network, no bias is used. The last layer is
+a fully connected layer with 12 output channels using a per-
+tensor scale. The other layers use a per-channel scale with
+no extra inference cost, as the scale can be absorbed into the
+batch normalization. The learning rate starts at 0.001, and then
+it follows cosine annealing with warm restarts. We use a batch
+size of 256 and a dropout ratio of 0.1.
+We train on the GSCD v2 [20]. Following the standard 12-
+class setup of TinyML [21] for KWS, we use ten keywords,
+together with one silence and one unknown. Remaining key-
+words are used for the unknown class. For GSCD v2, this
+leaves 25 keywords to be used for the unknown class. The
+silence class is created by using the background noise of the
+GSCD. Validation and test sets are balanced across classes,
+while the training set is not. Specifically, for v2, the training
+set has ∼54k samples for the unknown class, while each of
+the other classes has ∼3k samples.
+B. Evaluation on FPGA
+We use FINN [22] to evaluate the resource requirements
+for Tartar. FINN is a framework for mapping quantized
+neural networks to hardware, and provides a rich library of
+high-level synthesis (HLS) and register-transfer level (RTL)
+modules. FINN has two ways of parallelizing and folding
+the mapping, namely PE and single instruction multiple data
+(SIMD). PE dictates how many output channels are worked
+on concurrently, while SIMD dictates how many multiplies of
+weights and activations are done concurrently.
+Tartar is implemented in a single QONNX file [23],
+but some of the layers are not supported by FINN [24].
+Specifically, the logarithm and the absolute value layers are not
+implemented. The batch normalization is not quantized, which,
+
+
+together with the floating-point scaling factors, is aggregated
+into a single floating-point scale and bias [14]. After scale
+and bias aggregation and based on the range analysis, the
+accumulator bit-widths are minimized [14], which results in
+reduced resource usage. For the logarithm operator, as it is
+a monotonic function, it can be absorbed into the thresholds.
+The absolute value operator is not monotonic and cannot be
+absorbed into thresholds, and we implement it as a custom
+HLS module in FINN. We implement the delta-compression
+thresholding architecture, described in Section IV-A, as a
+FINN RTL module.
+Performance is commonly a design target specified as the
+number of inferences per second (inf/s). Previous works target
+throughputs of two, ten, and 25 inferences per second (one
+detection every 500 ms [3], 100 ms [2], [25], or 40 ms [4]).
+Two inferences per second is a practical lower bound for
+always-on KWS, even with overlapping windows. FINN’s
+auto-folding mechanism is used to calculate the lowest number
+of PE and SIMD required to meet the real-time requirements.
+The main clock frequency of the design is also configurable,
+and it affects the throughput of the design.
+Post-implementation results are obtained for all configu-
+rations, targeting a Xilinx UltraScale+ XCZU7EV [26]. This
+avoids resource congestion from penalizing models that other-
+wise would barely fit. We then calculate the mean utilization
+based on the Artix-7 XC7A35T resources [27], a device more
+suitable for edge deployment, as: 1
+3
+  LUT
+20800 + BRAM
+50
++ DSP
+90
+
+.
+VI. RESULTS
+The results cover the architectural parameters’ impact on
+hardware resources and accuracy.
+A. Accuracy and Hardware Resources
+At 2 inf/s, PE and SIMD are set to one, so the hardware
+resources are mostly influenced by the memory usage, as the
+required computational logic is the lowest possible. As a result,
+increasing oc and decreasing s cost almost no additional
+hardware, because the design remains fully folded (see Sec-
+tion III-B2). The extra MAC operations are absorbed in time
+rather than in resources. For example, the configuration: oc7-
+s40-nds1-a4 and the configuration: oc14-s40-nds1-a4 have
+similar resource usage, but a significant increase in accuracy
+is observed (see Figure 3a). Opting for increasing oc and
+decreasing s is a good trade-off between accuracy and resource
+usage at low real-time requirements.
+Auto-folding raises PE and SIMD above one to match
+higher throughputs, so computational logic begins to matter.
+Configurations that have similar resource usage at 2 inf/s
+diverge once their difference in bit-operation computational
+load forces different folding (see Section III-B1). For example,
+oc7-s40-nds1-a4 and oc7-s20-nds1-a4 almost overlap in
+Figure 3c, yet they diverge in Figure 3d. Larger oc and
+smaller s remain beneficial for accuracy, but are no longer a
+cheap resource trade-off once real-time constraints force extra
+hardware parallelism.
+TABLE II: Post-synthesis resources breakdown of Composite
+Module
+Origin
+LUT DSP BRAM
+Elementwise multiply
+BatchNorm
+330
+3
+0.5
+Elementwise add
+BatchNorm
+343
+2
+0.5
+Elementwise maximum
+ReLU
+133
+0
+0
+Elementwise multiply
+Quant Scale
+164
+3
+0
+Float-to-int
+Rounding
+533
+0
+0
+FIFO (×4)
+Extra Buffers
+156
+0
+0
+Composite
+Total
+1659
+8
+1
+Pareto-optimal models are marked throughout the figures.
+For further exploration of the results, we keep three models
+of Figure 3 as reference. The models are:
+• TartarS: oc = 7
+s = 40
+nds = 1
+a = 4
+• TartarM: oc = 14
+s = 40
+nds = 2
+a = 4
+• TartarL: oc = 50
+s = 20
+nds = 2
+a = 4
+All three reference models lie on the Pareto front of both
+Figure 3a (10 MHz, 2 inf/s) and Figure 3d (5 MHz, 10 inf/s).
+B. The Importance of the Layer Tail
+For the resource cost of non-MAC computations, the
+activation
+bit-width
+is
+the
+key
+determinant.
+Increasing
+the thresholding bit width rapidly increases resource cost as
+explained in Section III-C and shown in Table I. Implementing
+the layer tail as a composite of floating-point operations uses
+fewer resources than thresholding at a = 8, but still consumes
+a
+significant
+amount
+for
+a
+lightweight
+implementation,
+especially in complex arithmetic as shown by the high DSP
+count. Even when using thresholding, the non-MAC operations
+remain relatively costly as seen in Table III. Thresholding
+accounts for 59.3% of all block random access memory
+(BRAM) in TartarS (8.0 out of 13.5), 57.1% in TartarM
+(14.0 out of 24.5), and 58.2% in TartarL (16.0 out of 27.5).
+Delta-compressed thresholding trades increased latency
+for
+reduced
+storage
+requirements.
+At
+low
+throughputs,
+Tartar reduces resources using heavily folded Matrix-
+Vector-Activation Units (MVAUs) (PE = 1, SIMD = 1),
+so MVAU tiles require hundreds to thousands of cycles per
+sample (160–1,600 cycles). This completely hides the K ≤15
+(if a
+=
+4) thresholding cycles behind MVAU compute
+as described in Section IV. Because these cycles are fully
+hidden behind MVAU compute, delta-compressed thresholding
+introduces no end-to-end keyword detection latency penalty
+while yielding significant BRAM and LUT reductions (see
+Table III). Across evaluated clock and throughput targets, all
+but one Pareto-optimal point use delta-compressed threshold-
+ing. The exception is TartarL at 10 MHz and 25 inf/s in
+Figure 3b, which suggests that for higher throughputs than
+what is required for KWS, the benefit of delta compression
+can diminish once folding requires increased parallelism.
+C. Comparison to Previous FPGA-based Works
+Table IV shows recent FPGA keyword spotting implemen-
+tations. For Tartar, we report post-implementation results
+at 10 MHz with one inference every 500 ms. At 50 MHz, all
+
+
+0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+91
+92
+93
+94
+95
+96
+oc7-s40-nds1-a4
+oc14-s40-nds1-a4
+oc14-s20-nds2-a4
+oc50-s20-nds2-a4oc60-s20-nds4-a5
+Mean Utilization
+Test accuracy (%)
+Pareto
+no delta-comp
+delta-comp
+(a) 2 inf/s at 10 MHz
+0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+91
+92
+93
+94
+95
+96
+oc7-s40-nds1-a4
+oc14-s40-nds1-a4
+oc14-s40-nds1-a5
+oc14-s20-nds2-a4
+oc7-s20-nds1-a5
+oc30-s20-nds2-a4
+oc50-s20-nds2-a4
+Mean Utilization
+Pareto
+no delta-comp
+delta-comp
+(b) 25 inf/s at 10 MHz
+0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+91
+92
+93
+94
+95
+96
+oc7-s40-nds1-a4
+oc7-s20-nds1-a4
+oc14-s40-nds1-a4
+oc14-s40-nds1-a5
+oc14-s40-nds2-a4
+oc50-s20-nds2-a4
+Mean Utilization
+Pareto
+no delta-comp
+delta-comp
+(c) 2 inf/s at 5 MHz
+0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+91
+92
+93
+94
+95
+96
+oc7-s40-nds1-a4
+oc14-s40-nds1-a4
+oc14-s40-nds1-a5
+oc7-s20-nds1-a4
+oc14-s40-nds2-a4
+oc14-s20-nds3-a3
+oc50-s20-nds2-a4
+Mean Utilization
+Pareto
+no delta-comp
+delta-comp
+(d) 10 inf/s at 5 MHz
+Fig. 3: Test accuracy versus mean Artix-7 XC7A35T utilization for Tartar models at a combination of frequencies and
+throughputs. Blue and orange points denote standard and delta-compressed thresholding, respectively. The dashed line is the
+Pareto front over both. Points on the plot borders could extend outside the plotted range and are outside our region of interest.
+TABLE III: Post-implementation FPGA resources with stan-
+dard thresholding (std) versus delta thresholding (∆). Each
+cell shows std →∆at 10 MHz and 2 inf/s
+BRAM
+LUT
+Model
+Acc. (%)
+Thresh.
+std →∆
+Total
+std →∆
+Thresh.
+std →∆
+Total
+std →∆
+TartarS
+91.22
+8.0→2.0
+13.5→7.5
+626→432
+3,176→2,969
+TartarM
+94.12
+14.0→3.5
+24.5→14
+745→605
+4,028→3,872
+TartarL
+95.93
+16.0→4.5
+27.5→16
+732→566
+4,190→4,028
+TABLE IV: FPGA: resource utilization and accuracy
+Work
+Raw
+PCM
+MFCC
+on FPGA
+BRAM
+LUT
+DSP
+Acc. (%)
+Ng [28]
+No
+NO
+20.5
+16,000
+0
+91.01
+Dembeck [29]
+No
+NO
+53
+25,762
+93
+91.48
+He [30]
+No
+NO
+8
+5,575
+64
+95.36
+Zhang [31]
+No
+NO
+6.5
+1,939
+0
+97.29*
+Ju [9]
+No
+YES
+N/A
+29,100
+85
+96.0
+Yang [32]
+YES
+No
+137
+43,605
+200
+91.1
+TartarS
+YES
+No
+7.5
+2,969
+7
+91.22
+TartarM
+YES
+No
+14
+3,872
+8
+94.12
+TartarL
+YES
+No
+16
+4,028
+8
+95.93
+*one keyword instead of the 12 keywords of TinyML
+reference Tartar models achieve one inference every 40 ms
+with the same resource utilization.
+Ju et al. [9] introduce both a quantized model and an
+efficient hardware implementation of the MFCC, but their
+resources are 7× higher in look-up table (LUT) usage and
+over 10× higher in digital signal processing (DSP) usage than
+TartarL, which has similar accuracy. The DSP usage of
+their work barely fits on an Artix-7 XC7A35T (85 out of 90),
+while the LUT usage exceeds the device limit (29,100 out
+of 20,800). They report a memory usage of 17.9 KiB, but
+they do not report how many BRAMs are used to supply the
+required bandwidth for their model. Yang et al. [32] introduce
+an encoder-decoder architecture operating directly on the PCM
+waveform that learns how to behave like the MFCC prepro-
+cessing, but this implementation is very resource-demanding.
+The remaining works in Table IV do not include the
+resources required for performing the MFCC. Even under such
+an unfair comparison, Tartar models remain competitive.
+VII. RELATED WORK
+Mittermaier et al. with Sinc-Convolutions [8] were the first
+to apply SincNet [5] in the keyword spotting domain in
+combination with DSConv. Peter et al. [33] quantize only
+the later layers and leave the heavy SincConv in floating
+point. Tartar quantizes the SincConv and enables an end-
+to-end quantized model for lightweight hardware deployment.
+TartarM matches this accuracy class with 59.1k fully quan-
+tized parameters suitable for logic mapping.
+Lee et al. [34] implement a fully integrated end-to-end
+ASIC with sinc-based convolutions, though they target on-chip
+training and personalization. Without on-chip training, they
+report an accuracy of 75.3% on 35-keyword GSCD v2. We
+retrain a small Tartar configuration (oc14-s20-nds1-a6)
+that achieves 91.19% on 35-keyword GSCD v2. This exceeds
+their GSCD accuracy without personalization silicon, while
+their on-chip training targets accent adaptation on Accented
+Speech Command Dataset (ASCD).
+Several works use MFCC [9], [25], [35]–[37], despite evi-
+dence that the front-end can consume half the latency or twice
+the network power [3], [4]. Other works use learnable audio
+features in the analog domain, which brings other challenges,
+e.g., analog circuits are commonly sensitive to noise [38]–[45].
+Yoon et al. [46] use a reusable BCNN inference engine that
+processes layers block-by-block under MCU control, rather
+than a fully spatially mapped dataflow as in Tartar.
+VIII. CONCLUSION
+We propose Tartar, a keyword spotting architecture that
+operates on raw waveforms and is designed for efficient map-
+ping to hardware. Our FPGA evaluation shows that Tartar’s
+implementations are among the most lightweight while re-
+maining competitive across accuracy targets. As future work,
+we plan to map Tartar to an ASIC technology node and to
+adapt it to other audio AI applications.
+
+
+REFERENCES
+[1] G. M. Amdahl, “Validity of the single processor approach to achieving
+large scale computing capabilities,” in Proceedings of the Spring Joint
+Computer Conference, Apr. 1967, p. 483–485. [Online]. Available:
+https://dl.acm.org/doi/10.1145/1465482.1465560
+[2] Y.
+Zhang,
+N.
+Suda,
+L.
+Lai,
+and
+V.
+Chandra,
+“Hello
+edge:
+Keyword spotting on microcontrollers,” Feb. 2018. [Online]. Available:
+http://arxiv.org/abs/1711.07128
+[3] M. Fariselli, M. Rusci, J. Cambonie, and E. Flamand, “Integer-only
+approximated MFCC for ultra-low power audio NN processing on
+multi-core MCUs,” in Proceedings of the IEEE International Conference
+on Artificial Intelligence Circuits and Systems, Jun. 2021, pp. 1–4.
+[Online]. Available: https://ieeexplore.ieee.org/document/9458491
+[4] W. Shan, M. Yang, T. Wang, Y. Lu, H. Cai, L. Zhu, J. Xu, C. Wu, L. Shi,
+and J. Yang, “A 510-nW wake-up keyword-spotting chip using serial-
+FFT-based MFCC and binarized depthwise separable CNN in 28-nm
+cmos,” IEEE Journal of Solid-State Circuits, vol. 56, pp. 151–164, Jan.
+2021. [Online]. Available: https://ieeexplore.ieee.org/document/9233931
+[5] M.
+Ravanelli
+and
+Y.
+Bengio,
+“Speaker
+recognition
+from
+raw
+waveform
+with
+SincNet,”
+in
+Proceedings
+of
+the
+IEEE
+Spoken
+Language Technology Workshop, Aug. 2019. [Online]. Available:
+https://doi.org/10.1109/SLT.2018.8639585
+[6] N. Zeghidour, O. Teboul, F. d. C. Quitry, and M. Tagliasacchi,
+“LEAF: A learnable frontend for audio classification,” in International
+Conference on Learning Representations, Jan. 2021. [Online]. Available:
+http://arxiv.org/abs/2101.08596
+[7] S.
+Yadav
+and
+N.
+Zeghidour,
+“Learning
+neural
+audio
+features
+without
+supervision,”
+in
+Interspeech,
+2022.
+[Online].
+Available:
+https://arxiv.org/abs/2203.15519v1
+[8] S. Mittermaier, L. K¨urzinger, B. Waschneck, and G. Rigoll, “Small-
+footprint keyword spotting on raw audio data with sinc-convolutions,”
+in Proceedings of the IEEE International Conference on Acoustics,
+Speech and Signal Processing, May 2020, pp. 7454–7458. [Online].
+Available: https://ieeexplore.ieee.org/document/9053395
+[9] S. Ju and S. Lee, “FPGA implementation of accurate and low-
+cost keyword spotting,” in Proceedings of the IEEE International
+Conference on Acoustics, Speech and Signal Processing, May 2026,
+pp.
+18 762–18 766.
+[Online].
+Available:
+https://ieeexplore.ieee.org/
+document/11463209
+[10] A. G. Howard, M. Zhu, B. Chen, D. Kalenichenko, W. Wang,
+T. Weyand, M. Andreetto, and H. Adam, “MobileNets: Efficient
+convolutional neural networks for mobile vision applications,” Apr.
+2017. [Online]. Available: http://arxiv.org/abs/1704.04861
+[11] S. Yun and A. Wong, “Do all MobileNets quantize poorly? gaining
+insights
+into
+the
+effect
+of
+quantization
+on
+depthwise
+separable
+convolutional networks through the eyes of multi-scale distributional
+dynamics,” in Proceedings of the IEEE/CVF Conference on Computer
+Vision
+and
+Pattern
+Recognition,
+Jun.
+2021.
+[Online].
+Available:
+https://doi.org/10.48550/arXiv.2104.11849
+[12] I. Colbert, A. Pappalardo, and J. Petri-Koenig, “A2Q: Accumulator-
+aware quantization with guaranteed overflow avoidance,” in Proceedings
+of the IEEE/CVF International Conference on Computer Vision,
+2023, pp. 16 943–16 952. [Online]. Available: https://doi.org/10.1109/
+ICCV51070.2023.01558
+[13] C. Baskin, N. Liss, E. Schwartz, E. Zheltonozhskii, R. Giryes, A. M.
+Bronstein, and A. Mendelson, “UNIQ: Uniform noise injection for
+non-uniform quantization of neural networks,” ACM Transactions on
+Computer Systems, vol. 37, p. 4:1–4:15, Mar. 2021. [Online]. Available:
+https://dl.acm.org/doi/10.1145/3444943
+[14] Y. Umuroglu, C. Berganski, F. Jentzsch, M. Danilowicz, T. Kryjak,
+C. Bezaitis, M. Sjalander, I. Colbert, T. Preusser, J. Petri-Koenig,
+and M. Blott, “SIRA: Scaled-integer range analysis for optimizing
+FPGA dataflow neural network accelerators,” ACM Transactions on
+Reconfigurable Technology and Systems, Apr. 2026. [Online]. Available:
+https://doi.org/10.1145/3807510
+[15] M. Neseem, C. McCullough, R. Hsin, C. Leichner, S. Li, I. S. Chong,
+A. Howard, L. Lew, S. Reda, V.-M. Rautio et al., “PikeLPN: Mitigating
+overlooked inefficiencies of low-precision neural networks,” in Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2024, pp. 15 996–16 005.
+[16] R. Karami, S.-C. Kao, and H. Kwon, “Understanding the performance
+horizon of the latest ML workloads with NonGEMM workloads,” in
+Proceedings of the International Symposium on Performance Analysis
+of Systems and Software, 2025, pp. 1–14.
+[17] Y. Umuroglu and M. Jahre, “Streamlined deployment for quantized
+neural networks,” May 2018. [Online]. Available: http://arxiv.org/abs/
+1709.04060
+[18] J. E. Bresenham, “Algorithm for computer control of a digital plotter,”
+IBM Systems Journal, vol. 4, no. 1, pp. 25–30, 1965.
+[19] A.
+Pappalardo,
+G.
+Franco,
+nickfraser,
+I.
+Colbert,
+P.
+M.
+Lago,
+F. Grob, T. Costigan, O. Savolainen, A. Stoian, jinchen, A. Gerdelan,
+alexredd99, F. Jentzsch, J. Duarte, L. Montero, MichalMachura,
+O. Peracha, S. Khan, K. L. Witham, T. Paine, Y. Umuroglu, derpda,
+hkayann, vfdev, and rgb000000, “Xilinx/brevitas: Release v0.12.1,”
+2025. [Online]. Available: https://zenodo.org/records/16987789
+[20] P. Warden, “Speech commands: A dataset for limited-vocabulary speech
+recognition,” Apr. 2018. [Online]. Available: http://arxiv.org/abs/1804.
+03209
+[21] C. Banbury, V.
+J. Reddi, P. Torelli, J.
+Holleman,
+N.
+Jeffries,
+C. Kiraly, P. Montino, D. Kanter, S. Ahmed, D. Pau, U. Thakker,
+A. Torrini, P. Warden, J. Cordaro, G. D. Guglielmo, J. Duarte,
+S. Gibellini, V. Parekh, H. Tran, N. Tran, N. Wenxu, and X. Xuesong,
+“MLPerf tiny benchmark,” in Proceedings of the Conference on
+Neural Information Processing Systems, Dec. 2021. [Online]. Available:
+https://doi.org/10.48550/arXiv.2106.07597
+[22] M. Blott, T. B. Preußer, N. J. Fraser, G. Gambardella, K. O’brien,
+Y. Umuroglu, M. Leeser, and K. Vissers, “FINN-R: An end-to-end deep-
+learning framework for fast exploration of quantized neural networks,”
+ACM Transactions on Reconfigurable Technology and Systems, vol. 11,
+p. 1–23, 2018. [Online]. Available: https://doi.org/10.1145/3242897
+[23] A. Pappalardo, Y. Umuroglu, M. Blott, J. Mitrevski, B. Hawks,
+N. Tran, V. Loncar, S. Summers, H. Borras, J. Muhizi, M. Trahms,
+S.-C. Hsu, S. Hauck, and J. Duarte, “QONNX: Representing arbitrary-
+precision quantized neural networks,” Jun. 2022. [Online]. Available:
+http://arxiv.org/abs/2206.07527
+[24] Y. Umuroglu, N. J. Fraser, G. Gambardella, M. Blott, P. Leong, M. Jahre,
+and K. Vissers, “FINN: A framework for fast, scalable binarized neural
+network inference,” in Proceedings of the ACM/SIGDA International
+Symposium on Field-Programmable Gate Arrays, Feb. 2017, pp. 65–74.
+[Online]. Available: https://doi.org/10.1145/3020078.3021744
+[25] P.
+P.
+Bernardo,
+C.
+Gerum,
+A.
+Frischknecht,
+K.
+L¨ubeck,
+and
+O. Bringmann, “UltraTrail: A configurable ultralow-power tc-resnet
+ai accelerator for efficient keyword spotting,” IEEE Transactions
+on
+Computer-Aided
+Design
+of
+Integrated
+Circuits
+and
+Systems,
+vol. 39, pp. 4240–4251, Nov. 2020. [Online]. Available: https:
+//ieeexplore.ieee.org/document/9216480/
+[26] AMD/Xilinx,
+“Zynq
+UltraScale+
+MPSoC
+data
+sheet:
+Overview
+(DS891),”
+2025,
+includes
+ZU7EV/XCZU7EV
+device
+re-
+sources.
+[Online].
+Available:
+https://docs.amd.com/v/u/en-US/
+ds891-zynq-ultrascale-plus-overview
+[27] ——,
+“7
+series
+FPGAs
+data
+sheet:
+Overview
+(DS180),”
+2020,
+includes Artix-7 XC7A35T device resources. [Online]. Available:
+https://docs.amd.com/v/u/en-US/ds180 7Series Overview
+[28] W. S. Ng, W. Ling Goh, and Y. Gao, “High accuracy and low latency
+mixed precision neural network acceleration for TinyML applications
+on resource-constrained FPGAs,” in Proceedings of the International
+Symposium on Circuits and Systems, May 2024, pp. 1–5. [Online].
+Available: https://ieeexplore.ieee.org/document/10558440
+[29] T. Dembeck and C. Parikh, “Development and optimization of an ultra-
+lightweight deep spoken keyword spotting model for FPGA acceler-
+ation,” in Proceedings of the International Conference on Computer
+Appilcations in Industry and Engineering, G. Hu, K. K. Kambhampaty,
+and I. Roy, Eds., 2025, pp. 3–20.
+[30] K.
+He,
+D.
+Chen,
+and
+T.
+Su,
+“A
+configurable
+accelerator
+for
+keyword spotting based on small-footprint temporal efficient neural
+network,” Electronics, vol. 11, p. 2571, 2022. [Online]. Available:
+https://www.mdpi.com/2079-9292/11/16/2571
+[31] A.
+Zhang,
+J.
+Shi,
+H.
+Qian,
+and
+J.
+Wang,
+“High
+precision
+speech keyword spotting based on binary deep neural network
+in FPGA,” Entropy, vol. 27, p. 1143, 2025. [Online]. Available:
+https://www.mdpi.com/1099-4300/27/11/1143
+[32] Y. Yang, S. Duan, and L. Wang, “An FPGA-accelerated approach
+to direct waveform processing for low-power keyword spotting,” in
+Proceedings of the ACM International Conference on Image Processing,
+Machine Learning, and Pattern Recognition, Dec. 2024, p. 157–161.
+[Online]. Available: https://dl.acm.org/doi/10.1145/3700906.3700931
+
+
+[33] D. Peter, W. Roth, and F. Pernkopf, “End-to-end keyword spotting
+using neural architecture search and quantization,” in Proceedings of
+the IEEE International Conference on Acoustics, Speech and Signal
+Processing, Apr. 2021. [Online]. Available: https://doi.org/10.1109/
+ICASSP43922.2022.9746535
+[34] H.-J. Lee, K. Pyo, T. Jang, M. Seok, and S. Cho, “A 7.5µw 35-keyword
+end-to-end keyword spotting system with random augmented on-chip
+training,” IEEE Journal of Solid-State Circuits, vol. 61, pp. 4321–4330,
+Aug. 2026. [Online]. Available: https://ieeexplore.ieee.org/document/
+11399878/
+[35] W. Shan, J. Qian, L. Zhu, J. Yang, C. Huang, and H. Cai, “AAD-KWS:
+A sub-µW keyword spotting chip with an acoustic activity detector
+embedded in MFCC and a tunable detection window in 28-nm CMOS,”
+IEEE Journal of Solid-State Circuits, vol. 58, pp. 867–876, 2023.
+[Online]. Available: https://doi.org/10.1109/JSSC.2022.3197838
+[36] C. Li, H. Zhi, K. Yang, J. Qian, Z. Yan, L. Zhu, C. Chen, X. Wang,
+and W. Shan, “A 0.61-µW fully integrated keyword-spotting ASIC with
+real-point serial FFT-based MFCC and temporal depthwise separable
+CNN,” IEEE Journal of Solid-State Circuits, vol. 59, pp. 867–877,
+2024. [Online]. Available: https://doi.org/10.1109/JSSC.2023.3339528
+[37] B. Lin, Y. Fang, R. Xu, R. Shafik, and J. Chauhan, “TsetlinKWS: A
+65nm 16.58 µW, 0.63mm2 state-driven convolutional tsetlin machine-
+based accelerator for keyword spotting,” Oct. 2025. [Online]. Available:
+http://arxiv.org/abs/2510.24282
+[38] G. Cerutti, L. Cavigelli, R. Andri, M. Magno, E. Farella, and L. Benini,
+“Sub-mW keyword spotting on an MCU: Analog binary feature
+extraction and binary neural networks,” IEEE Transactions on Circuits
+and Systems I, vol. 69, pp. 2002–2012, May 2022. [Online]. Available:
+https://ieeexplore.ieee.org/document/9707596
+[39] J.
+Hu,
+Z.
+Zhang,
+C.
+S.
+Leow,
+W.
+L.
+Goh,
+and
+Y.
+Gao,
+“Late
+breaking
+results:
+Circuit-algorithm
+co-design
+for
+learnable
+audio analog front-end,” in Proceedings of the ACM/IEEE Design
+Automation Conference, Jun. 2024, pp. 1–2. [Online]. Available:
+https://dl.acm.org/doi/10.1145/3649329.3663496
+[40] ——, “LearnAFE: Circuit-algorithm co-design framework for learnable
+audio analog front-end,” 2025. [Online]. Available: https://arxiv.org/
+abs/2507.00755
+[41] S. Zhou, X. Chen, K. Kim, and S.-C. Liu, “High-accuracy and
+energy-efficient acoustic inference using hardware-aware training and
+a
+0.34 nW/Ch
+full-wave
+rectifier,”
+in
+Proceedings
+of
+the
+IEEE
+International
+Conference
+on
+Artificial
+Intelligence
+Circuits
+and
+Systems, 2023, pp. 1–5. [Online]. Available: https://doi.org/10.1109/
+AICAS57966.2023.10168561
+[42] S.
+Ray
+and
+P.
+R.
+Kinget,
+“Ultra-low-power
+and
+compact-area
+analog audio feature extraction based on time-mode analog filterbank
+interpolation and time-mode analog rectification,” IEEE Journal of
+Solid-State Circuits, vol. 58, pp. 919–932, 2023. [Online]. Available:
+https://doi.org/10.1109/JSSC.2022.3227246
+[43] Y. Shen, B. Wu, D. Straeussnigg, and E. Gutierrez, “A KWS system
+for edge-computing applications with analog-based feature extraction
+and learned step size quantized classifier,” Sensors, vol. 25, p. 2550,
+2025. [Online]. Available: https://doi.org/10.3390/s25082550
+[44] B. Bergsma, M. Yang, and M. Cernak, “PEAF: Learnable power
+efficient analog acoustic features for audio recognition,” Oct. 2021.
+[Online]. Available: https://arxiv.org/abs/2110.03715
+[45] S. Ambrogio, P. Narayanan, A. Okazaki, A. Fasoli, C. Mackin,
+K. Hosokawa, A. Nomura, T. Yasuda, A. Chen, A. Friz, M. Ishii,
+J. Luquin, Y. Kohda, N. Saulnier, K. Brew, S. Choi, I. Ok, T. Philip,
+V. Chan, C. Silvestre, I. Ahsan, V. Narayanan, H. Tsai, and G. W.
+Burr, “An analog-ai chip for energy-efficient speech recognition and
+transcription,” Nature, vol. 620, pp. 768–775, Aug. 2023. [Online].
+Available: https://www.nature.com/articles/s41586-023-06337-5
+[46] J. Yoon, D. Lee, N. Kim, S.-J. Lee, G.-H. Kwak, and T.-H. Kim,
+“A real-time keyword spotting system based on an end-to-end binary
+convolutional neural network in FPGA,” in Proceedings of the IEEE
+Symposium in Low-Power and High-Speed Chips, Apr. 2023, pp. 1–3.
+[Online]. Available: https://ieeexplore.ieee.org/document/10121981

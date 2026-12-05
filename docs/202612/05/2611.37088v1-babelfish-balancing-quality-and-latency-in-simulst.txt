@@ -1,0 +1,1065 @@
+2026-11-30
+Babelfish: Balancing Quality and Latency in SimulST
+Shiyang Deng1,2, Nanjie Li1,2, Haihua Xu1, Wei Shi1, Hao Huang2
+1Timekettle
+2Xinjiang University
+https://github.com/timekettle/Babelfish-SimulST
+https://huggingface.co/timekettle/Babelfish-SimulST
+Abstract
+Simultaneous speech translation requires deciding both when to translate and what
+to output from an incomplete speech input. We present Babelfish, an open end-to-
+end model for English→Chinese and Chinese→English simultaneous speech-to-text
+translation, fine-tuned from Qwen3-Omni-30B-A3B-Instruct. Our key idea is to derive
+streaming supervision from an offline model: Qwen3-Omni scores teacher-generated
+translations conditioned on progressively longer audio prefixes, and changes in these
+scores indicate when target content is likely to be supported by the observed speech. We
+use these signals to construct prefix-to-prefix (P2P) training data without external align-
+ment tools, using pseudo-labels for both translations and emission times. At inference
+time, Babelfish processes speech in 320 ms chunks and either emits translation tokens or
+waits after each chunk, without voice activity detection or a separate read/write policy.
+A bounded audio window and text context enable translation of unsegmented streams of
+arbitrary length. Across 11 sentence-level and long-form test sets, Babelfish achieves the
+highest COMET scores on 10 sets and the highest CometKiwi scores on 9 among the eval-
+uated systems, including Hy-SimulMT and four commercial simultaneous interpretation
+services. It outperforms Hy-SimulMT in COMET on all 11 sets, with average gains of
+2.9 points for English→Chinese and 2.3 points for Chinese→English. Average LAAL is
+1.74 s and 2.08 s for the two directions, respectively. Latency is lower than Hy-SimulMT
+on 7 sets. Babelfish also achieves lower reported latency than the commercial services,
+although their wall-clock measurements include network and server-side processing
+delays. These results demonstrate a strong translation quality–latency trade-off among
+the evaluated systems. We release the model weights and inference code.
+1
+Introduction
+Simultaneous speech translation (SimulST) generates translations while speech is still arriving, enabling
+cross-lingual communication in meetings, lectures, live broadcasts, and conversations. Unlike offline
+speech translation, a simultaneous system must repeatedly decide whether the available context is
+sufficient to produce more output or whether it should wait for additional speech. Early emission reduces
+latency but risks irreversible errors caused by incomplete context; waiting can improve translation quality
+but increases delay. Managing this quality–latency trade-off is therefore central to SimulST (Ma et al.,
+2018; 2020a).
+Prior work has explored several ways to control when a system translates. Explicit read/write policies
+range from fixed schedules such as wait-k (Ma et al., 2018) to adaptive mechanisms such as monotonic
+multihead attention (Ma et al., 2019), with extensions from text to speech input (Ma et al., 2020b).
+Another line of work adapts offline speech translation models at inference time, using agreement between
+consecutive hypotheses (Liu et al., 2020; Polák et al., 2022) or encoder–decoder attention (Papi et al., 2022b;
+2023) to determine which translation prefixes to emit. Systems such as SeamlessStreaming (Seamless
+Communication et al., 2023) and StreamSpeech (Zhang et al., 2024) have further advanced multilingual
+streaming translation and speech output. Nevertheless, evaluation has largely focused on pre-segmented
+speech: a survey of 110 SimulST papers found that more than 80% relied on pre-segmented input (Papi
+et al., 2024b). Such settings do not fully capture the challenges of translating continuous speech without
+predefined utterance boundaries.
+Large pretrained speech and audio–language models, including Whisper (Radford et al., 2022), Qwen2-
+Audio (Chu et al., 2024), Qwen2.5-Omni (Xu et al., 2025a), and Qwen3-Omni (Xu et al., 2025b), pro-
+vide strong foundations for speech recognition and offline translation. Recent work has increasingly
+adapted these capabilities to simultaneous translation. CLASI (Cheng et al., 2024) and Seed LiveInterpret
+2.0 (Cheng et al., 2025) develop end-to-end interpretation systems based on large language models,
+while InfiniSST (Ouyang et al., 2025) and hierarchical policy optimization (Ouyang et al., 2026) address
+translation of unbounded speech streams. Other approaches use speech-to-text causal alignment for
+1
+arXiv:2611.37088v1  [cs.CL]  27 Nov 2026
+
+
+streaming translation and transcription (Koshkin et al., 2026) or learn when to commit translations from
+partial speech (Hoang & Axelrod, 2026). Hibiki (Labiausse et al., 2025) targets simultaneous translation
+with high-fidelity speech output, and Hy-SimulMT (Zheng et al., 2026) provides an openly released
+model for real-time simultaneous translation. Commercial simultaneous interpretation services have also
+become available.
+Despite these advances, adapting a strong offline model into a practical simultaneous translator presents
+several challenges. Offline translation supervision specifies what to translate but does not directly specify
+when each part of the translation can be emitted from partial speech. At inference time, reliance on
+external segmentation or hand-tuned emission rules can introduce additional tuning requirements and
+sensitivity to input boundaries. Long-form translation further requires processing continuous speech
+with bounded context while maintaining continuity in the output. In addition, closed commercial services
+limit opportunities for reproducible research and self-hosted deployment.
+In this report, we present Babelfish, an open end-to-end simultaneous speech-to-text translation model
+for English→Chinese and Chinese→English. Built on Qwen3-Omni-30B-A3B-Instruct (Xu et al., 2025b),
+a mixture-of-experts model with approximately 3B parameters activated per token, Babelfish learns both
+translation and emission behavior through prefix-to-prefix (P2P) fine-tuning. Our key idea is to derive
+streaming supervision from the offline model itself. Given a teacher-generated translation, the offline
+model scores it conditioned on progressively longer audio prefixes. Changes in these scores provide
+signals for estimating when target content becomes supported by the observed speech. We use these
+signals to construct P2P training examples, with pseudo-labels for both translation content and emission
+times, without external alignment tools.
+At inference time, Babelfish receives speech in 320 ms chunks and, after each chunk, either emits
+additional translation tokens or waits for more input. Emitted text is never revised, and the model
+operates without voice activity detection, hand-tuned emission thresholds, or a separate read/write
+policy module. To support unsegmented streams of arbitrary length with bounded context, inference
+retains the most recent 24 s of audio and up to 256 tokens of previously emitted translation. An explicit
+end-of-input signal allows the model to complete any remaining translation.
+We evaluate Babelfish on 11 test sets spanning both translation directions and covering sentence-level
+and long-form speech. These include FLEURS (Conneau et al., 2022), CoVoST 2 (Wang et al., 2020),
+ACL 60/60 (Salesky et al., 2023), the sentence-level and long-form versions of RealSI (Cheng et al., 2024),
+and the long-form MCIF benchmark (Papi et al., 2025). Compared with Hy-SimulMT and four commercial
+simultaneous interpretation services, Babelfish achieves the highest COMET (Rei et al., 2022a) on 10
+test sets and the highest CometKiwi (Rei et al., 2022b) on 9. It outperforms Hy-SimulMT in COMET on
+all 11 sets, with average gains of 2.9 points for English→Chinese and 2.3 points for Chinese→English.
+Its non-computation-aware LAAL (Papi et al., 2022a) ranges from 1.5 to 2.2 s and is lower than that of
+Hy-SimulMT on 7 sets. These results demonstrate a strong quality–latency trade-off across the evaluated
+settings. We release the model weights and inference code to support further research and deployment.
+2
+Related Work
+Simultaneous translation policies.
+Simultaneous translation requires determining when an incomplete
+source provides sufficient context to produce additional target text. Fixed schedules such as wait-k (Ma
+et al., 2018) and adaptive mechanisms such as monotonic multihead attention (Ma et al., 2019) explicitly
+control this read/write decision. An alternative repeatedly applies an offline model to the available input
+and commits the translation prefix shared by successive hypotheses (Liu et al., 2020; Polák et al., 2022).
+Our work is most closely related to approaches that derive timing supervision from a pretrained model’s
+behavior on partial inputs. These approaches share the goal of estimating whether the observed source
+supports further translation, but differ in the signals used to construct supervision and the mechanisms
+used to control emission at inference time.
+Divergence and information gain.
+DiG-SST (Chen et al., 2024) combines partial-speech training with
+an adaptive policy supervised by the divergence between translation distributions conditioned on partial
+and complete input. Its policy module estimates whether additional speech would change the translation
+distribution sufficiently to warrant waiting. REINA (Hirschkind et al., 2026) adopts a related information-
+theoretic formulation: the difference between a reference token’s log-probabilities under full and partial
+audio estimates the information that the remaining speech could provide. This signal, together with
+regularization, is used to train a separate read/write policy. Both methods derive policy supervision from
+offline model behavior, while their policy networks operate only on the context available at inference
+time.
+2
+
+
+Prefix scores for contextual alignment.
+Hibiki (Labiausse et al., 2025) derives contextual alignments
+by scoring target words with a text translation model conditioned on progressively longer source-text
+prefixes. For each target word, it selects the source position associated with the largest increase in
+conditional log-likelihood. These text-based alignments are mapped to speech through timestamps and
+used to construct temporally aligned synthetic interpretations, enabling the trained model to generate text
+and speech with adaptive timing. Our approach shares the use of score changes across source prefixes to
+estimate when target content becomes supported. The distinction lies in the source of this signal: Hibiki
+computes alignments in the text domain and transfers them to speech, whereas we score translation
+tokens directly against growing audio prefixes.
+Prefix supervision for speech language models.
+Hoang & Axelrod (2026) adapt a full-utterance speech
+language model using translations generated from complete and partial waveforms. Agreement with
+the full-audio translation determines the target prefix used for supervision, while a synthesis margin
+allows additional reference tokens to be included based on their probabilities. They compare single-
+turn forced-prefix decoding with multi-turn append-only decoding and use a confidence threshold
+to control emission at inference time. Like our approach, this method derives streaming supervision
+from an offline model’s behavior on partial speech. However, it selects supervised prefixes through
+hypothesis agreement and probability-based extension, whereas we derive emission times from token-
+score trajectories across growing audio prefixes. Our fine-tuned model also controls emission without an
+inference-time confidence threshold.
+Relation to our approach.
+Our approach builds on the established use of partial-input predictions to
+supervise translation timing, with a focus on direct audio-based supervision and integrated emission
+control. Hunyuan generates candidate translations, which are filtered by Qwen3-Omni. A frozen Qwen3-
+Omni Thinker then scores the retained translation tokens conditioned on growing audio prefixes, and
+a release strategy converts the resulting score trajectories into prefix-to-prefix training examples for
+LoRA fine-tuning. The fine-tuned model learns to emit additional translation tokens or wait through its
+translation and EOS outputs, without a separate policy network or an inference-time confidence threshold.
+Our contribution is a concrete pipeline that connects audio-conditioned timing supervision with model-
+controlled emission, together with an evaluation on both sentence-level and unsegmented long-form
+speech.
+3
+Architecture
+3.1
+Overview
+Babelfish adapts an offline audio–language model into a simultaneous speech-to-text translator through
+prefix-to-prefix supervision. As shown in Figure 1, the training pipeline first uses a frozen offline model
+to estimate when each translation token can be released from partial speech. These estimates define
+training targets that teach the model both what to translate and when to stop generating until more audio
+arrives.
+At inference time, a single fine-tuned model performs translation and emission control. It receives speech
+in 320 ms chunks and continues from the translation already committed. The score-based release strategy
+is used only to construct training data: inference requires neither a separate read/write policy network
+nor an emission-confidence threshold.
+3.2
+Base Model
+Babelfish is initialized from Qwen3-Omni-30B-A3B-Instruct (Xu et al., 2025b), which follows a Thinker–
+Talker architecture. We retain only the Thinker, consisting of an audio encoder and a mixture-of-experts
+language model with approximately 30B parameters, of which approximately 3B are activated per token.
+The speech-generating Talker is not used, and the vision encoder is omitted from the released weights.
+The model accepts 16 kHz mono audio and supports English→Chinese and Chinese→English translation.
+The translation direction is specified by the prompt.
+3.3
+Streaming Formulation
+Let x be an input utterance of duration T. We divide the audio into chunks of duration ∆= 320 ms,
+except for a potentially shorter final chunk. Let K = ⌈T/∆⌉and tk = min(k∆, T) denote the audio-prefix
+boundaries. We write x≤k for the audio observed through time tk.
+3
+
+
+System: [system prompt]
+User: [current audio prefix] “Translate this
+English speech into Chinese.”
+Assistant: [reference translation]
+Qwen3-Omni-Thinker
+Distillation trajectory: log-probability of each token
+Prefix (ms)
+这
+使
+他
+清醒
+过来
+。
+320
+−5.593 −5.703 −2.395 −9.020 −1.084 −0.276
+640
+−3.255 −7.763 −3.557 −9.694 −1.481 −0.229
+960
+−2.192 −4.364 −2.692 −8.631 −1.287 −0.163
+1280
+−0.266 −0.449 −0.014 −8.660 −1.018 −0.082
+1600
+−0.248 −0.357 −0.014 −7.969 −0.626 −0.046
+1920
+−0.147 −0.320 −0.013 −0.537 −0.372 −0.040
+2240
+−0.121 −0.327 −0.024 −1.342 −0.398 −0.034
+2560
+−0.139 −0.315 −0.022 −0.860 −0.440 −0.036
+2880
+−0.126 −0.281 −0.022 −0.678 −0.407 −0.039
+3024 (end) −0.129 −0.314 −0.022 −0.689 −0.406 −0.030
+Release strategy
+P2P training data
+Audio input Target tokens
+Loss weights
+0–960 ms
+EOS
+1
+0–1280 ms
+这 使 他 EOS
+1 1 1 1
+0–1600 ms
+这 使 他 EOS
+1 1 1 1
+0–1920 ms
+这 使 他 清醒 过来 。 EOS 1 1 1 1 1 1 1
+0–3024 ms
+这 使 他 清醒 过来 。 EOS 1 1 1 1 1 1 1
+Fine-tuned Qwen3-
+Omni-Thinker
+Qwen3-Omni-
+Thinker
+LoRA
+(a) Training
+“This brought him to
+himself”
+System: “You are a professional speech
+translator. Translate English speech
+into accurate Chinese. Output only the
+Chinese translation.”
+User: [audio prefix: 0–t ms] “Translate
+this English speech into Chinese.”
+Assistant: [previously committed
+translation tokens]
+Fine-tuned Qwen3-Omni-Thinker
+Streaming decoding: one step every 320 ms
+Audio (ms) Committed prefix
+Generated
+Emitted
+320
+∅
+EOS
+—
+640
+∅
+EOS
+—
+960
+∅
+EOS
+—
+1280
+∅
+这 使 他 EOS
+这使他
+1600
+这使他
+EOS
+—
+1920
+这使他
+清醒 过来 。 EOS 清醒过来。
+2240
+这使他清醒过来。
+EOS
+—
+2560
+这使他清醒过来。
+EOS
+—
+2880
+这使他清醒过来。
+EOS
+—
+3024 (end)
+这使他清醒过来。
+EOS
+—
+Result: 这使他清醒过来。
+(b) Inference
+Source transcript
+Human reference or Qwen3-Omni transcription
+“This brought him to himself”
+Segment A
+0–1280 ms
+Segment B
+1280–1920 ms
+320 ms per chunk
+Teacher translation
+Hunyuan
+这使他清醒过来
+Reference filter
+Qwen3-Omni
+Figure 1: Overview of Babelfish. (a) Training: Hunyuan translates source transcripts obtained from
+human annotations or Qwen3-Omni transcription, and Qwen3-Omni filters the resulting translations. A
+frozen Qwen3-Omni Thinker scores the retained translation tokens conditioned on growing audio prefixes
+sampled every 320 ms. These score trajectories are converted into emission times through threshold
+crossing, a cumulative maximum in target-token order, and alignment to audio-chunk boundaries. The
+resulting prefix-to-prefix (P2P) examples are used for LoRA fine-tuning, with unit loss weights for all
+target tokens, including EOS. (b) Inference: after each audio chunk, the fine-tuned model continues from
+the previously committed translation. An immediate EOS indicates waiting; otherwise, newly generated
+translation tokens are emitted. Spaces in the Target tokens and Generated columns indicate token
+boundaries.
+At step k, the model conditions on the available audio and the previously committed translation ˆy(k−1).
+It generates a continuation terminated by an end-of-turn token, denoted by EOS. If the first generated
+token is EOS, no translation is emitted and the system waits for more audio. Otherwise, the translation
+tokens preceding EOS are appended to the committed output. Committed tokens are never revised. For
+an incomplete audio prefix, EOS ends the current decoding turn rather than the entire translation stream.
+Training and inference use the same chat-style task format. For English→Chinese, the system prompt is
+“You are a professional speech translator. Translate English speech into accurate Chinese. Output only the Chinese
+translation.” The user turn contains the audio followed by “Translate this English speech into Chinese.”
+During inference, the assistant turn is prefilled with the retained translation context so that generation
+continues from the committed output. The Chinese→English direction uses the corresponding prompts
+4
+
+
+with the languages exchanged.
+3.4
+Training Data Construction
+The training pipeline consists of reference generation and filtering, token scoring on partial audio, and
+conversion of the resulting trajectories into P2P examples.
+Reference translations.
+For each training utterance, the source transcript is obtained from a human
+annotation or generated by Qwen3-Omni. Hunyuan translates this transcript into the target language,
+and Qwen3-Omni filters the resulting translations. The retained teacher-generated translations serve as
+reference targets for the subsequent scoring and fine-tuning stages.
+Prefix scoring.
+Let y = (y1, . . . , ym) be a retained reference translation. A frozen offline Qwen3-Omni
+Thinker scores every reference token under each audio prefix using teacher forcing:
+sk,j = log pθ0
+ yj | x≤k, y<j
+
+,
+(1)
+where θ0 denotes the frozen model parameters and the fixed task prompt is omitted for brevity. The
+reference history y<j is supplied when scoring token yj; the model does not freely generate a new
+translation for each prefix.
+The sequence (s1,j, . . . , sK,j) describes how the score of token yj changes as more speech becomes available.
+We refer to these sequences collectively as the distillation trajectory. For example, in Figure 1a, the score of
+清醒increases from −7.969 at 1600 ms to −0.537 at 1920 ms. Such changes provide a signal for estimating
+emission times. However, scores need not increase monotonically, and some tokens may already be
+predictable from the reference text history before the relevant speech is available.
+Emission-time estimation.
+We first estimate an emission time independently for each target token by
+comparing its prefix-conditioned score with its full-audio score sK,j. Let ¯sj(t) denote the piecewise-linear
+interpolation of the scores at the sampled audio-prefix boundaries. The initial time estimate is the first
+threshold crossing:
+˜τj = inf
+
+t ∈[t1, T] : ¯sj(t) + δ ≥sK,j
+	
+,
+δ = 1.0.
+(2)
+Thus, a token becomes eligible when its score is no more than δ below its full-audio score. If it already
+satisfies the condition at the first sampled prefix, its initial time is t1.
+These independently estimated times may violate target-token order. We therefore apply a cumulative
+maximum from left to right:
+τj = max
+1≤i≤j ˜τi.
+(3)
+This enforces τj ≥τj−1, ensuring that no token is released before a preceding token. The monotonicity
+constraint applies to emission times, not to the underlying score trajectories.
+Finally, each time is rounded up to the next available audio-prefix boundary:
+ˆτj = min
+
+tk : tk ≥τj
+	
+.
+(4)
+In the example in Figure 1, this procedure assigns the first three tokens to 1280 ms and the remaining three
+tokens to 1920 ms. Although 过来and the final punctuation satisfy the threshold earlier, the cumulative
+maximum delays their release until 清醒can also be emitted.
+Prefix-to-prefix examples.
+The number of target tokens released at audio-prefix boundary tk is
+rk =
+m
+∑
+j=1
+I
+ ˆτj ≤tk
+
+.
+(5)
+Because emission times are non-decreasing in target-token order, the released tokens always form a
+contiguous target prefix. Moreover, rk is non-decreasing over audio steps, and rK = m.
+Each audio prefix is paired with the target sequence
+z(k) =
+ y1, . . . , yrk, EOS
+
+.
+(6)
+When rk = 0, the target consists only of EOS. When additional audio does not release any new tokens,
+successive examples retain the same target prefix. For instance, the 1280 ms and 1600 ms prefixes in
+Figure 1 share the target 这使他followed by EOS.
+5
+
+
+Table 1: Evaluation datasets and numbers of input examples per translation direction. Counts refer to full
+recordings for long-form datasets and individual segments for sentence-level datasets. A dash indicates a
+direction not evaluated.
+Test set
+Speech
+En→Zh
+Zh→En
+Long-form
+MCIF
+Scientific talks
+21
+–
+RealSI-L
+Spontaneous speech, 10 domains
+10
+10
+Sentence-level
+RealSI-S
+RealSI split at reference boundaries
+346
+431
+FLEURS
+Read speech
+646
+945
+CoVoST 2
+Read speech
+15,530
+4,898
+ACL 60/60 dev / eval
+Talks from ACL 2022
+468 / 416
+–
+We use standard token-level cross-entropy:
+Lk = −
+rk+1
+∑
+j=1
+log pθ
+
+z(k)
+j
+| x≤k, z(k)
+<j
+
+.
+(7)
+All target tokens receive unit weight, including EOS for both incomplete and complete audio. The EOS
+targets teach the model where to end each decoding turn given the currently available speech.
+3.5
+Fine-tuning
+We fine-tune the model on the P2P examples using LoRA (Hu et al., 2021). The pretrained parameters
+remain frozen, and only the low-rank adapters are optimized. After training, the adapters are merged
+into the retained Thinker weights. The resulting model preserves the Thinker backbone and requires no
+additional policy network for streaming translation.
+3.6
+Streaming Inference
+Speech arrives in 320 ms chunks. After each chunk, the model receives the most recent 24 s of audio. Its
+assistant turn is prefilled with the committed translation associated with that audio, preceded by up to
+256 earlier translation tokens as text context. The retained text context begins at a sentence boundary.
+The model generates until EOS or a limit of 96 new tokens is reached. An immediate EOS produces no new
+output; otherwise, the generated translation tokens are committed after the repetition check described
+below. At the next step, decoding continues from the updated translation prefix. Neither the offline
+scoring model nor the training-time release strategy is used during inference.
+The sliding audio window and limited preceding text history allow the system to process unsegmented
+streams without retaining the full input history. After the final audio chunk, we make an additional
+decoding call with the marker [audio complete] appended to the user instruction, prompting the model
+to finish any remaining translation rather than wait for further speech.
+We use greedy decoding by default and also support beam search with two beams. A lightweight
+repetition guard checks each newly generated continuation before it is committed. If runaway repetition
+is detected, the continuation is truncated at the start of the repetition, for example before a phrase would
+be repeated for the third time. Continuations without detected repetition are unchanged.
+4
+Evaluation
+Test sets.
+We evaluate Babelfish on 11 test sets across English→Chinese and Chinese→English, cover-
+ing both sentence-level and long-form speech (Table 1). The long-form benchmarks comprise MCIF (Papi
+et al., 2025) and RealSI-L (Cheng et al., 2024). The sentence-level benchmarks comprise RealSI-S, obtained
+by splitting RealSI recordings at reference segment boundaries; FLEURS (Conneau et al., 2022); CoV-
+oST 2 (Wang et al., 2020); and the development and evaluation splits of ACL 60/60 (Salesky et al., 2023).
+Each translation direction and each ACL 60/60 split is counted as a separate test set.
+Quality metrics.
+We measure translation quality using COMET (wmt22-comet-da) (Rei et al., 2022a),
+reference-free CometKiwi (wmt22-cometkiwi-da) (Rei et al., 2022b), and BLEU (Papineni et al., 2002).
+6
+
+
+BLEU is computed with SacreBLEU (Post, 2018), using the zh tokenizer for Chinese output and 13a
+for English output. COMET and CometKiwi scores are multiplied by 100. Outputs are evaluated as
+produced, including punctuation, and empty outputs are retained as empty strings for quality scoring.
+Sentence-level outputs are evaluated against their corresponding references. For long-form recordings,
+we first re-segment each output to match the reference sentences using OmniSTEval (Polák et al., 2025),
+then compute metrics on the resulting segments.
+Latency metrics.
+For Babelfish and Hy-SimulMT, we report non-computation-aware LAAL (Papi et al.,
+2022a). The emission timestamp of each output unit is determined by the duration of audio consumed
+when that unit is emitted, excluding model computation time. We use characters as output units for
+Chinese and words for English; an English word is considered emitted when its final character is emitted.
+For long-form recordings, latency is evaluated after re-segmentation using StreamLAAL (Papi et al.,
+2024a). Empty outputs are excluded from latency calculations.
+For commercial services, emission timestamps are measured from the wall-clock arrival times of streamed
+text. Their latency therefore includes network and server-side processing delays, whereas the offline
+streaming simulations for Babelfish and Hy-SimulMT exclude these factors. The two latency settings are
+not directly comparable.
+Baselines.
+We compare Babelfish with the openly released Hy-SimulMT-30B-A3B (Zheng et al., 2026)
+and four commercial simultaneous interpretation services. Hy-SimulMT is evaluated through offline
+streaming simulation using the default configuration of its official inference code, with 1.6 s chunks
+and voice activity detection. Its latency is computed using the same audio-consumption timestamps as
+Babelfish.
+The commercial systems are Qwen3.8-LiveTranslate (qwen3.8-livetranslate-flash-realtime), Seed
+LiveInterpret 2.0 (Cheng et al., 2025), GPT-Realtime-Translate (gpt-realtime-translate, version 2026-
+05-06 on Microsoft Foundry), and Gemini 3.5 Live Translate (gemini-3.5-live-translate-preview). All
+services were evaluated in speech-to-text mode through their streaming APIs between 30 October and
+1 November 2026, with audio transmitted in real time. Requests originated from mainland China;
+GPT-Realtime-Translate and Gemini were accessed through proxies.
+Incomplete results and latency adjustment.
+GPT-Realtime-Translate returned valid results for only a
+subset of CoVoST 2. For this dataset, we estimate its full-set quality scores by adding to its observed subset
+scores the mean full-set-minus-subset score difference across the other five systems. These estimates are
+marked with ∗; the COMET adjustments are approximately within ±0.5 points. They are extrapolated
+estimates rather than measurements on the complete test set.
+For GPT-Realtime-Translate on CoVoST 2 English→Chinese, we subtract approximately 0.54 s from the
+measured latency to account for a delay attributed to server overload. Its Chinese outputs contain English
+punctuation, which is retained under the same scoring protocol used for all systems.
+Decoding.
+We evaluate Babelfish through offline streaming simulation using vLLM (Kwon et al., 2023)
+in FP16 with beam width 2. Decoding follows Section 3, including 320 ms input steps, a 24 s audio
+window, up to 256 earlier translation tokens as text context, and the final end-of-input marker.
+The repetition guard is disabled for the reported results; enabling it changes only one of the 23,721
+outputs. We decode multiple recordings in batches. Small numerical differences associated with batch
+composition lead to run-to-run variation of approximately ±0.1 COMET points.
+4.1
+Results
+Overall.
+Table 2 summarizes the results on all 11 test sets. Babelfish achieves the highest COMET on 10
+sets and the highest CometKiwi on 9. Its average COMET across test sets is 85.5 for English→Chinese and
+80.9 for Chinese→English, compared with 84.3 and 79.7 for Qwen3.8-LiveTranslate, the strongest baseline
+by average COMET, and 82.7 and 78.6 for Hy-SimulMT. Under the same non-computation-aware latency
+protocol, Babelfish also achieves lower latency than Hy-SimulMT on 7 sets: MCIF, RealSI-L, RealSI-S,
+FLEURS, and CoVoST 2 for English→Chinese, and FLEURS and CoVoST 2 for Chinese→English. On
+each of these sets, Babelfish combines the highest COMET among all evaluated systems with lower
+latency than the open baseline.
+Comparison with Hy-SimulMT.
+Hy-SimulMT is the only other open model in our comparison. Both
+models are evaluated under the same offline streaming protocol, allowing direct comparison of translation
+quality and non-computation-aware latency.
+7
+
+
+Table 2: Results on the 11 test sets. Each block reports one metric; ↑: higher is better, ↓: lower is better.
+COMET and CometKiwi are scaled to 0–100. LAAL is in seconds and is computed as StreamLAAL on
+the long-form sets (MCIF and RealSI L). L and S denote the long-form and sentence-level versions of
+RealSI; ACL denotes ACL 60/60. The best value in each column of each block is in bold. †Commercial
+service; its latency is wall-clock time measured in real time, including network round trips and server-side
+computation, and is not directly comparable with the offline-simulated latency of the first two systems.
+∗Approximate (see text).
+English→Chinese
+Chinese→English
+System
+MCIF
+RealSI
+FLEURS CoVoST 2
+ACL
+RealSI
+FLEURS CoVoST 2
+L
+S
+dev eval
+L
+S
+COMET ↑
+Babelfish
+86.8
+82.8 82.9
+88.3
+87.1
+85.7 85.2
+77.8 79.5
+85.7
+80.6
+Hy-SimulMT-30B-A3B
+85.2
+79.4 77.7
+86.7
+83.9
+83.3 82.5
+75.1 75.9
+85.2
+78.3
+Qwen3.8-LiveTranslate†
+86.6
+82.2 80.4
+86.9
+85.6
+84.3 84.0
+77.5 77.7
+84.4
+79.0
+Seed LiveInterpret 2.0†
+86.2
+81.7 79.2
+85.8
+81.2
+83.3 81.2
+78.0 77.8
+84.5
+75.2
+GPT-Realtime-Translate†
+84.1
+77.5 77.6
+83.0
+75.0∗
+80.6 80.6
+74.5 73.3
+79.6
+65.8∗
+Gemini 3.5 Live Translate†
+83.1
+76.3 75.6
+84.0
+80.4
+80.8 78.9
+72.2 72.3
+80.4
+66.0
+CometKiwi ↑
+Babelfish
+79.7
+73.2 75.5
+84.2
+80.8
+78.4 76.6
+67.8 73.5
+83.6
+77.3
+Hy-SimulMT-30B-A3B
+76.9
+70.4 70.6
+81.9
+76.8
+74.4 72.5
+68.7 72.5
+82.5
+74.1
+Qwen3.8-LiveTranslate†
+78.5
+71.3 72.1
+81.3
+78.0
+75.3 73.0
+67.9 73.9
+81.9
+74.8
+Seed LiveInterpret 2.0†
+77.5
+71.4 69.7
+80.4
+72.4
+73.7 69.7
+67.0 69.5
+81.4
+69.9
+GPT-Realtime-Translate†
+76.7
+67.5 69.8
+78.0
+66.7∗
+72.5 70.9
+65.1 67.8
+76.2
+59.8∗
+Gemini 3.5 Live Translate†
+74.2
+67.8 67.7
+78.3
+72.0
+70.7 67.8
+65.6 67.2
+75.8
+59.7
+BLEU ↑
+Babelfish
+40.2
+25.2 24.0
+40.3
+41.4
+41.8 41.9
+21.0 20.3
+22.7
+23.6
+Hy-SimulMT-30B-A3B
+52.3
+29.8 28.5
+42.6
+38.2
+49.9 48.3
+22.1 19.7
+23.7
+22.9
+Qwen3.8-LiveTranslate†
+45.1
+27.0 25.3
+38.2
+38.1
+43.1 43.0
+20.4 19.5
+20.7
+21.5
+Seed LiveInterpret 2.0†
+55.6
+33.3 31.3
+43.1
+39.6
+51.9 48.9
+28.3 25.3
+22.7
+22.2
+GPT-Realtime-Translate†
+38.4
+25.0 22.8
+31.1
+28.0∗
+33.8 34.6
+17.2 14.4
+16.1
+11.8∗
+Gemini 3.5 Live Translate†
+48.3
+28.4 27.0
+40.3
+38.7
+46.5 46.1
+16.8 16.8
+19.4
+14.6
+LAAL (s) ↓
+Babelfish
+1.50
+1.74 1.75
+1.66
+1.81
+1.81 1.92
+1.97 2.15
+2.07
+2.11
+Hy-SimulMT-30B-A3B
+2.15
+2.66 1.88
+2.09
+1.96
+1.77 1.74
+1.91 1.59
+2.30
+2.20
+Qwen3.8-LiveTranslate†
+4.07
+3.69 2.18
+2.30
+2.66
+2.44 2.51
+3.56 2.42
+2.73
+3.24
+Seed LiveInterpret 2.0†
+2.51
+2.78 2.02
+2.15
+1.86
+2.10 2.02
+2.82 2.19
+2.70
+2.13
+GPT-Realtime-Translate†
+4.50
+4.86 2.92
+3.55
+3.31∗
+2.87 2.92
+4.15 3.10
+3.56
+3.79∗
+Gemini 3.5 Live Translate†
+1.98
+2.24 2.74
+2.53
+2.95
+2.67 2.55
+2.06 2.80
+2.82
+3.05
+Babelfish outperforms Hy-SimulMT in COMET on all 11 test sets, with gains ranging from 0.5 points on
+Chinese→English FLEURS to 5.2 points on English→Chinese RealSI-S. The average gains are 2.9 points
+for English→Chinese and 2.3 points for Chinese→English. Improvements are particularly pronounced
+on RealSI: 3.4 and 5.2 points on the English→Chinese long-form and sentence-level sets, respectively,
+and 2.7 and 3.6 points on their Chinese→English counterparts. CometKiwi also favours Babelfish on 10
+sets, with gains of 1.0–4.9 points. The exception is Chinese→English RealSI-L, where Hy-SimulMT scores
+0.9 points higher.
+These quality gains are accompanied by lower latency on 7 of the 11 sets, with reductions of 0.09–0.92 s.
+The largest reductions occur on the long-form English→Chinese benchmarks: latency decreases from 2.15
+to 1.50 s on MCIF and from 2.66 to 1.74 s on RealSI-L. On the remaining four sets—the two ACL 60/60
+splits and both Chinese→English RealSI sets—Babelfish has 0.04–0.56 s higher latency, while improving
+COMET by 2.4–3.6 points. Thus, Babelfish improves COMET throughout the comparison and achieves
+both higher COMET and lower latency on a majority of the test sets.
+Comparison with commercial services.
+Qwen3.8-LiveTranslate is the strongest commercial baseline in
+terms of overall COMET performance. It ranks second among all six systems on 8 of the 11 sets, including
+every English→Chinese set and Chinese→English CoVoST 2. It comes closest to Babelfish on MCIF and
+8
+
+
+English→Chinese RealSI-L, trailing by 0.2 and 0.6 points, respectively. On the remaining sets, Babelfish
+leads it by 1.2–2.5 points for English→Chinese and 0.3–1.8 points for Chinese→English.
+Seed LiveInterpret 2.0 is competitive on long-form speech. It trails Babelfish by 0.6 points on MCIF
+and 1.1 points on English→Chinese RealSI-L, and leads by 0.2 points on Chinese→English RealSI-L. Its
+performance is less competitive on CoVoST 2, where Babelfish leads by 5.9 points for English→Chinese
+and 5.4 points for Chinese→English. GPT-Realtime-Translate and Gemini 3.5 Live Translate trail Babelfish
+by 2.7 to approximately 14.8 COMET points, with the largest gaps on Chinese→English CoVoST 2.
+The GPT-Realtime-Translate results on CoVoST 2 include the extrapolated estimates described in the
+evaluation setup.
+The reported commercial-service latencies range from 1.86 to 4.86 s and are numerically higher than those
+of Babelfish on every test set. However, they include network and server-side processing delays, whereas
+the latency of Babelfish excludes computation time. These measurements describe the services under the
+tested access conditions and do not establish an intrinsic latency advantage for Babelfish.
+Reference-free evaluation.
+CometKiwi provides a complementary assessment that does not use a
+reference translation. Its results broadly support the COMET findings: Babelfish ranks first on 9 of the 11
+test sets. It leads the next-best system by 1.2–3.6 points on all English→Chinese sets, and by 1.1 and 2.5
+points on Chinese→English FLEURS and CoVoST 2, respectively.
+The two exceptions are the Chinese→English RealSI sets. On RealSI-L, Babelfish ranks third, behind
+Hy-SimulMT by 0.9 points and Qwen3.8-LiveTranslate by 0.1 points. On RealSI-S, it trails Qwen3.8-
+LiveTranslate by 0.4 points. The agreement between reference-based and reference-free evaluation
+strengthens the evidence for the gains on most benchmarks, while both metrics identify Chinese→English
+RealSI-L as a weaker setting.
+BLEU.
+BLEU produces a different ranking. Seed LiveInterpret 2.0 ranks first on 8 sets and Hy-SimulMT
+on one, whereas Babelfish ranks first only on CoVoST 2 in both directions. The average rank of Babelfish
+among the six systems is 3.4 under BLEU, compared with 1.1 under COMET and 1.3 under CometKiwi.
+The disagreement is most pronounced on the English→Chinese talks in MCIF and ACL 60/60. On these
+sets, Babelfish ranks first under both neural metrics but fifth under BLEU, trailing Seed LiveInterpret
+2.0 by 7.0–15.4 points. Similarly, Hy-SimulMT has higher BLEU than Babelfish on 8 sets despite lower
+COMET on all 11.
+BLEU measures reference n-gram overlap and is sensitive to lexical choices and phrasing. With Chinese
+tokenization, this comparison is largely based on character n-grams. Previous evaluations have found
+stronger agreement with human judgements for neural metrics such as COMET (Freitag et al., 2022).
+The results are therefore consistent with differences in wording contributing to the lower BLEU scores.
+However, agreement between COMET and CometKiwi does not rule out omissions or other translation
+errors. Human evaluation is needed to determine the extent to which the metric disagreement reflects
+acceptable paraphrasing rather than differences in translation quality.
+Latency.
+The non-computation-aware latency of Babelfish ranges from 1.50 to 1.92 s for English→Chinese
+and from 1.97 to 2.15 s for Chinese→English, with averages of 1.74 and 2.08 s, respectively. Sentence-level
+results use LAAL, while long-form results use StreamLAAL following re-segmentation.
+We observe no systematic latency increase on the long-form benchmarks. Latency is 1.50 s on MCIF,
+1.74 s on English→Chinese RealSI-L, and 1.97 s on Chinese→English RealSI-L. These values are below or
+within the corresponding sentence-level ranges of 1.66–1.92 s and 2.07–2.15 s. This supports the model’s
+ability to maintain low algorithmic latency on the evaluated continuous streams. It does not, by itself,
+establish that latency is independent of recording duration, since the benchmarks also differ in content
+and speaking style. The bounded-context inference design limits the history processed at each step, but
+does not directly guarantee a particular emission delay.
+Long-form speech.
+On the three long-form sets, Babelfish achieves the highest COMET on MCIF (86.8)
+and English→Chinese RealSI-L (82.8). On Chinese→English RealSI-L, it scores 77.8, slightly below Seed
+LiveInterpret 2.0 at 78.0.
+RealSI-L and RealSI-S contain the same speech presented as continuous recordings and pre-segmented
+sentences, respectively. Their comparison therefore provides a useful view of sensitivity to input segmen-
+tation, although the long-form scores also depend on output re-segmentation. For English→Chinese,
+Babelfish performs almost identically in the two settings: 82.8 versus 82.9 COMET, with latency of 1.74
+versus 1.75 s.
+For Chinese→English, however, COMET decreases from 79.5 on RealSI-S to 77.8 on RealSI-L. This 1.7-
+9
+
+
+point decrease is larger than that of any other evaluated system, whose decreases are at most 0.8 points.
+Chinese→English RealSI-L is also the only test set on which Babelfish does not achieve the highest
+COMET. Together, these results identify long-form Chinese→English translation as the clearest priority
+for further improvement.
+5
+Conclusion
+We presented Babelfish, an open end-to-end model for simultaneous speech-to-text translation between
+English and Chinese. Our approach derives timing supervision from a frozen Qwen3-Omni model
+by scoring translation tokens on growing audio prefixes. A threshold-based release strategy with
+monotonicity constraints converts these score trajectories into prefix-to-prefix training examples, without
+external alignment tools. LoRA fine-tuning enables the model to learn both translation and emission
+behavior. At inference time, the model processes speech in 320 ms steps and generates committed
+translations from continuous, unsegmented input, using a sliding audio window and limited text history.
+No separate read/write policy or emission-confidence threshold is required.
+Across 11 sentence-level and long-form test sets, Babelfish achieves the highest COMET on 10 sets and
+the highest CometKiwi on 9 among the evaluated systems. It outperforms Hy-SimulMT in COMET
+on all 11 sets while achieving lower non-computation-aware latency on 7. Average latency is 1.74 s for
+English→Chinese and 2.08 s for Chinese→English. On English→Chinese RealSI, translation quality and
+latency remain nearly unchanged when moving from pre-segmented sentences to complete recordings.
+These findings support prefix-score supervision as a practical means of adapting an offline audio–
+language model to simultaneous translation.
+Future work will focus on improving long-form Chinese→English translation and examining how release
+strategies and training objectives affect the quality–latency trade-off. Human evaluation is needed to
+resolve the differences between neural-metric and BLEU rankings. End-to-end latency comparisons
+with commercial services also require computation-aware measurements under matched deployment
+conditions. We release the model weights and inference code to support reproducible research and
+further development of open simultaneous translation systems.
+6
+Acknowledgements
+We would like to thank the entire team for their collective efforts and contributions, especially Jun Guo
+and Yuanming Luo for their assistance with data preparation, and Xiaoyong Guo and Xiansu Deng for
+their valuable discussions and support with model training.
+10
+
+
+References
+Xinjie Chen, Kai Fan, Wei Luo, Linlin Zhang, Libo Zhao, Xinggao Liu, and Zhongqiang Huang.
+Divergence-Guided Simultaneous Speech Translation. In Proceedings of the AAAI Conference on Artificial
+Intelligence, volume 38, pp. 17799–17807, 2024. doi: 10.1609/aaai.v38i16.29733.
+Shanbo Cheng, Zhichao Huang, Tom Ko, Hang Li, Ningxin Peng, Lu Xu, and Qini Zhang. Towards
+Achieving Human Parity on End-to-end Simultaneous Speech Translation via LLM Agent. arXiv
+preprint arXiv:2407.21646, 2024.
+Shanbo Cheng, Yu Bao, Zhichao Huang, Yu Lu, Ningxin Peng, Lu Xu, Runsheng Yu, Rong Cao, et al.
+Seed LiveInterpret 2.0: End-to-end Simultaneous Speech-to-speech Translation with Your Voice. arXiv
+preprint arXiv:2507.17527, 2025.
+Yunfei Chu, Jin Xu, Qian Yang, Haojie Wei, Xipin Wei, Zhifang Guo, Yichong Leng, Yuanjun Lv, et al.
+Qwen2-Audio Technical Report. arXiv preprint arXiv:2407.10759, 2024.
+Alexis Conneau, Min Ma, Simran Khanuja, Yu Zhang, Vera Axelrod, Siddharth Dalmia, Jason Riesa, Clara
+Rivera, et al. FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech. arXiv
+preprint arXiv:2205.12446, 2022.
+Markus Freitag, Ricardo Rei, Nitika Mathur, Chi-kiu Lo, Craig Stewart, Eleftherios Avramidis, Tom Kocmi,
+George Foster, Alon Lavie, and André F. T. Martins. Results of WMT22 metrics shared task: Stop
+using BLEU – neural metrics are better and more robust. In Philipp Koehn, Loïc Barrault, Ondˇrej Bojar,
+Fethi Bougares, Rajen Chatterjee, Marta R. Costa-jussà, Christian Federmann, Mark Fishel, Alexander
+Fraser, Markus Freitag, Yvette Graham, Roman Grundkiewicz, Paco Guzman, Barry Haddow, Matthias
+Huck, Antonio Jimeno Yepes, Tom Kocmi, André Martins, Makoto Morishita, Christof Monz, Masaaki
+Nagata, Toshiaki Nakazawa, Matteo Negri, Aurélie Névéol, Mariana Neves, Martin Popel, Marco
+Turchi, and Marcos Zampieri (eds.), Proceedings of the Seventh Conference on Machine Translation (WMT),
+pp. 46–68, Abu Dhabi, United Arab Emirates (Hybrid), December 2022. Association for Computational
+Linguistics. doi: 10.18653/v1/2022.wmt-1.2. URL https://aclanthology.org/2022.wmt-1.2/.
+Nameer Hirschkind, Joseph Liu, Xiao Yu, and Mahesh Kumar Nandwana. REINA: Regularized Entropy
+Information-Based Loss for Efficient Simultaneous Speech Translation. In Proceedings of the AAAI
+Conference on Artificial Intelligence, volume 40, pp. 31005–31013, 2026. doi: 10.1609/aaai.v40i37.40360.
+Hieu Hoang and Amittai Axelrod. Learning When to Commit from Partial Speech for End-to-End
+Simultaneous Speech Translation. arXiv preprint arXiv:2610.02612, 2026.
+Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+Weizhu Chen. LoRA: Low-Rank Adaptation of Large Language Models. arXiv preprint arXiv:2106.09685,
+2021.
+Roman Koshkin, Jeon Haesung, Lianbo Liu, Hao Shi, Mengjie Zhao, Yusuke Fujita, and Yui Sudo.
+Streaming Translation and Transcription Through Speech-to-Text Causal Alignment. arXiv preprint
+arXiv:2603.11578, 2026.
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E.
+Gonzalez, Hao Zhang, et al. Efficient Memory Management for Large Language Model Serving with
+PagedAttention. arXiv preprint arXiv:2309.06180, 2023.
+Tom Labiausse, Laurent Mazaré, Edouard Grave, Patrick Pérez, Alexandre Défossez, and Neil Zeghidour.
+High-Fidelity Simultaneous Speech-To-Speech Translation. arXiv preprint arXiv:2502.03382, 2025.
+Danni Liu, Gerasimos Spanakis, and Jan Niehues. Low-Latency Sequence-to-Sequence Speech Recogni-
+tion and Translation by Partial Hypothesis Selection. arXiv preprint arXiv:2005.11185, 2020.
+Mingbo Ma, Liang Huang, Hao Xiong, Renjie Zheng, Kaibo Liu, Baigong Zheng, Chuanqiang Zhang,
+Zhongjun He, et al. STACL: Simultaneous Translation with Implicit Anticipation and Controllable
+Latency using Prefix-to-Prefix Framework. arXiv preprint arXiv:1810.08398, 2018.
+Xutai Ma, Juan Pino, James Cross, Liezl Puzon, and Jiatao Gu. Monotonic Multihead Attention. arXiv
+preprint arXiv:1909.12406, 2019.
+Xutai Ma, Mohammad Javad Dousti, Changhan Wang, Jiatao Gu, and Juan Pino.
+SimulEval: An
+Evaluation Toolkit for Simultaneous Translation. arXiv preprint arXiv:2007.16193, 2020a.
+Xutai Ma, Juan Pino, and Philipp Koehn. SimulMT to SimulST: Adapting Simultaneous Text Translation
+to End-to-End Simultaneous Speech Translation. arXiv preprint arXiv:2011.02048, 2020b.
+11
+
+
+Siqi Ouyang, Xi Xu, and Lei Li. InfiniSST: Simultaneous Translation of Unbounded Speech with Large
+Language Model. arXiv preprint arXiv:2503.02969, 2025.
+Siqi Ouyang, Shuoyang Ding, Oleksii Hrinchuk, Vitaly Lavrukhin, Brian Yan, Boris Ginsburg, and Lei Li.
+Hierarchical Policy Optimization for Simultaneous Translation of Unbounded Speech. arXiv preprint
+arXiv:2604.21045, 2026.
+Sara Papi, Marco Gaido, Matteo Negri, and Marco Turchi. Over-generation cannot be rewarded: Length-
+adaptive average lagging for simultaneous speech translation. In Julia Ive and Ruiqing Zhang (eds.),
+Proceedings of the Third Workshop on Automatic Simultaneous Translation, pp. 12–17, Online, July 2022a.
+Association for Computational Linguistics. doi: 10.18653/v1/2022.autosimtrans-1.2. URL https:
+//aclanthology.org/2022.autosimtrans-1.2/.
+Sara Papi, Matteo Negri, and Marco Turchi. Attention as a Guide for Simultaneous Speech Translation.
+arXiv preprint arXiv:2212.07850, 2022b.
+Sara Papi, Marco Turchi, and Matteo Negri. AlignAtt: Using Attention-based Audio-Translation Align-
+ments as a Guide for Simultaneous Speech Translation. arXiv preprint arXiv:2305.11408, 2023.
+Sara Papi, Marco Gaido, Matteo Negri, and Luisa Bentivogli. StreamAtt: Direct Streaming Speech-to-Text
+Translation with Attention-based Audio History Selection. arXiv preprint arXiv:2406.06097, 2024a.
+Sara Papi, Peter Polak, Ondˇrej Bojar, and Dominik Macháˇcek. How "Real" is Your Real-Time Simultaneous
+Speech-to-Text Translation System? arXiv preprint arXiv:2412.18495, 2024b.
+Sara Papi, Maike Züfle, Marco Gaido, Beatrice Savoldi, Danni Liu, Ioannis Douros, Luisa Bentivogli, and
+Jan Niehues. MCIF: Multimodal Crosslingual Instruction-Following Benchmark from Scientific Talks.
+arXiv preprint arXiv:2507.19634, 2025.
+Kishore Papineni, Salim Roukos, Todd Ward, and Wei-Jing Zhu. Bleu: a method for automatic evaluation
+of machine translation. In Pierre Isabelle, Eugene Charniak, and Dekang Lin (eds.), Proceedings of the 40th
+Annual Meeting of the Association for Computational Linguistics, pp. 311–318, Philadelphia, Pennsylvania,
+USA, July 2002. Association for Computational Linguistics. doi: 10.3115/1073083.1073135. URL
+https://aclanthology.org/P02-1040/.
+Peter Polák, Ngoc-Quan Pham, Tuan Nam Nguyen, Danni Liu, Carlos Mullov, Jan Niehues, Ondˇrej Bojar,
+and Alexander Waibel. CUNI-KIT system for simultaneous speech translation task at IWSLT 2022. In
+Elizabeth Salesky, Marcello Federico, and Marta Costa-jussà (eds.), Proceedings of the 19th International
+Conference on Spoken Language Translation (IWSLT 2022), pp. 277–285, Dublin, Ireland (in-person and
+online), May 2022. Association for Computational Linguistics. doi: 10.18653/v1/2022.iwslt-1.24. URL
+https://aclanthology.org/2022.iwslt-1.24/.
+Peter Polák, Sara Papi, Luisa Bentivogli, and Ondˇrej Bojar. Better Late Than Never: Meta-Evaluation of
+Latency Metrics for Simultaneous Speech-to-Text Translation. arXiv preprint arXiv:2509.17349, 2025.
+Matt Post. A call for clarity in reporting BLEU scores. In Ondˇrej Bojar, Rajen Chatterjee, Christian Feder-
+mann, Mark Fishel, Yvette Graham, Barry Haddow, Matthias Huck, Antonio Jimeno Yepes, Philipp
+Koehn, Christof Monz, Matteo Negri, Aurélie Névéol, Mariana Neves, Matt Post, Lucia Specia, Marco
+Turchi, and Karin Verspoor (eds.), Proceedings of the Third Conference on Machine Translation: Research
+Papers, pp. 186–191, Brussels, Belgium, October 2018. Association for Computational Linguistics. doi:
+10.18653/v1/W18-6319. URL https://aclanthology.org/W18-6319/.
+Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya Sutskever. Robust
+Speech Recognition via Large-Scale Weak Supervision. arXiv preprint arXiv:2212.04356, 2022.
+Ricardo Rei, José G. C. de Souza, Duarte Alves, Chrysoula Zerva, Ana C Farinha, Taisiya Glushkova,
+Alon Lavie, Luisa Coheur, and André F. T. Martins. COMET-22: Unbabel-IST 2022 submission for the
+metrics shared task. In Philipp Koehn, Loïc Barrault, Ondˇrej Bojar, Fethi Bougares, Rajen Chatterjee,
+Marta R. Costa-jussà, Christian Federmann, Mark Fishel, Alexander Fraser, Markus Freitag, Yvette
+Graham, Roman Grundkiewicz, Paco Guzman, Barry Haddow, Matthias Huck, Antonio Jimeno Yepes,
+Tom Kocmi, André Martins, Makoto Morishita, Christof Monz, Masaaki Nagata, Toshiaki Nakazawa,
+Matteo Negri, Aurélie Névéol, Mariana Neves, Martin Popel, Marco Turchi, and Marcos Zampieri
+(eds.), Proceedings of the Seventh Conference on Machine Translation (WMT), pp. 578–585, Abu Dhabi,
+United Arab Emirates (Hybrid), December 2022a. Association for Computational Linguistics. doi:
+10.18653/v1/2022.wmt-1.52. URL https://aclanthology.org/2022.wmt-1.52/.
+12
+
+
+Ricardo Rei, Marcos Treviso, Nuno M. Guerreiro, Chrysoula Zerva, Ana C Farinha, Christine Maroti,
+José G. C. de Souza, Taisiya Glushkova, Duarte Alves, Luisa Coheur, Alon Lavie, and André F. T.
+Martins. CometKiwi: IST-unbabel 2022 submission for the quality estimation shared task. In Philipp
+Koehn, Loïc Barrault, Ondˇrej Bojar, Fethi Bougares, Rajen Chatterjee, Marta R. Costa-jussà, Christian
+Federmann, Mark Fishel, Alexander Fraser, Markus Freitag, Yvette Graham, Roman Grundkiewicz,
+Paco Guzman, Barry Haddow, Matthias Huck, Antonio Jimeno Yepes, Tom Kocmi, André Martins,
+Makoto Morishita, Christof Monz, Masaaki Nagata, Toshiaki Nakazawa, Matteo Negri, Aurélie Névéol,
+Mariana Neves, Martin Popel, Marco Turchi, and Marcos Zampieri (eds.), Proceedings of the Seventh
+Conference on Machine Translation (WMT), pp. 634–645, Abu Dhabi, United Arab Emirates (Hybrid),
+December 2022b. Association for Computational Linguistics. doi: 10.18653/v1/2022.wmt-1.60. URL
+https://aclanthology.org/2022.wmt-1.60/.
+Elizabeth Salesky, Kareem Darwish, Mohamed Al-Badrashiny, Mona Diab, and Jan Niehues. Evaluating
+multilingual speech translation under realistic conditions with resegmentation and terminology. In
+Elizabeth Salesky, Marcello Federico, and Marine Carpuat (eds.), Proceedings of the 20th International
+Conference on Spoken Language Translation (IWSLT 2023), pp. 62–78, Toronto, Canada (in-person and
+online), July 2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.iwslt-1.2. URL
+https://aclanthology.org/2023.iwslt-1.2/.
+Seamless Communication, Loïc Barrault, Yu-An Chung, Mariano Coria Meglioli, David Dale, Ning Dong,
+Mark Duppenthaler, Paul-Ambroise Duquenne, et al. Seamless: Multilingual Expressive and Streaming
+Speech Translation. arXiv preprint arXiv:2312.05187, 2023.
+Changhan Wang, Anne Wu, and Juan Pino. CoVoST 2 and Massively Multilingual Speech-to-Text
+Translation. arXiv preprint arXiv:2007.10310, 2020.
+Jin Xu, Zhifang Guo, Jinzheng He, Hangrui Hu, Ting He, Shuai Bai, Keqin Chen, Jialin Wang, et al.
+Qwen2.5-Omni Technical Report. arXiv preprint arXiv:2503.20215, 2025a.
+Jin Xu, Zhifang Guo, Hangrui Hu, Yunfei Chu, Xiong Wang, Jinzheng He, Yuxuan Wang, Xian Shi, et al.
+Qwen3-Omni Technical Report. arXiv preprint arXiv:2509.17765, 2025b.
+Shaolei Zhang, Qingkai Fang, Shoutao Guo, Zhengrui Ma, Min Zhang, and Yang Feng. StreamSpeech:
+Simultaneous Speech-to-Speech Translation with Multi-task Learning. arXiv preprint arXiv:2406.03049,
+2024.
+Mao Zheng, Bo Lv, Mingrui Sun, Zheng Li, Fangxu Liu, Tao Chen, and Bingxin Qu. Hy-SimulMT:
+A Low-Latency, High-Quality Model for Real-Time Simultaneous Translation, October 2026. URL
+https://hy.tencent.com/model/open-source-model/detail?id=hy-simulmt.
+13

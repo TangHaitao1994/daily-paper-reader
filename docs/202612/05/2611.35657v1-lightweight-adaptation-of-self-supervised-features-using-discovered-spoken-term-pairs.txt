@@ -1,0 +1,707 @@
+SUBMITTED TO IEEE SIGNAL PROCESSING LETTERS
+1
+Lightweight Adaptation of Self-Supervised Features
+using Discovered Spoken-Term Pairs
+Camryn Abrahamson, Nicol Visser, and Herman Kamper
+Abstract—Features from self-supervised speech models such
+as WavLM degrade when applied to speech from unseen
+domains or languages, and common adaptation methods require
+transcriptions or backpropagation through large models. We
+instead keep the backbone model frozen and train a lightweight
+network on top of it, using pairs of spoken terms discovered
+without supervision. We compare two lightweight models: the
+correspondence autoencoder (cAE), which tries to construct a
+frame from one term given a frame from another as input, and
+a noise contrastive estimation (NCE) model, which maximises the
+frame similarity of paired terms relative to negatives. On English,
+Xitsonga, and French data, both models improve phone ABX error
+and word same-different average precision (AP) over the WavLM
+baseline, with AP gains coming mainly from different-speaker
+comparisons. The cAE gives better ABX scores on English and
+Xitsonga, while the NCE model gives better AP on Xitsonga and
+French. Compared to SpidR-Adapt, a recent method that fine-
+tunes the model itself, our approach performs better on English
+and competitively on Xitsonga, but has worse ABX on French.
+Index Terms—correspondence autoencoder, domain adaptation,
+self-supervised speech models, unsupervised term discovery
+I. INTRODUCTION
+S
+PEECH models employing self-supervised learning (SSL)
+such as WavLM [1] and HuBERT [2] have become
+integral in speech processing. These models are pretrained
+on large amounts of predominantly English speech, and their
+performance drops considerably on speech that differs from
+the pretraining data in language or speaking-style [3], [4].
+Several methods for adapting a model to a target domain
+have been proposed. Continued pretraining or fine-tuning can
+mitigate the drop in performance [5], but requires substantial
+target-domain audio and backpropagation through the full
+model. Parameter-efficient methods reduce the number of
+trained parameters [6], [7], but still backpropagate through the
+model. Test-time adaptation [8] instead optimises for a specific
+downstream task rather than improving the representation itself.
+At the lightest end, feature-space methods [9]–[11] require no
+training, but are limited to simple statistical transformations.
+Closest to our setting, [12] applies correspondence training
+using pairs of original and augmented speech, and SpidR-
+Adapt [13] meta-learns an initialisation for adaptation from
+small amounts of audio, but both fine-tune the full model itself.
+In this work, we keep the SSL model frozen and train a
+small network on its features, using pairs of terms discovered
+without transcriptions through a recent unsupervised term
+C. Abrahamson, N. Visser, and H. Kamper are with the Department of
+Electrical and Electronic Engineering, Stellenbosch University, South Africa
+(email: 25900048@sun.ac.za, 16986431@sun.ac.za, kamperh@sun.ac.za).
+discovery system called DUSTED [14]. We build on the frame-
+level correspondence autoencoder (cAE) [15], [16], which
+tries to reconstruct one frame in a discovered pair given
+another as input. Although correspondence training has been
+applied to SSL representations for segment-level acoustic
+embeddings [17], [18], the cAE has not been evaluated as
+a lightweight adaptation method of frame-level SSL features.
+As an alternative, we consider a model trained with noise
+contrastive estimation (NCE) [19], [20], where paired frames
+are explicitly pulled together while mismatched frames are
+pushed apart. Previously, on MFCCs, the cAE outperformed
+an older contrastive model [21], but neither has been tested as
+an unsupervised adaptation method for modern SSL features.
+On English, Xitsonga, and French data, we find that
+unsupervised adaptation using discovered terms improve both
+phone- and word-level discrimination performance over the
+SSL baseline [1] in all three languages. The cAE achieves
+better phone-level discrimination on English and Xitsonga
+while NCE performs better at the word level on Xitsonga and
+French. Compared to SpidR-Adapt [13], our approach performs
+better on English and competitively on Xitsonga, but has higher
+phone-level error on French.
+Our contributions are: (1) a lightweight adaptation approach
+that requires no transcriptions by using a new term discovery
+approach; (2) the first evaluation of the cAE for adapting frame-
+level SSL features, compared to a contrastive alternative; and
+(3) results on three languages showing gains over WavLM and
+competitive performance with full-model fine-tuning. Our code
+is available at https://github.com/camrynx/correspondence/.
+II. METHOD
+Given a pretrained SSL model and a small amount of
+unlabelled speech from a target domain, we aim to obtain
+representations that are better suited to that domain without
+(a) Discovery
+(b) Alignment
+(c) Training
+Discovered pair
+xa
+xb
+DTW on WavLM features
+f
+g
+xa
+z
+ˆxb
+Reconstruct xb
+Fig. 1: (a) The DUSTED [14] unsupervised term discovery
+system finds pairs of spoken terms. (b) The terms are aligned
+with DTW over frozen WavLM features. (c) A lightweight
+network is trained using the discovered frame pairs.
+arXiv:2611.35657v1  [eess.AS]  26 Nov 2026
+
+
+SUBMITTED TO IEEE SIGNAL PROCESSING LETTERS
+2
+updating the SSL model itself. Our approach consists of three
+stages, illustrated in Figure 1.
+First, an unsupervised term discovery (UTD) system [14],
+[22] is applied to the target-domain speech to discover pairs
+of word-like spoken terms. These terms serve as a supervision
+for our models, but can be acquired without any transcriptions.
+Second, each discovered pair is aligned using dynamic time
+warping (DTW) [23] over its SSL features, yielding a set of
+frame-level pairs. Third, a lightweight feedforward network is
+trained on these frames. We consider two adaptation approaches:
+correspondence training, where we reconstruct one frame in the
+pair given the other as input, or through contrastive learning.
+A. Correspondence autoencoder
+Let (xa, xb) denote a pair of SSL features obtained through
+DTW alignment of a discovered word pair (from a UTD
+system). Rather than reconstructing its input, as in a standard
+autoencoder, the correspondence autoencoder (cAE) [15] is
+trained to reconstruct the corresponding frame from the other
+instance, in both directions:
+L = ∥xb −g(f(xa))∥2 + ∥xa −g(f(xb))∥2,
+(1)
+where f and g denote the feedforward encoder and decoder,
+respectively. The idea is that the target frame would differ in
+properties like channel noise and who the speaker is (which
+we want to remove) but will have the same linguistic content
+(which is what we want to capture in our features). The cAE
+can therefore be viewed as a denoising autoencoder [24], where
+the “noise” is not synthetic, but rather natural.
+The encoder terminates in a bottleneck layer, z = f(x),
+which we take as the adapted representation.
+B. Noise contrastive estimation
+An alternative is to use noise contrastive estimation (NCE)
+to explicitly maximise a similarity between paired frames while
+minimising similarity between mismatched frames. For a frame-
+pair (xa, xb), let za = f(xa) and zb = f(xb) denote the output
+of a feedforward network. A batch contains B such pairs, giving
+a set Z of 2B encoded frames. Using the InfoNCE loss [20],
+za is pulled towards its paired frame zb and pushed away
+from the other frames in the batch. Frames originating from
+the same discovered term pair as za, denoted Sa ⊂Z, are
+excluded as negatives, since these may share linguistic content.
+Let Na = Z \ (Sa ∪{zb}) denote the remaining negatives for
+anchor za. The loss for anchor za is then
+L = −log
+esim(za,zb)/τ
+esim(za,zb)/τ + P
+z∈Na esim(za,z)/τ ,
+(2)
+where sim(·, ·) is cosine similarity and τ is a temperature
+parameter. This loss is averaged over all 2B frames in the batch
+as anchors, so that each pair contributes in both directions, as
+in (1). As with the cAE, the encoder output z is used as the
+adapted representation. A similar objective was used to learn
+segment-level embeddings for zero-resource languages in [25].
+TABLE I: Duration of active speech, number of speakers, and
+number of gold and DUSTED-discovered terms (after filtering).
+Language
+Split
+Hours
+Speakers
+Gold terms
+Discovered
+terms
+English
+(Buckeye)
+Train
+5.98
+12
+5,053
+20,366
+Dev
+3.55
+8
+2,697
+—
+Test
+4.56
+12
+4,002
+—
+Xitsonga
+(NCHLT)
+Train
+1.20
+12
+3,135
+26,840
+Test
+1.28
+12
+3,249
+—
+French
+(ZeroSpeech 2017)
+Train
+2.28
+10
+4,995
+7,740
+Test
+1.96
+17
+4,064
+—
+C. Finding pairs
+To discover term pairs in speech without transcriptions, we
+use DUSTED [14], a state-of-the-art UTD system based on
+discrete SSL units.1 DUSTED encodes speech into units by
+discretising layer-7 features of HuBERT Base [2] with k-means,
+and then searches for pairs of similar unit subsequences. We
+use the English HuBERT checkpoint for all datasets, making it
+useable for any language. But we retrain the k-means codebook
+on the non-English target-domain audio for each case. In all
+other respects we retain the default settings. Pairs in which
+either term is shorter than 0.5 s are discarded to reduce training
+cost. Each remaining pair is aligned with DTW using cosine
+distance over the SSL features, yielding a set of frame-pairs
+that can be used to train correspondence or NCE models.
+As a supervised reference, we also train on gold pairs: word
+tokens of the same type from forced alignments, subject to the
+same duration filter and requiring at least 5 characters.
+III. EXPERIMENTAL SETUP
+A. Data
+We perform experiments on three languages. The datasets
+are summarised in Table I. For English, we use the Buckeye
+corpus of conversational speech [27]. Xitsonga is a Bantu
+language spoken in southern Africa with little publicly available
+transcribed speech; we use read speech from the NCHLT
+Xitsonga corpus [28], specifically the data from the ZeroSpeech
+2015 challenge [29]. For French, we use a subset of the
+ZeroSpeech 2017 data [30], consisting of read audiobook
+speech from LibriVox (https://librivox.org).
+The cAE hyperparameters and the NCE temperature are
+tuned on the English development set and used unchanged for
+the other two languages.
+B. Evaluation
+We evaluate the adapted features at both the phone and word
+level. For the phone level, we use the triphone ABX task [29],
+[31]: for triphones A and X of the same type, and a triphone
+B that differs from them only in its centre phone, an error is
+counted if X is closer to B than to A under DTW with cosine
+distance. We report the error rate in the within-speaker (WS)
+1In development experiments, DUSTED consistently outperformed the
+original UTD system of [26] used in [15], which employed classic features.
+
+
+SUBMITTED TO IEEE SIGNAL PROCESSING LETTERS
+3
+condition, where all three segments come from one speaker,
+and the across-speaker (AS) condition, where X comes from
+a different speaker, using fastabx [32].
+For the word level, we use the same-different task [33]: all
+pairs of word tokens of at least 0.5 s and five characters are
+compared using DTW, and average precision (AP) measures
+how well same-word pairs are ranked above different-word
+pairs. To isolate speaker effects, we also report same-word same-
+speaker (SWSP) and same-word different-speaker (SWDP) AP
+where precision is computed over all word pairs but recall is
+computed only over same-word pairs from the same or from
+different speakers, respectively.
+C. Features and training
+We use layer 21 of WavLM Large [1], which gave the highest
+AP among all layers of WavLM and HuBERT on the English
+development set, in line with the layer-wise analysis of [34].
+Features are normalised to zero mean and unit variance per
+dimension using statistics from each language’s training set.
+The cAE consists of nine hidden layers of 2048 units each,
+except for the eighth layer (the bottleneck), which has 128
+units. A linear output layer matches the dimensionality of the
+input features. All hidden layers use tanh activations.2 The
+encoder f consists of the first eight layers, up to and including
+the bottleneck, and the decoder g of the remaining layers; z is
+taken before the bottleneck activation. The NCE model uses
+the same encoder structure with τ = 0.1.
+The cAE and NCE model have 29.9M and 27.5M trainable
+parameters, respectively, compared to 315.5M for WavLM
+Large, through which no gradients are propagated. Both models
+are randomly initialised and trained with Adam [35] for 30
+epochs with a batch size of 2048 and a learning rate of 10−5.
+D. SpidR-Adapt
+We compare against the Reptile variants of SpidR-Adapt [13],
+a speech representation model designed for few-shot adaptation
+to new domains from small amounts of untranscribed audio. In
+contrast to our approach, which keeps the SSL model frozen
+and trains a separate network on its features, SpidR-Adapt fine-
+tunes the model, starting from a meta-learned initialisation. We
+use two released checkpoints: MAdaPT-Reptile and MAdaPT-
+Reptile (SSL/SL). The latter interleaves phoneme-supervised
+steps on labelled source-language data. In both cases, adaptation
+to the target domain itself is unsupervised. Both models are
+Base-sized with 12 layers, 768-dimensional outputs, and 90.1M
+parameters. Each model is adapted on the same audio used to
+train our models, using the released recipe (8,000 steps, learning
+rate 5 · 10−6), except for the batch length which is reduced
+from approximately 4 min to 40 s of audio to fit GPU memory.
+Since SpidR-Adapt has no bottleneck layer, we evaluate all
+of its layers on the test set of each language and report the
+one giving the best overall trade-off between ABX and AP.
+This per-language selection on test data gives SpidR-Adapt an
+advantage over our models, for which selection is fixed.
+2ReLU activations were also tested and performed comparably.
+IV. RESULTS
+A. Unsupervised adaptation
+The top section of Table II shows that both the cAE and
+the NCE model, trained on DUSTED pairs, improve on the
+WavLM baseline for every metric and language, without using
+any transcriptions.3 The AP gains stem predominantly from
+different-speaker comparisons: SWDP AP improves by 8.4–
+21.9% absolute, compared to 0.2–7.7% for SWSP AP. This is
+consistent with the training objectives, which encourage the
+models to retain linguistic content while discarding speaker-
+specific information. The size of the improvement depends on
+the language. The largest gains are on Xitsonga, where the
+cAE improves AP by 18.0% absolute, compared to 7.1% on
+English and 6.5% on French. It also reduces within-speaker
+ABX error by 1.6% absolute on Xitsonga, compared to 1.0%
+on both English and French.
+French scores are worse than the other languages. This is not
+caused by pair discovery alone: when training on gold word
+pairs from forced alignments (bottom section of Table II), AP
+on French reaches only 81.6–83.1%, compared to 92.0–93.2%
+on Xitsonga, despite the two having similar baselines. French
+may instead be limited by greater speaker and channel variation
+across its volunteer-read recordings, which is consistent with
+its large baseline gap between SWSP and SWDP AP.
+B. cAE vs NCE
+Comparing our two networks, overall, word-level AP does
+not consistently favour either model: the NCE model scores
+better on Xitsonga and French with DUSTED pairs (85.2% vs
+82.9%, and 77.3% vs 72.3%), while the two are comparable on
+English. In contrast, the phone-level ABX depends strongly on
+the training objective: with DUSTED pairs, the cAE reduces
+ABX error by approximately three times as much as the NCE
+model on English and Xitsonga, and also has lower ABX
+error with gold pairs on these languages. On French, the two
+objectives perform similarly on ABX.
+One theory is that the cAE’s reconstruction loss forces
+it to retain more phonetic detail, which helps phone ABX.
+NCE separates frames from different discovered terms; since
+negatives could contain the same phone, it may discard
+some useful phonetic information while still retaining word-
+level information.
+C. Do we do better with perfect pairs?
+Since our models learn only from discovered pairs, a natural
+question is whether better pair discovery would give better
+features. To test this, we additionally train on gold pairs from
+forced alignments (bottom section of Table II). Gold pairs
+improve AP for both models on all three languages, but do
+not consistently improve ABX; on English, they even make
+ABX worse than the baseline features. Despite improvements
+in word-level discrimination with perfect pairs, the results
+on phone discrimination therefore make it less clear whether
+improvements in the term discovery system will necessarily
+give downstream improvements.
+3Repeating experiments across 10 different seeds on English, the standard
+deviations were at most 0.05% for ABX and 0.1% for AP.
+
+
+SUBMITTED TO IEEE SIGNAL PROCESSING LETTERS
+4
+TABLE II: Within-speaker (WS) and across-speaker (AS) triphone ABX error rates (%, lower is better) and same-different AP
+(%, higher is better) on the test sets, for WavLM features adapted with each method. SpidR-Adapt uses layer 5 for Xitsonga,
+and layer 6 for English and French. Supervised SpidR-Adapt uses layer 7 for English and Xitsonga, and layer 8 for French.
+English
+Xitsonga
+French
+ABX (%) ↓
+AP (%) ↑
+ABX (%) ↓
+AP (%) ↑
+ABX (%) ↓
+AP (%) ↑
+Model
+WS
+AS
+All
+SWSP
+SWDP
+WS
+AS
+All
+SWSP
+SWDP
+WS
+AS
+All
+SWSP
+SWDP
+Unsupervised
+WavLM baseline
+5.35
+6.91
+86.0
+93.9
+83.2
+4.21
+4.88
+64.9
+81.5
+62.8
+6.41
+9.82
+65.8
+82.2
+55.2
+cAE (DUSTED pairs)
+4.32
+5.87
+93.1
+95.3
+92.3
+2.63
+3.04
+82.9
+86.5
+82.4
+5.42
+7.90
+72.3
+82.4
+65.8
+NCE (DUSTED pairs)
+4.98
+6.56
+92.6
+95.6
+91.6
+3.63
+4.18
+85.2
+89.2
+84.7
+5.33
+7.91
+77.3
+87.4
+70.7
+SpidR-Adapt
+5.69
+7.78
+83.2
+93.3
+79.6
+2.81
+3.52
+80.5
+88.7
+79.4
+4.18
+6.43
+76.0
+91.7
+65.8
+Supervised
+cAE (gold pairs)
+5.60
+7.49
+97.8
+98.1
+97.7
+2.17
+2.58
+92.0
+94.5
+91.7
+5.61
+7.95
+81.6
+88.6
+77.0
+NCE (gold pairs)
+6.20
+7.92
+98.2
+98.8
+98.0
+3.83
+4.06
+93.2
+95.5
+93.0
+5.49
+8.21
+83.1
+91.3
+77.8
+SpidR-Adapt (supervised)
+4.93
+6.63
+87.8
+92.9
+86.0
+2.60
+3.30
+85.2
+88.3
+84.8
+3.75
+5.51
+85.4
+92.9
+80.6
+D. SpidR-Adapt
+The comparison with SpidR-Adapt depends on the language.
+On English, both of our unsupervised models outperform
+unsupervised SpidR-Adapt on every metric (e.g. AP of 93.1%
+and 92.6%, vs 83.2%). On Xitsonga, the cAE obtains the best
+ABX error (3.04% vs 3.52% across speakers) and the NCE
+model the best AP (85.2% vs 80.5%). On French, however,
+SpidR-Adapt obtains better ABX error (6.43% vs 7.90% and
+7.91%), with AP worse than the NCE model but better than
+the cAE model. The methods differ in their speaker robustness:
+unsupervised SpidR-Adapt retains a larger gap between SWSP
+and SWDP AP on every language (9.3–25.9% vs 3.0–16.7%),
+which is consistent with our pair-based training directly relating
+different instances of discovered terms.
+With supervised pretraining, SpidR-Adapt improves further.
+On French it exceeds even our gold-pair models (AP of 85.4%,
+vs 81.6% and 83.1%), whereas on English its AP of 87.8%
+remains worse than that of our unsupervised models. On
+Xitsonga, however, our gold-pair cAE model obtains better
+ABX and AP scores than the supervised SpidR-Adapt. Notably,
+our unsupervised cAE performs comparably to supervised
+SpidR-Adapt on Xitsonga (within-speaker ABX of 2.63% vs
+2.60%), and has better across-speaker ABX (3.04% vs 3.30%),
+without using any labelled data.
+E. Amount of data
+Figure 2 shows the unsupervised model results on English
+when each method is given only part of the training speech.
+Data is subsampled across the 12 speakers. Reducing the data
+from 6 to 2 h has little effect on the cAE, although the number
+of discovered pairs falls by 85%. Below 1 h, the cAE is worse
+than the input WavLM features, since 30 epochs then yield
+very few updates (90 at 10 min, vs 10 560 at 6 h). Training for
+as many updates as the 6 h run largely recovers it at 30 min
+(AP of 90%), but degrades performance at 1 and 2 h, so the
+appropriate training length depends on the amount of data. The
+NCE model is more robust, staying above the baseline on AP
+at every amount. SpidR-Adapt changes little across this range
+and stays close to its unadapted scores.
+10m
+30m
+1h
+2h
+4h 6h
+5
+6
+7
+8
+9
+Target-domain speech
+ABX error (%), lower is better
+WavLM L21
+cAE
+SpidR-Adapt, L6
+SpidR-Adapt L6, unadapted
+NCE
+10m
+30m
+1h
+2h
+4h 6h
+80
+85
+90
+Target-domain speech
+AP (%), higher is better
+Fig. 2: ABX error (mean of within- and across-speaker) and AP
+on the English test set for different amounts of target speech.
+V. CONCLUSION
+In this paper we showed that lightweight networks trained on
+frozen WavLM features can adapt them to a new domain using
+spoken-term pairs discovered in an unsupervised fashion. Both
+the correspondence autoencoder (cAE) and noise contrastive
+estimation (NCE) model improved phone-level and word-level
+discrimination over the baseline WavLM features on English,
+Xitsonga, and French, with word discrimination gains coming
+predominantly from different-speaker comparisons. The two
+models have different strengths: the cAE gave better ABX
+error on English and Xitsonga, while NCE gave better word-
+level average precision on Xitsonga and French. Compared to
+SpidR-Adapt, which fine-tunes the model itself, our approach
+performed better on English and competitively on Xitsonga,
+but had worse ABX error on French. When training data
+was reduced, our methods outperformed SpidR-Adapt and the
+baseline features when more than 1 hour of data was used.
+Our SSL-based pair discovery system currently relies on
+an English HuBERT checkpoint. Future work will investigate
+whether a foundation model matching the target language
+improves results.
+
+
+SUBMITTED TO IEEE SIGNAL PROCESSING LETTERS
+5
+REFERENCES
+[1] S. Chen, C. Wang, Z. Chen, Y. Wu, S. Liu, Z. Chen, J. Li, N. Kanda,
+T. Yoshioka, X. Xiao, J. Wu, L. Zhou, S. Ren, Y. Qian, Y. Qian, J. Wu,
+M. Zeng, X. Yu, and F. Wei, “WavLM: Large-scale self-supervised pre-
+training for full stack speech processing,” IEEE J. Sel. Topics Signal
+Process., vol. 16, no. 6, 2022.
+[2] W.-N. Hsu, B. Bolte, Y.-H. H. Tsai, K. Lakhotia, R. Salakhutdinov, and
+A. Mohamed, “HuBERT: Self-supervised speech representation learning
+by masked prediction of hidden units,” IEEE/ACM Trans. Audio, Speech,
+Lang. Process., vol. 29, 2021.
+[3] W.-N. Hsu, A. Sriram, A. Baevski, T. Likhomanenko, Q. Xu, V. Pratap,
+J. Kahn, A. Lee, R. Collobert, G. Synnaeve, and M. Auli, “Robust
+wav2vec 2.0: Analyzing domain shift in self-supervised pre-training,” in
+Proc. Interspeech, 2021.
+[4] R. Smit, R. Louw, and H. Kamper, “Towards few-shot isolated word
+reading assessment,” in Proc. SLaTE, 2025.
+[5] R. San Roman, M. Khentout, T. A. Nguyen, P. Michel, Y. Adi, and
+E. Dupoux, “Benchmarking fast domain adaptation for unsupervised
+speech units,” arXiv preprint arXiv:2608.26992, 2026.
+[6] B. Thomas, S. Kessler, and S. Karout, “Efficient adapter transfer of
+self-supervised speech models for automatic speech recognition,” in Proc.
+ICASSP, 2022.
+[7] E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang,
+and W. Chen, “LoRA: Low-rank adaptation of large language models,”
+in Proc. ICLR, 2022.
+[8] G.-T. Lin, S.-W. Li, and H. y. Lee, “Listen, adapt, better WER:
+Source-free single-utterance test-time adaptation for automatic speech
+recognition,” in Proc. Interspeech, 2022.
+[9] O. Viikki and K. Laurila, “Cepstral domain segmental feature vector
+normalization for noise robust speech recognition,” Speech Commun.,
+vol. 25, no. 1-3, 1998.
+[10] B. Sun, J. Feng, and K. Saenko, “Return of frustratingly easy domain
+adaptation,” in Proc. AAAI, 2016.
+[11] B. van Niekerk, L. Nortje, M. Baas, and H. Kamper, “Analyzing speaker
+information in self-supervised models to improve zero-resource speech
+processing,” in Proc. Interspeech, 2021.
+[12] A. Meghanani and T. Hain, “SCORE: Self-supervised correspondence
+fine-tuning for improved content representations,” in Proc. ICASSP, 2024.
+[13] M. Luthra, J. Shen, M. Poli, A. Ortiz Tandazo, Y. Higuchi,
+Y. Benchekroun, M. Gleize, C.-´E. Saint-James, D. Lin, P. Rust, A. Villar-
+Corrales, Surya, V. Stark, R. Moritz, J. Pino, Y. LeCun, and E. Dupoux,
+“SpidR-Adapt: A universal speech representation model for few-shot
+adaptation,” in Proc. ACL, 2026.
+[14] B. van Niekerk, J. Za¨ıdi, M.-A. Carbonneau, and H. Kamper, “Spoken-
+term discovery using discrete speech units,” in Proc. Interspeech, 2024.
+[15] H. Kamper, M. Elsner, A. Jansen, and S. Goldwater, “Unsupervised neural
+network based feature extraction using weak top-down constraints,” in
+Proc. ICASSP, 2015.
+[16] D. Renshaw, H. Kamper, A. Jansen, and S. Goldwater, “A comparison
+of neural network methods for unsupervised representation learning on
+the Zero Resource Speech Challenge,” in Proc. Interspeech, 2015.
+[17] A. Meghanani and T. Hain, “Improving acoustic word embeddings
+through correspondence training of self-supervised speech representa-
+tions,” in Proc. EACL, 2024.
+[18] M. Whealing, R. Gaizauskas, and T. Hain, “Asymmetric correspondence
+learning for lexical and style embeddings: Interpreting latent space via
+acoustic features,” in Proc. SLT, 2026.
+[19] M. Gutmann and A. Hyv¨arinen, “Noise-contrastive estimation: A new
+estimation principle for unnormalized statistical models,” in Proc.
+AISTATS, 2010.
+[20] A. van den Oord, Y. Li, and O. Vinyals, “Representation learning with
+contrastive predictive coding,” arXiv preprint arXiv:1807.03748, 2018.
+[21] P.-J. Last, H. A. Engelbrecht, and H. Kamper, “Unsupervised feature
+learning for speech using correspondence and Siamese networks,” IEEE
+Signal Process. Lett., vol. 27, 2020.
+[22] A. S. Park and J. R. Glass, “Unsupervised pattern discovery in speech,”
+IEEE Trans. Audio, Speech, Lang. Process., vol. 16, no. 1, 2008.
+[23] H. Sakoe and S. Chiba, “Dynamic programming algorithm optimization
+for spoken word recognition,” IEEE Trans. Acoust., Speech, Signal
+Process., vol. 26, no. 1, pp. 43–49, 1978.
+[24] P. Vincent, H. Larochelle, Y. Bengio, and P.-A. Manzagol, “Extracting
+and composing robust features with denoising autoencoders,” in Proc.
+ICML, 2008.
+[25] C. Jacobs, Y. Matusevych, and H. Kamper, “Acoustic word embeddings
+for zero-resource languages using self-supervised contrastive learning
+and multilingual adaptation,” in Proc. SLT, 2021.
+[26] A. Jansen and B. Van Durme, “Efficient spoken term discovery using
+randomized algorithms,” in Proc. ASRU, 2011, pp. 401–406.
+[27] M. A. Pitt, L. Dilley, K. Johnson, S. Kiesling, W. Raymond, E. Hume,
+and E. Fosler-Lussier, “Buckeye corpus of conversational speech (2nd
+release),” Department of Psychology, Ohio State University (Distributor),
+Columbus, OH, 2007, www.buckeyecorpus.osu.edu.
+[28] N. J. de Vries, M. H. Davel, J. Badenhorst, W. D. Basson, F. de Wet,
+E. Barnard, and A. de Waal, “A smartphone-based ASR data collection
+tool for under-resourced languages,” Speech Commun., vol. 56, 2014.
+[29] M. Versteegh, R. Thiolli`ere, T. Schatz, X. N. Cao, X. Anguera, A. Jansen,
+and E. Dupoux, “The Zero Resource Speech Challenge 2015,” in Proc.
+Interspeech, 2015.
+[30] E. Dunbar, X. N. Cao, J. Benjumea, J. Karadayi, M. Bernard, L. Besacier,
+X. Anguera, and E. Dupoux, “The Zero Resource Speech Challenge
+2017,” in Proc. ASRU, 2017.
+[31] T. Schatz, V. Peddinti, F. Bach, A. Jansen, H. Hermansky, and E. Dupoux,
+“Evaluating speech features with the minimal-pair ABX task: Analysis
+of the classical MFC/PLP pipeline,” in Proc. Interspeech, 2013.
+[32] M. Poli, E. Chemla, and E. Dupoux, “fastabx: A library for efficient
+computation of ABX discriminability,” arXiv preprint arXiv:2505.02692,
+2025.
+[33] M. A. Carlin, S. Thomas, A. Jansen, and H. Hermansky, “Rapid evaluation
+of speech representations for spoken term discovery,” in Proc. Interspeech,
+2011.
+[34] A. Pasad, B. Shi, and K. Livescu, “Comparative layer-wise analysis of
+self-supervised speech models,” in Proc. ICASSP, 2023.
+[35] D. P. Kingma and J. Ba, “Adam: A method for stochastic optimization,”
+in Proc. ICLR, 2015.

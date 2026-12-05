@@ -1,0 +1,1415 @@
+VISAI OpenSpeech: An Encoder-Decoder ASR Model
+with Adjustable Inference Cost
+Chompakorn Chaksangchaichot
+VISAI AI, Thailand
+chompakornc_pro@vistec.ac.th
+Abstract
+WepresentVISAIOpenSpeech,a337M-parameterspeechrecognitionmodelforThai,EnglishandChinese,
+and VISAI OpenSpeech Streaming, its streaming variant. The model combines a FastConformer encoder
+with a connectionist temporal classification (CTC) head and an attention decoder, so one checkpoint sup-
+ports three decoding setups that trade speed for accuracy at serving time. We train it on 71.5k hours of
+speech from public corpora and in-house data. On a six-group Thai benchmark, beam search reaches a
+weighted character error rate (CER) of 13.48%, lower than every open model and all but one of the commer-
+cial services we evaluated. On one V100 GPU under load, our server runs at 637 times real time with greedy
+CTC (15.23% CER) and 241 times with beam search. The streaming variant reaches 15.21% CER with greedy
+CTC at 1,040 ms look-ahead. We release the weights and an ONNX inference server that supports word
+boosting and WebSocket streaming.
+Weights
+https://huggingface.co/collections/VISAI-AI/visai-open-speech
+Server
+https://github.com/visai-ai/visai-openspeech-inference-server
+1 Introduction
+End-to-endmodelshavereplacedhybridpipelinesinmostautomaticspeechrecognition(ASR)systems.
+Connectionisttemporalclassification(CTC)[11]andattention-basedencoder-decoder(AED)models[6]
+map audio to text with a single network, and joint CTC/attention training [45] combines the monotonic
+alignmentofthefirstwiththeimplicitlanguagemodelofthesecond. Conformer[12]anditsfastervariant
+FastConformer [30] are widely used as speech encoders. Recent multilingual AED systems trained on
+hundreds of thousands of hours reach low error rates [29, 31, 33], but with large parameter counts and
+slow autoregressive decoding.
+ASR for Thai is harder than for English in three respects. Thai script does not separate words with spaces,
+so recognition errors are measured at the character level. Thai speakers often switch to English within a
+sentence. Numbers, dates and units have a spoken form that differs from their written form. Most open
+Thai ASR models are Whisper [29] models fine-tuned on Thai data [3, 42]. These models decode autore-
+gressively, which makes inference slow, and they transcribe only complete utterances. On noisy or long
+recordings they can also fall into repetition loops. Commercial ASR services reach lower error rates, but
+their models and training data are not available.
+The motivation of this work is an open recognizer for Thai, English and Chinese that comes close to com-
+mercial services on Thai and transcribes both recorded files and live audio. We use a 337M-parameter
+model in which a 247M-parameter FastConformer encoder feedsa CTC head and a 6−layer attention de-
+coder. Bothheadsreadthesameencoderoutput,soaserverselectsFlash(greedyCTC),Normal(greedy
+decoding) or Performance (beam search) per request without loading a second model. A streaming vari-
+ant uses a chunked encoder [22] and a decoder that waits for more audio.
+1
+arXiv:2611.41102v1  [cs.SD]  30 Nov 2026
+
+
+0
+10
+20
+Weighted CER (%)
+Thonburian Whisper large-v3
+Qwen3-ASR 1.7B
+Gemini 3.5 Flash-Lite
+Typhoon Whisper large-v3
+Lomasub-open
+Typhoon Whisper turbo
+Google Chirp 3
+Qwen-Audio 3.1 ASR Flash
+Typhoon Qwen-ASR 1.7B
+Soniox v6
+ElevenLabs Scribe v2
+Loma Sub
+Pathumma FastConformer
+Chinda ASR Pro v2
+Ours, Flash (CTC)
+Ours, Normal
+Paxa STT lite (preview)
+Ours, Performance
+MAI-Transcribe-2
+25.29
+22.86
+22.68
+21.40
+21.14
+20.40
+19.99
+19.53
+19.32
+17.95
+17.50
+17.42
+16.61
+15.34
+15.23
+13.79
+13.50
+13.48
+13.00
+Thai
+0.0
+2.5
+5.0
+7.5
+10.0
+Average WER (%), 7 sets
+Ours, Flash (CTC)
+Whisper large-v3 turbo
+Chinda ASR Pro v2
+Whisper large-v3
+Ours, Normal
+Ours, Performance
+Canary 1B Flash
+Parakeet TDT 0.6B v2
+Qwen-Audio 3.1 ASR Flash
+9.36
+8.44
+8.03
+7.95
+7.53
+7.47
+6.81
+6.44
+5.65
+English
+0
+5
+10
+Average CER (%), 3 sets
+Whisper large-v3
+Chinda ASR Pro v2
+Ours, Flash (CTC)
+Ours, Normal
+Ours, Performance
+SenseVoice-S
+Paraformer-zh
+Qwen-Audio 3.1 ASR Flash
+11.50
+9.29
+7.93
+7.78
+7.35
+6.08
+5.22
+2.66
+Chinese
+Ours
+Commercial API
+Open model
+Figure 1. Thai weighted CER, English average word error rate (WER) and Chinese average CER (%) of our setups and
+other systems (lower is better). All Thai systems, plus Chinda ASR Pro v2 and Qwen-Audio 3.1 ASR Flash on English
+andChinese,raninonepipeline. OtherEnglishandChinesebaselinesarepublishedresults(Tables4and5). Averages
+coverthesevenEnglishsetsand,forChinese,AISHELL-1andWenetSpeechtest_netandtest_meeting,aspublished
+baselines omit FLEURS.
+On a Thai benchmark of read, broadcast, dialect and meeting speech, VISAI OpenSpeech reaches a
+weightedCERof13.48%withbeamsearchand15.23%withgreedyCTC,against16.61%forthebestopen
+model and 13.00% for the best commercial service we evaluated (Figure 1). VISAI OpenSpeech Stream-
+ing reaches 15.21% at 1,040 ms look-ahead with CTC and 14.74% at 320 ms with its streaming decoder.
+This report makes the following contributions:
+1. WepresentVISAIOpenSpeech,a337M-parametermodelwithaFastConformerencoder,aCTChead
+and an attention decoder that serves three decoding setups from one checkpoint, and VISAI Open-
+Speech Streaming, a chunked variant trained from it. With beam search the offline model reaches
+13.48% weighted CER on Thai, lower than every open model we evaluated, and the streaming variant
+matches offline CTC at 1,040 ms look-ahead. On one V100 GPU, greedy CTC has 2.6 times the satu-
+rated throughput of beam search.
+2. Weadapt Final TokenPreference Optimization (FTPO) [20], proposed forrepetition loops in language
+models, to the attention decoder of an ASR model. A decoder-only fine-tune of 1,000 steps on 1,803
+mined loop points lowers the greedy Thai weighted CER from 15.66% to 13.79%, mostly on far-field
+meeting speech (55.07% to 44.16%).
+3. We release the weights1 and an ONNX inference server2 that runs on CPU or GPU, batches recorded
+audio across requests, streams live audio over WebSocket, and boosts per-request phrase lists with
+abyte-levelautomatonthatneedsnowordsegmentationforThaiorChinese. Wecomparethemodel
+on Thai with 13 commercial services and 11 open models, offline and streaming, in one evaluation
+pipeline.
+1https://huggingface.co/collections/VISAI-AI/visai-open-speech
+2https://github.com/visai-ai/visai-openspeech-inference-server
+2
+
+
+Component
+Layers
+Width
+Heads
+Params
+Encoder
+18
+768
+12
+247M
+CTC head
+1
+768
+16M
+Decoder
+6
+768
+12
+74M
+Total
+337M
+Table 1. Model configuration. The CTC head
+is a single linear layer.
+Source
+Thai
+English
+Chinese
+GigaSpeech 2 [47]
+10,004
+YODAS v2 and v3 [19]
+1,967
+20,627
+297
+GigaSpeech XL and L [7]
+5,429
+People’s Speech [9]
+2,265
+SPGISpeech [27]
+1,580
+VoxPopuli [44]
+479
+LibriHeavy [15]
+253
+AMI, individual headset [5]
+73
+WenetSpeech [51]
+9,785
+MAGICDATA read speech
+588
+AliMeeting, near and far [49]
+182
+AISHELL-1 [4]
+151
+Other public corpora
+116
+22
+459
+In-house data
+16,405
+708
+121
+Total
+28,492
+31,436
+11,582
+Table 2. Training data after deduplication
+and test-set decontamination, in hours.
+Column sums can differ from the totals
+because of rounding.
+For Thai, the other
+public corpora are LOTUSDIS, the Typhoon
+Isan
+corpus
+and
+FLEURS.
+For
+English,
+they are FLEURS and CS-Dialogue.
+For
+Chinese, they are FLEURS, CS-Dialogue,
+MagicData-RAMC, AISHELL-4, AISHELL-5,
+Chinese-LiPS and SeniorTalk.
+Convolutional Subsampling (8×)
+Log-mel features
+(80 bins, 10 ms hop)
+Feed Forward ( 1
+2×)
++
+Multi-Head Self-Attention
+with RoPE
++
+Convolution Module
++
+Feed Forward ( 1
+2×)
++
+LayerNorm
+18×
+Encoder (247M)
+Linear
+Softmax
+CTC frame labels
+(Flash)
+Token Embedding
+Prompt and previous tokens
+(Section 2.2)
++
+Learned
+positions
+Masked Multi-Head
+Self-Attention
++
+Multi-Head
+Cross-Attention
++
+Feed Forward
++
+6×
+Decoder (74M)
+LayerNorm
+Linear (tied embeddings)
+Softmax
+Next-token probabilities
+(Normal, Performance)
+encoder output
+Figure 2.
+VISAI OpenSpeech.
+A FastConformer encoder (left)
+feeds a CTC head and an attention decoder (right). The CTC branch
+gives the Flash setup, and the decoder gives Normal (greedy) and
+Performance (beam search).
+Section 2 describes the model, its prompt and its decoding setups. Section 3 covers the training data
+and the two training stages. Section 4 describes the inference server. Section 5 reports accuracy and
+inference cost for both models and the effect of FTPO on repetition, and Section 6 covers related work.
+2 Model
+2.1 Encoder
+The encoder follows FastConformer [30]. Three stride-2 depthwise-separable convolutions subsample
+80−dimensional log-mel features (25 ms window, 10 ms hop) by a factor of 8, so one encoder frame cov-
+ers 80 ms. The encoder stacks 18 blocks with a model dimension of 768 and 12 attention heads (Figure 2,
+Table1). EachblockfollowstheMacaronorderofConformer[12]: ahalf-stepfeed-forwardmodule,multi-
+head self-attention, a convolution module with kernel size 9, a second half-step feed-forward module
+and a final layer normalization. Unlike the standard FastConformer block, the feed-forward modules use
+SwiGLU [32] with an inner dimension of 2,048, self-attention uses rotary position embeddings [39] in-
+steadofrelativepositionalencoding, andqueriesandkeysarenormalizedperheadbeforethedotprod-
+uct. The encoder has 247M parameters.
+3
+
+
+2.2 Heads and prompt
+A linear CTC head predicts one of 21,254 labels for every frame: the blank, 256 byte tokens and 20,997
+textpieces. The attentiondecoder is a 6−layerpre-normTransformer[43]withamodeldimensionof768,
+12 heads, a feed-forward dimension of 3,072 and learned absolute position embeddings. Its input and
+outputembeddingsaretied,giving74Mparameters. FollowingWhisper[29],thedecoderisconditioned
+on a prompt of special tokens (Figure 3). The prompt contains a start token, an optional language tag,
+a task token, and four flags. The first two select written or spoken forms (ITN, inverse text normalization
+of numbers, dates and units) and punctuation with case (PNC). The third requests segment timestamps
+on an 80 ms grid. The fourth disables speaker-turn markers, and the server always sends it. Without the
+languagetag,thedecodertranscribesinthelanguageithears. BothheadsshareoneSentencePiece[17]
+unigram vocabulary of 21,885 entries with byte fallback. It joins separately trained Thai (6,008), Chinese
+(4,800) and Latin-script (10,149) pieces with 40 common symbols and 888 special, byte and timestamp
+tokens.
+2.3 Training objective
+Both heads are trained jointly. The CTC branch sees two views of each batch that differ only in their
+SpecAugment masks, and a consistency term [48] penalizes the symmetric KL divergence between the
+frame posteriors of the two views. The training loss is
+L = 0.3
+(
+LCTC + α LCR
+)
++ 0.7 LCE,
+(1)
+whereLCTC andLCE areaveragedoverthetwoviews. Theconsistencyweightαriseslinearlyfrom0to0.2
+over the first 2,000 steps, and LCE uses label smoothing of 0.1.
+2.4 Decoding setups
+The server offers three decoding setups. Flash decodes the CTC head greedily in a single encoder pass
+with no autoregressive steps, so it cannot fall into repetition loops. Normal runs the attention decoder
+greedily, with at most 448 tokens per 30 s window. Performance runs a beam search of width 4 with
+lengthnormalization. Allthreereadthesameencoderoutput,sooneloadedmodelservesallthree. Long
+recordings are first cut at pauses into windows of at most 30 s.
+2.5 Streaming variant
+VISAI OpenSpeech Streaming keeps the offline architecture but restricts encoder self-attention to
+chunks. As in cache-aware FastConformer [22], each frame attends to its own chunk and to 70 cached
+START OF
+TRANSCRIPT
+LANGUAGE TAG
+th / en / zh
+TRANSCRIBE
+ITN
+NO ITN
+PNC
+NO PNC
+TIMESTAMPS
+NO TIMESTAMPS
+NO SPEAKER
+CHANGE
+language tag omitted (automatic language)
+prompt, given by the request
+BEGIN TIME
+e.g. 0.00 s
+text tokens
+END TIME
+e.g. 2.40 s
+· · ·
+END OF
+TRANSCRIPT
+text tokens
+END OF
+TRANSCRIPT
+with timestamps
+without timestamps
+special tokens
+timestamp tokens (80 ms steps, 0 to 30 s)
+text tokens (SentencePiece, byte fallback)
+Figure3. Decoderpromptformat. Therequestfixeseveryprompttoken. Thelanguagetagisoptional. Withoutit,the
+decoder transcribes in the language it hears. Timestamp tokens are interleaved with the text only when requested.
+4
+
+
+frames (5.6 s) of left context. Chunks of 1, 5 and 14 frames give look-aheads of 0, 320 and 1,040 ms, and
+one model serves all three. At inference the encoder keeps a key-value and convolution cache for each
+stream and processes one chunk per call, and the CTC head labels the new frames.
+The streaming decoder reads only the encoder frames received so far. After each chunk it emits text to-
+kens until it predicts a dedicated wait token, and then waits for the next chunk. In a live session the server
+endsadecodersegmentafter640 mswithoutspeechintheCTCoutput,orafter30 sofaudio,andstarts
+a new segment with a fresh prompt.
+3 Data and training
+3.1 Data
+Table 2 lists the training data. It contains 71.5k hours of transcribed speech: 28.5k hours of Thai, 31.4k of
+English and 11.6k of Chinese. Public corpora provide 54.3k hours (76%) and in-house data the remaining
+17.2khours. ThelargestpublicsourcesareGigaSpeech2[47]forThai, YODAS[19]andGigaSpeech[7]for
+English, and WenetSpeech [51] for Chinese. Deduplicating exact and near-duplicate recordings within
+and across sources removed about 1.1k hours. We also removed every training recording that overlaps
+a test set used in this report. This removed 65 hours of English, mostly LibriSpeech chapters contained
+in GigaSpeech audiobooks and SPGISpeech calls that appear in the Earnings-22 test set, as well as 1.4
+hours of Chinese and 0.2 hours of Thai.
+3.2 Training
+We pre-train from random initialization for 361,735 steps on 4 NVIDIA A100 40 GB GPUs in 3.8 days (363
+GPU-hours). Each step processes 387 s of padded audio per GPU in each of the two views. We train with
+AdamW [21] (β1 = 0.9, β2 = 0.99, weight decay 0.068) and a warmup-stable-decay schedule with 7,859
+warmup steps to a peak learning rate of 5.0 × 10−4, then a square-root decay to zero over the last 20%
+of steps. The maximum window length grows from 15 s to 30 s early in training. We use bf16 mixed preci-
+sion, dropout of 0.1 and adaptive gradient clipping at twice the median recent gradient norm. SpecAug-
+ment[28]appliestwofrequencymasksofupto27binsandtentimemasksofupto5%oftheframes. We
+also add noise from MUSAN [36], reverberation, far-field, telephone-band and codec simulation. Thai,
+EnglishandChinesearesampledwithweights0.40,0.44and0.16,andabout5%ofthewindowscontain
+no speech. Pre-training sees each language about 1.85 times. We keep an exponential moving average
+of the weights with decay 0.9999 and use the averaged model.
+Greedy decoding of the pre-trained model sometimes repeats a phrase until it reaches the token limit.
+We reduce this with Final Token Preference Optimization (FTPO) [20], a short fine-tune of the decoder on
+minedlooppoints. Tominethem,wegreedilydecodeasampleoftrainingwindowsandfind1,803points
+where the decoder starts to repeat itself. Each point gives a preference pair rejecting the first repeated
+token and choosing the reference token. We then fine-tune the decoder for 1,000 steps with the ASR
+loss plus the FTPO loss (weight 0.1), which combines a margin loss that favors the chosen token over the
+rejected one with a squared-error term that keeps the remaining logits close to those of the pre-trained
+model. The encoder and the CTC head stay frozen. The released offline model is this checkpoint.
+The streaming model is trained in two stages from the offline model. The first stage fine-tunes all pa-
+rameters with chunked attention for 195,763 steps, one pass over the data, with a peak learning rate of
+1.24 × 10−4. The look-ahead is drawn for each micro-batch: 320 ms with probability 0.30, 480 ms 0.20,
+160 ms 0.10, 1,040 ms 0.10, 0 ms 0.10, 80 ms 0.05, and full context 0.15. The second stage freezes the
+encoder and the CTC head and trains only the decoder at 320 ms look-ahead, for another 195,763 steps
+with a peak learning rate of 6.2 × 10−5. Its targets come from a CTC forced alignment of each utterance
+underthesamechunkmask. Eachtokenbecomesvisibletothedecoderattheendofthechunkthatcon-
+tainsitslastalignedframeplusk frames,withk drawnuniformlyfrom{1, 2, 3}. Thedecoderemitsthewait
+5
+
+
+token at the end of every chunk except the last. Batches mix single utterances (0.425), utterances with
+full cross-attention (0.075), long sessions (0.30) and sessions restarted at random points (0.20). A KL
+term with weight 0.25 pulls the streaming decoder towards the same decoder with full cross-attention.
+The first stage used 215 GPU-hours on A100 GPUs.
+4 Inference server
+Weexport both models to ONNX and serve them with an open-source server built on ONNX Runtime [26],
+which runs on CPU or CUDA. For recorded audio, the server cuts each file at pauses into windows of at
+most30 sandcollectswindowsfromconcurrentrequestsintomicro-batches,andoneencodersession
+serves all three decoding setups. For live audio, each WebSocket session caches the stream’s encoder
+state, runs the encoder per chunk, and returns partial transcripts followed by a final one.
+Arequestcanalsosupplyalistofphrases,suchasnamesofpeopleandorganizations,tofavorduringde-
+coding. TheservercompilesthelistintoanAho-Corasickautomaton[1]overUTF-8bytes,whichneedsno
+word boundaries for Thai or Chinese. A hypothesis that follows a phrase gains a bonus for every matched
+character, withdrawn if the match fails before the phrase is complete. CTC applies the bonus in a prefix
+beam search, and the offline decoder adds it to its top-k candidates at each step. The streaming de-
+coder does not support word boosting yet.
+5 Experiments
+5.1 Setup
+We evaluate on public test sets only. For Thai we use the six groups of a public Thai ASR benchmark:
+FLEURS [8] (read speech), an Isan dialect set [41], TV talk shows, GigaSpeech 2 [47] (online video), and
+the LOTUSDIS [40] meeting corpus recorded with close and far microphones. The benchmark summa-
+rizesthegroupswithaweightedCER,withweights0.15,0.15,0.175,0.175,0.25and0.10inthatorder. For
+English we use seven sets of the Open ASR Leaderboard [38], and for Chinese the AISHELL-1 [4] test set,
+the WenetSpeech [51] test_net and test_meeting sets, and FLEURS.
+We report CER for Thai and Chinese and word error rate (WER) for English, after the Whisper English
+normalizer, traditional-to-simplified conversion with number normalization for Chinese, and the bench-
+mark’sThainormalizer. AllThaisystems,including13commercialservicesqueriedinOctoberandNovem-
+ber 2026, ran through the same pipeline, as did Chinda ASR Pro v2 and Qwen-Audio 3.1 ASR Flash on
+English and Chinese. The offline Qwen-Audio 3.1 ASR Flash service returns an error instead of text for
+some clips, mostly short ones (4.8% of LOTUSDIS clips and at most 1.7% of any other set), and we score
+them as empty output. Other baselines are from one published source per table. Our training data con-
+tains the train splits of FLEURS, the Isan set, GigaSpeech 2, LOTUSDIS, AISHELL-1, WenetSpeech, AMI,
+GigaSpeech, SPGISpeech and VoxPopuli, so results on these test sets are in-domain. The training data
+of commercial services are not disclosed.
+5.2 Offline results
+Table 3 compares Thai results. Performance (beam search) reaches 13.48% weighted CER, 0.48 points
+behind MAI-Transcribe-2 (13.00%) and ahead of the other eight offline commercial services. Flash
+(greedy CTC) reaches 15.23%, lower than all seven open offline models, of which Pathumma FastCon-
+former is the best at 16.61%. Performance improves on Normal (greedy decoding) in every group, from
+13.79% to 13.48% overall, a relative reduction of 2.2%. Performance has the lowest CER of all systems on
+the Isan set (4.79% against 7.97% for Pathumma FastConformer). On TV talk shows only Paxa STT lite is
+lower (4.57% against 4.67%). The Isan result benefits from the Isan train split. Meeting speech recorded
+3 to 10 m from the speaker remains the main source of error, at 43.14% CER for our best setup.
+6
+
+
+System
+Params
+Index
+FLEURS
+Isan
+TV
+GigaSpeech 2
+Close
+Far
+API
+MAI-Transcribe-2
+n/r
+13.00
+3.94
+13.12
+5.24
+8.60
+16.22
+39.69
+API
+Paxa STT lite (preview)
+n/r
+13.50
+4.12
+13.52
+4.57
+8.67
+16.97
+42.97
+API
+Chinda ASR Pro v2
+n/r
+15.34
+6.61
+12.22
+7.19
+8.96
+18.22
+51.38
+API
+Loma Sub
+n/r
+17.42
+5.54
+10.12
+5.03
+9.75
+23.22
+66.84
+API
+ElevenLabs Scribe v2
+n/r
+17.50
+5.37
+10.85
+4.70
+9.93
+23.22
+66.97
+API
+Soniox v6
+n/r
+17.95
+5.26
+9.93
+5.77
+10.85
+25.15
+64.71
+API
+Qwen-Audio 3.1 ASR Flash
+n/r
+19.53
+3.46
+17.98
+7.62
+9.93
+26.11
+67.12
+API
+Google Chirp 3
+n/r
+19.99
+12.20
+11.08
+5.53
+9.95
+24.68
+76.21
+API
+Gemini 3.5 Flash-Lite
+n/r
+22.68
+5.32
+19.80
+8.27
+14.24
+30.37
+73.80
+Open
+Pathumma FastConformer
+114M
+16.61
+6.13
+7.97
+7.73
+13.04
+21.97
+53.63
+Open
+Typhoon Qwen-ASR 1.7B
+1.7B
+19.32
+6.32
+20.48
+5.99
+11.41
+24.30
+61.85
+Open
+Typhoon Whisper turbo
+0.81B
+20.40
+7.90
+20.23
+6.38
+12.12
+25.19
+66.50
+Open
+Lomasub-open
+166M
+21.14
+8.66
+18.74
+5.50
+11.62
+25.72
+76.03
+Open
+Typhoon Whisper large-v3
+1.55B
+21.40
+7.43
+12.21
+5.72
+12.08
+27.56
+84.50
+Open
+Qwen3−ASR 1.7B
+1.7B
+22.86
+6.55
+27.44
+10.07
+11.96
+26.33
+73.20
+Open
+Thonburian Whisper large-v3
+1.55B
+25.29
+7.05
+27.49
+12.32
+16.30
+29.53
+77.22
+Ours
+Flash (CTC)
+337M
+15.23
+7.36
+5.69
+6.21
+10.83
+21.74
+48.49
+Ours
+Normal
+337M
+13.79
+6.66
+4.84
+4.77
+9.64
+20.52
+44.16
+Ours
+Performance
+337M
+13.48
+6.62
+4.79
+4.67
+9.51
+19.88
+43.14
+Table3. Thaitestsets,CER(%). Allsystemsraninonepipeline. Indexisthesix-groupweightedCER.n/r: notreported.
+System
+Params
+Avg
+LS clean
+LS other
+AMI
+Earnings-22
+GigaSpeech
+SPGI
+VoxPopuli
+Parakeet TDT 0.6B v2 [23]
+0.6B
+6.44
+1.69
+3.19
+11.16
+11.15
+9.74
+2.17
+5.95
+Canary 1B Flash [53]
+1.0B
+6.81
+1.48
+2.87
+13.11
+12.77
+9.85
+1.95
+5.63
+Whisper large-v3 [29]
+1.55B
+7.95
+2.01
+3.91
+15.95
+11.29
+10.02
+2.94
+9.54
+Whisper large-v3 turbo [29]
+0.81B
+8.44
+2.10
+4.24
+16.13
+11.63
+10.14
+2.97
+11.87
+Chinda ASR Pro v2 (API)
+n/r
+8.03
+1.78
+3.42
+19.38
+11.21
+9.94
+2.98
+7.52
+Qwen-Audio 3.1 ASR Flash (API)
+n/r
+5.65
+1.14
+2.25
+9.11
+10.40
+8.36
+1.69
+6.63
+Ours, Flash (CTC)
+0.34B
+9.36
+4.70
+9.04
+11.15
+14.96
+11.40
+4.97
+9.27
+Ours, Normal
+0.34B
+7.53
+3.42
+7.11
+10.24
+12.02
+10.44
+2.44
+7.06
+Ours, Performance
+0.34B
+7.47
+3.34
+6.87
+10.21
+12.07
+10.45
+2.42
+6.95
+Table 4. English test sets, WER (%). Baselines are from the archived Open ASR Leaderboard [38] (December 2025),
+exceptChindaASRProv2andQwen-Audio3.1ASRFlash,whichweraninourpipeline. Avgisthemeanovertheseven
+sets shown, LS is LibriSpeech and SPGI is SPGISpeech. TED-LIUM is excluded because its references are no longer
+distributed. n/r: not reported.
+On the archived Open ASR Leaderboard (Table 4), Normal reaches an average WER of 7.53%, lower than
+Whisper large-v3 (7.95%) with less than a quarter of its parameters, and behind Parakeet (6.44%), Canary
+(6.81%) and the commercial Qwen-Audio 3.1 ASR Flash (5.65%). It does well on conversational and meet-
+ing speech, with 10.24% on AMI against 15.95% for Whisper large-v3. It is weaker on read speech, with
+3.42% on LibriSpeech test-clean and 7.11% on test-other against 1.69% and 3.19% for Parakeet. Flash is
+1.83 points worse than Normal on average (9.36% against 7.53%), with the largest gaps on Earnings-22
+(14.96% against 12.02%) and SPGISpeech (4.97% against 2.44%).
+On Chinese (Table 5), Normal reaches 4.90% CER on AISHELL-1 and 11.33% on WenetSpeech test_net,
+behindQwen-Audio3.1ASRFlash(1.34%and4.05%),Paraformer[10](1.95%and6.74%)andSenseVoice
+[2](2.96%and7.84%). OnWenetSpeechtest_meetingitreaches7.10%(6.83%withbeamsearch),com-
+parable to Paraformer and SenseVoice but behind Qwen-Audio 3.1 ASR Flash (2.59%). Chinese made up
+16% of the training mix, the smallest share of the three languages.
+7
+
+
+0
+10
+20
+30
+40
+Weighted CER (%)
+Nemotron 3.5 ASR Streaming 0.6B
+ElevenLabs Scribe v2 Realtime
+Typhoon Nemotron 0.6B
+ElevenLabs Scribe v3 Live
+Typhoon ASR Realtime
+Qwen-Audio 3.1 ASR Flash
+OpenThai2.0 ASR Streaming
+Ours, Flash (CTC), 0 ms
+Soniox v6
+Ours, Flash (CTC), 320 ms
+Ours, Flash (CTC), 1,040 ms
+Ours, Normal (decoder), 320 ms
+78.21
+34.04
+26.71
+26.42
+23.74
+23.69
+23.38
+20.50
+17.16
+16.26
+15.21
+14.74
+Thai
+0
+5
+10
+15
+Average WER (%), 7 sets
+Ours, Flash (CTC), 0 ms
+Ours, Flash (CTC), 320 ms
+Ours, Flash (CTC), 1,040 ms
+Ours, Normal (decoder), 320 ms
+Nemotron Speech Streaming EN, 0.16 s
+Nemotron Speech Streaming EN, 1.12 s
+Kyutai STT 2.6B EN, 2.5 s
+Qwen-Audio 3.1 ASR Flash
+13.22
+10.96
+10.14
+9.12
+8.23
+7.42
+6.83
+6.11
+English
+0
+5
+10
+15
+Average CER (%), 3 sets
+Ours, Flash (CTC), 0 ms
+WeNet U2++ one-pass, 0.64 s
+Ours, Flash (CTC), 320 ms
+Ours, Normal (decoder), 320 ms
+Ours, Flash (CTC), 1,040 ms
+Paraformer-large-online
+Qwen-Audio 3.1 ASR Flash
+12.75
+11.11
+9.73
+9.19
+8.90
+7.25
+3.09
+Chinese
+Ours
+Commercial API
+Open model
+Figure 4. Streaming results. Thai weighted CER, English average WER and Chinese average CER (%) of our stream-
+ing setups and other streaming systems (lower is better). All Thai systems ran in one pipeline, the commercial ser-
+vices as live streams and the other open models on whole clips. ElevenLabs Scribe was asked to finalize once per
+clip. Nemotron 3.5 ASR Streaming 0.6B [24] is not tuned for Thai, and its bar is cut. English and Chinese baselines are
+published results, except Qwen-Audio 3.1 ASR Flash, which we ran as live streams. Averages cover the sets of Fig-
+ure 1.
+5.3 Streaming results
+Table6comparesthestreamingmodelwiththeofflinemodel,andFigure4comparesitwithotherstream-
+ing systems. With greedy CTC, the streaming model at 1,040 ms look-ahead matches the offline model
+on Thai (15.21% against 15.23% weighted CER), and shorterlook-ahead raises the CER. The streamingde-
+coder reaches 14.74% at 320 ms in a live session, 0.95 points above offline greedy decoding. Our 320
+and 1,040 ms setups are lower than every other streaming system on Thai, including Soniox v6 (17.16%)
+and OpenThai2.0 ASR Streaming [13] (23.38%), also trained on LOTUSDIS.
+Streaming hurts English and Chinese more than Thai. At 1,040 ms, greedy CTC is 0.78 WER points be-
+hindofflineCTConEnglish(10.14%against9.36%)and1.03CERpointsbehindonChinese(9.64%against
+System
+Params
+AS-1
+WS net
+WS mtg
+FLEURS
+Paraformer-zh [10]
+0.22B
+1.95
+6.74
+6.97
+SenseVoice-S [2]
+0.23B
+2.96
+7.84
+7.44
+Whisper large-v3 [29]
+1.55B
+5.14
+10.48
+18.87
+Chinda ASR Pro v2 (API)
+n/r
+5.08
+8.63
+14.17
+8.45
+Qwen-Audio 3.1 ASR Flash (API)
+n/r
+1.34
+4.05
+2.59
+4.80
+Ours, Flash (CTC)
+0.34B
+4.91
+11.39
+7.48
+10.64
+Ours, Normal
+0.34B
+4.90
+11.33
+7.10
+10.31
+Ours, Performance
+0.34B
+4.62
+10.61
+6.83
+10.01
+Table 5. Chinese test sets, CER (%). AS-1 is AISHELL-
+1 and WS is WenetSpeech. Published baselines are
+from the SenseVoice report [2], which does not re-
+port FLEURS. Chinda ASR Pro v2 and Qwen-Audio 3.1
+ASR Flash were run in our pipeline. n/r: not reported.
+Model
+Decoding
+LA (ms)
+th
+en
+zh
+Offline
+Flash (CTC)
+full
+15.23
+9.36
+8.61
+Offline
+Normal (decoder)
+full
+13.79
+7.53
+8.41
+Streaming
+Flash (CTC)
+1,040
+15.21
+10.14
+9.64
+Streaming
+Flash (CTC)
+320
+16.26
+10.96
+10.38
+Streaming
+Flash (CTC)
+0
+20.50
+13.22
+13.44
+Streaming
+Normal (streaming decoder)
+320
+14.74
+9.12
+9.90
+Table 6. Offline and streaming error rates with greedy de-
+coding. LA: look-ahead. Thai is the weighted CER (%), En-
+glish the average WER (%) over the seven sets of Table 4,
+and Chinese the average CER (%) over the four sets of Ta-
+ble 5. The streaming decoder runs as in a live session.
+8
+
+
+8.61%). Thestreamingdecoderis1.59and1.49pointsbehindofflinegreedydecoding(9.12%and9.90%).
+Qwen-Audio 3.1 ASR Flash is more accurate on both languages, as are Kyutai STT [50] and Nemotron
+Speech Streaming [25] on English and Paraformer-large-online [10] on Chinese. WeNet U2++ [52] trails
+our 320 and 1,040 ms setups. Published baselines use their own text normalization.
+5.4 Inference cost
+Table 7 gives the accuracy and cost of each decoding setup. All run the full encoder and differ only in
+decoding. Weload-testedthereleasedfp32serverwithallsetupsloaded,followingtheprocedurepub-
+lished with the server, on one NVIDIA V100 32 GB GPU and on 8 cores of an Intel Xeon Gold 5318Y. Re-
+quests were timed end to end, and error rates at the highest load stayed within 0.08 points of one client.
+On the V100, Flash reaches 2.6 times the saturated throughput of Performance (637 against 241 times
+real time) at a Thai CER 1.75 points higher. Normal recovers 1.44 of those points at 358 times real time or
+more. Beam search lowers the CER by a further 0.31 points at the cost of at least 32% of that throughput.
+On CPU, one client keeps most of the 8 cores busy.
+The cost of live audio depends on the encoder look-ahead. A word appears only after its chunk (80, 400
+or 1,120 ms) has been processed, and the streaming decoder can wait longer. We streamed 2−minute
+Thai sessions in real time, doubling the number of streams until the 95th-percentile lag exceeded the
+chunk length or the median lag grew over the session. Flash served 32 streams at 1,040 ms and 16 at
+320 ms on both the V100 and CPU. The streaming decoder (320 ms) served 16 on the V100 and 8 on CPU,
+with the second CPU socket busy. The true capacity lies between these counts and twice them. At these
+counts, themedianper-stream95th-percentilelagwasatmost0.040 sontheV100and0.134 sonCPU,
+and the median final transcript arrived within 0.08 s (V100) and 0.17 s (CPU) of the end of the audio.
+5.5 Repetition before and after FTPO
+Table 8 compares greedy decoding of the pre-trained model with the released model, which adds the
+FTPO fine-tune of Section 3.2. We count three kinds of failure over the 38,493 Thai test utterances.
+• Capped. The output reaches the decoder’s token limit, which we detect as 440 or more tokens when
+the output is re-tokenized.
+• Runaway. The output is longer than twice its reference plus 10 characters.
+• Loop. Theoutputiscapped,oritrepeatsaunitof4to60charactersthreeormoretimesinarowwhere
+no reference does. Every capped output is therefore also a loop.
+FTPO lowers the Thai weighted CER from 15.66% to 13.79%. Almost all of the gain is on meeting speech,
+where loops were most frequent. Far-field CER falls from 55.07% to 44.16% and close-mic CER from
+23.45% to 20.52%. Before the fine-tune, the two meeting groups held 37 of the 40 capped outputs, 41
+of the 50 runaways and 118 of the 134 loops. After it, they hold 2, 4 and 47.
+Thai
+One V100 GPU
+8 CPU cores
+Setup
+CER
+xRT, 1 client
+p50 (s)
+xRT, saturated
+p95 (s)
+xRT, 1 client
+xRT, saturated
+Flash (CTC)
+15.23
+212
+0.04
+637
+1.96
+61
+64
+Normal (greedy decoding)
+13.79
+79
+0.12
+≥358
+3.61
+28
+35
+Performance (beam search)
+13.48
+73
+0.13
+241
+5.16
+23
+27
+Table 7. Accuracy and cost of the decoding setups. Thai CER (%) is from Table 3, and speed is measured on 200
+development clips (mean 9.45 s). xRT is seconds of audio per second of wall time, with one client and at saturation
+(128 clients on the V100, and 2, 16 and 8 on CPU for the three setups). The V100 p50 is the median latency with one
+client and p95 the 95th-percentile latency with 128. Normal did not saturate on the V100, so 358 is a lower bound.
+9
+
+
+CER (%)
+Capped
+Runaway
+Loop
+Group
+Utterances
+Pre
+Post
+Pre
+Post
+Pre
+Post
+Pre
+Post
+Non-meeting
+10,913
+6.60
+6.53
+3
+1
+9
+8
+16
+13
+Near-field mic
+16,548
+23.45
+20.52
+12
+2
+13
+2
+44
+28
+Far-field mic
+11,032
+55.07
+44.16
+25
+0
+28
+2
+74
+19
+All
+38,493
+15.66
+13.79
+40
+3
+50
+12
+134
+60
+Table 8. Thai test results of greedy decoding before (Pre) and after (Post) the FTPO fine-tune, per group. Non-
+meeting covers FLEURS, the Isan set, TV talk shows and GigaSpeech 2, and its CER is weighted as in the index. Near-
+fieldandfar-fieldmicareLOTUSDISmeetingsonclosemicrophonesandonmicrophones3to10 maway. TheAllrow
+gives the weighted CER and the total counts. Capped, Runaway and Loop count the failures defined in Section 5.5.
+The pre-trained model was decoded in fp16 and the released model in fp32. On development data, the two preci-
+sions agree within 0.05 CER.
+On the other test sets the counts barely move (3 to 1 capped, 9 to 8 runaways and 16 to 13 loops), and
+their weighted CER changes from 6.60% to 6.53%. Within them, Isan rises by 0.26 points. A control fine-
+tune with the same steps and data but without the FTPO loss shows the same rise on held-out Isan data,
+so we attribute it to the extra training rather than to FTPO. Greedy CTC is unchanged (15.23%) because
+the encoder and the CTC head are frozen. On far-field speech, greedy decoding goes from worse than
+greedy CTC (48.49%) to better.
+6 Related work
+Large multilingual recognizers trained on weakly or pseudo-labeled data, such as Whisper [29], Canary
+and Parakeet [31] and Qwen3−ASR [33], set the accuracy standard for English and Chinese. FireRedASR
+[46] is a large recognizer for Chinese trained mostly on human-transcribed Mandarin. Most use an atten-
+tionorlanguage-modeldecoder, withflagshipcheckpointsfrom0.6Btoover8Bparameters,whileSen-
+seVoice [2] and Paraformer [10] reach high Chinese accuracy non-autoregressively. Our model is smaller
+than most and keeps a CTC head next to the decoder, so the cheapest setup needs no autoregression.
+Open Thai recognizers are mostly fine-tuned versions of Whisper, such as Thonburian Whisper [3], the Ty-
+phoon Whisper models [42] and the distilled Lomasub-open [16], together with FastConformer models
+from Pathumma [37] and Typhoon [34, 35]. Our model covers all three languages in one checkpoint, with
+offline and streaming variants.
+Cache-aware streaming FastConformer [22] restricts attention to chunks with cached left context and
+trainsonemodelforseverallook-aheads. Ourstreamingencoderfollowsthisdesign. Contextualbiasing
+by shallow fusion with a prefix tree or automaton is common for CTC and transducer models [14, 18], and
+our server applies one byte-level automaton to CTC and to the offline decoder.
+7 Conclusion
+We presented VISAI OpenSpeech, a 337M-parameter FastConformer model with a CTC head and an at-
+tention decoder for Thai, English and Chinese, and its streaming variant. With beam search it reaches
+13.48% weighted CER on a six-group Thai benchmark, behind one ofthe commercial services and ahead
+ofeveryopenmodelweevaluated. FromthesamecheckpointononeV100GPUunderload,greedyCTC
+runs at 637 times real time, while beam search runs at 241 times and lowers Thai CER by 1.75 points. The
+streaming variant matches offline CTC at 1,040 ms look-ahead.
+10
+
+
+Limitations
+The current models and evaluation have the following limitations.
+• Repetition. Theattentiondecodercanstillrepeatitselfondifficultaudio. AfterFTPO,60ofthe38,493
+Thaitestoutputsundergreedydecodingcontainaloop,including3thatreachthetokenlimit(Table8).
+We have not measured loops for beam search, the streaming decoder, English or Chinese. Greedy
+CTCcannotloop, soFlashisthe safersetupfornoisyorlongrecordings. Ondevelopmentdata, asec-
+ond round of FTPO on 577 newly mined pairs lowers loops on 5,236 far-field utterances from 9 to 6
+after1,000stepsbutraisestheweightedThaiCERfrom16.97%to17.35%. Acontrolfine-tunewithout
+FTPO reaches 18.07% with 38 far-field loops, so extra training hurts CER and FTPO only partly offsets
+the rise.
+• Far-field speech. Thaimeetingspeechrecorded3to10 mfromthespeakerremainsthehardestcon-
+dition, with a CER between 43.14% and 48.49% across the three setups (Table 3).
+• Word boosting. We have not measured how much word boosting improves the recognition of names
+and rare phrases, how often it inserts a boosted phrase that was not spoken, or its speed overhead.
+The streaming decoder does not support it yet.
+• Inference cost. We measured cost only for our fp32 server on one V100 GPU and 8 CPU cores, on
+developmentclipsratherthanthetestsets,onedecodingsetupatatimeandwiththelanguagegiven.
+Wehavenotmeasuredfp16engines,streamingat0 mslook-ahead,orthespeedofothermodelsand
+services.
+• Prompt options. Our test scores are computed on normalized text, so they do not evaluate written or
+spokenformsofnumbers,datesandunits(ITN)orpunctuationandcase(PNC).Wehavenotmeasured
+ITN, PNC or segment timestamp accuracy, nor decoder test accuracy when the language tag is left
+out.
+• Shortclipsandnumbers. Onclipsshorterthanabout2 s,greedyCTCcanreturnemptytextorcharac-
+ters of another language. Thai numbers read one digit at a time, such as a year read as “five four”, can
+come out as a spoken cardinal (“fifty-four”), because the training transcripts spell out every Thai inte-
+ger as a cardinal. As a result, the ITN flag does not always behave as expected for numbers. We intend
+to fix both in the next release.
+Acknowledgements
+We thank the Vidyasirimedhi Institute of Science and Technology (VISTEC) for sponsoring the compute
+used in this work.
+References
+[1] Alfred V. Aho and Margaret J. Corasick.
+Efficient string matching: an aid to bibliographic search.
+Commu-
+nications of the ACM, 18(6):333–340, June 1975.
+ISSN 1557−7317.
+doi: 10.1145/360825.360855.
+URL http:
+//dx.doi.org/10.1145/360825.360855.
+[2] Keyu An, Qian Chen, Chong Deng, Zhihao Du, Changfeng Gao, Zhifu Gao, Yue Gu, Ting He, Hangrui Hu, Kai Hu,
+Shengpeng Ji, Yabin Li, Zerui Li, Heng Lu, Haoneng Luo, Xiang Lv, Bin Ma, Ziyang Ma, Chongjia Ni, Changhe Song,
+Jiaqi Shi, Xian Shi, Hao Wang, Wen Wang, Yuxuan Wang, Zhangyu Xiao, Zhijie Yan, Yexin Yang, Bin Zhang, Qinglin
+Zhang,ShiliangZhang,NanZhao,andSiqiZheng. Funaudiollm: Voiceunderstandingandgenerationfoundation
+models for natural interaction between humans and llms, 2024. URL https://arxiv.org/abs/2407.04051.
+[3] Zaw Htet Aung, Thanachot Thavornmongkol, Atirut Boribalburephan, Vittavas Tangsriworakan, Knot Pipatsri-
+sawat,andTitipatAchakulvisut. Thonburianwhisper: Robustfine-tunedanddistilledwhisperforThai. InMourad
+AbbasandAbedAlhakimFreihat,editors,Proceedingsofthe7thInternationalConferenceonNaturalLanguage
+and Speech Processing (ICNLSP 2024), pages 149–156, Trento, October 2024. Association for Computational
+Linguistics. URL https://aclanthology.org/2024.icnlsp-1.17/.
+11
+
+
+[4] Hui Bu, Jiayu Du, Xingyu Na, Bengu Wu, and Hao Zheng. Aishell-1: An open-source mandarin speech corpus and
+a speech recognition baseline. In 2017 20th Conference of the Oriental Chapter of the International Coordi-
+natingCommitteeonSpeechDatabasesandSpeechI/OSystemsandAssessment(O-COCOSDA),pages1–5.
+IEEE, November 2017. doi: 10.1109/icsda.2017.8384449. URL http://dx.doi.org/10.1109/icsda.2017.8384449.
+[5] Jean Carletta, Simone Ashby, Sebastien Bourban, Mike Flynn, Mael Guillemot, Thomas Hain, Jaroslav Kadlec,
+Vasilis Karaiskos, Wessel Kraaij, Melissa Kronenthal, Guillaume Lathoud, Mike Lincoln, Agnes Lisowska, Iain Mc-
+Cowan, Wilfried Post, Dennis Reidsma, and Pierre Wellner. The ami meeting corpus: A pre-announcement. In
+Steve Renals and Samy Bengio, editors, Machine Learning for Multimodal Interaction, pages 28–39, Berlin, Hei-
+delberg, 2006. Springer Berlin Heidelberg. ISBN 978−3−540−32550−5.
+[6] WilliamChan,NavdeepJaitly,QuocV.Le,andOriolVinyals. Listen,attendandspell,2015. URLhttps://arxiv.org/
+abs/1508.01211.
+[7] Guoguo Chen, Shuzhou Chai, Guan-Bo Wang, Jiayu Du, Wei-Qiang Zhang, Chao Weng, Dan Su, Daniel Povey,
+Jan Trmal, Junbo Zhang, Mingjie Jin, Sanjeev Khudanpur, Shinji Watanabe, Shuaijiang Zhao, Wei Zou, Xiangang Li,
+Xuchen Yao, Yongqing Wang, Zhao You, and Zhiyong Yan. GigaSpeech: An Evolving, Multi-Domain ASR Cor-
+pus with 10,000 Hours of Transcribed Audio. In Interspeech 2021, pages 3670–3674, 2021. doi: 10.21437/
+Interspeech.2021-1965.
+[8] Alexis Conneau, Min Ma, Simran Khanuja, Yu Zhang, Vera Axelrod, Siddharth Dalmia, Jason Riesa, Clara Rivera,
+and Ankur Bapna. FLEURS: Few-shot learning evaluation of universal representations of speech. In 2022 IEEE
+Spoken Language Technology Workshop (SLT), pages 798–805. IEEE, January 2023. doi: 10.1109/slt54892.
+2023.10023141. URL http://dx.doi.org/10.1109/slt54892.2023.10023141.
+[9] Daniel Galvez, Greg Diamos, Juan Ciro, Juan Felipe Cerón, Keith Achorn, Anjali Gopi, David Kanter, Maximilian
+Lam, Mark Mazumder, and Vijay Janapa Reddi.
+The people’s speech: A large-scale diverse english speech
+recognition dataset for commercial usage, 2021. URL https://arxiv.org/abs/2111.09344.
+[10] Zhifu Gao, ShiLiang Zhang, Ian McLoughlin, and Zhijie Yan. Paraformer: Fast and Accurate Parallel Transformer
+for Non-autoregressive End-to-End Speech Recognition. In Interspeech 2022, pages 2063–2067, 2022. doi:
+10.21437/Interspeech.2022-9996.
+[11] Alex Graves, Santiago Fernández, Faustino Gomez, and Jürgen Schmidhuber. Connectionist temporal classi-
+fication: labelling unsegmented sequence data with recurrent neural networks. In Proceedings of the 23rd
+international conference on Machine learning - ICML ’06, ICML ’06, pages 369–376. ACM Press, 2006. doi:
+10.1145/1143844.1143891. URL http://dx.doi.org/10.1145/1143844.1143891.
+[12] AnmolGulati,JamesQin,Chung-ChengChiu,NikiParmar,YuZhang,JiahuiYu,WeiHan,ShiboWang,Zhengdong
+Zhang, Yonghui Wu, and Ruoming Pang. Conformer: Convolution-augmented Transformer for Speech Recog-
+nition. In Interspeech 2020, pages 5036–5040, 2020. doi: 10.21437/Interspeech.2020-3015.
+[13] iApp Technology. OpenThai2.0−ASR-Streaming. Hugging Face model card, 2026. URL https://huggingface.
+co/iapp/OpenThai2.0-ASR-Streaming.
+[14] Namkyu Jung, Geonmin Kim, and Joon Son Chung. Spell my name: Keyword boosted speech recognition. In
+ICASSP 2022 - 2022 IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP),
+pages 6642–6646. IEEE, May 2022. doi: 10.1109/icassp43922.2022.9747714. URL http://dx.doi.org/10.1109/
+icassp43922.2022.9747714.
+[15] Wei Kang, Xiaoyu Yang, Zengwei Yao, Fangjun Kuang, Yifan Yang, Liyong Guo, Long Lin, and Daniel Povey. Libri-
+heavy: A 50,000 hours ASR corpus with punctuation casing and context. In ICASSP 2024 - 2024 IEEE Interna-
+tionalConferenceonAcoustics,SpeechandSignalProcessing(ICASSP),pages10991–10995.IEEE,April2024.
+doi: 10.1109/icassp48485.2024.10447120. URL http://dx.doi.org/10.1109/icassp48485.2024.10447120.
+[16] Nawawit Kessaraphong.
+Lomasub-open: Fast and accurate Thai speech recognition for lightweight de-
+ployment. https://lomasub.ai/open/lomasub-open.pdf, 2026. Model at https://huggingface.co/lomasub/
+lomasub-open. Accessed 2026−11−30.
+[17] Taku Kudo and John Richardson. SentencePiece: A simple and language independent subword tokenizer and
+detokenizer for neural text processing. In Eduardo Blanco and Wei Lu, editors, Proceedings of the 2018 Con-
+ference on Empirical Methods in Natural Language Processing: System Demonstrations, pages 66–71, Brus-
+sels, Belgium, November 2018. Association for Computational Linguistics. doi: 10.18653/v1/D18-2012. URL
+https://aclanthology.org/D18-2012/.
+12
+
+
+[18] Duc Le, Mahaveer Jain, Gil Keren, Suyoun Kim, Yangyang Shi, Jay Mahadeokar, Julian Chan, Yuan Shangguan,
+Christian Fuegen, Ozlem Kalinli, Yatharth Saraf, and Michael L. Seltzer. Contextualized Streaming End-to-End
+Speech Recognition with Trie-Based Deep Biasing and Shallow Fusion. In Interspeech 2021, pages 1772–1776,
+2021. doi: 10.21437/Interspeech.2021-1566.
+[19] Xinjian Li, Shinnosuke Takamichi, Takaaki Saeki, William Chen, Sayaka Shiota, and Shinji Watanabe.
+YODAS:
+Youtube-oriented dataset for audio and speech.
+In 2023 IEEE Automatic Speech Recognition and Under-
+standing Workshop (ASRU), pages 1–8. IEEE, December 2023. doi: 10.1109/asru57964.2023.10389689. URL
+http://dx.doi.org/10.1109/ASRU57964.2023.10389689.
+[20] Liquid AI. Reducing doom loops with final token preference optimization. Liquid AI Blog, 2026. URL https:
+//www.liquid.ai/blog/antidoom.
+[21] Ilya Loshchilov and Frank Hutter. Decoupled weight decay regularization, 2019. URL https://arxiv.org/abs/1711.
+05101.
+[22] Vahid Noroozi, Somshubra Majumdar, Ankur Kumar, Jagadeesh Balam, and Boris Ginsburg. Stateful conformer
+with cache-based inference for streaming automatic speech recognition, 2024. URL https://arxiv.org/abs/
+2312.17279.
+[23] NVIDIA. parakeet-tdt-0.6b-v2. https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2, 2025. Hugging Face
+model card. Accessed 2026−11−27.
+[24] NVIDIA. Nemotron 3.5 ASR streaming 0.6B. Hugging Face model card, 2026. URL https://huggingface.co/
+nvidia/nemotron-3.5-asr-streaming-0.6b.
+[25] NVIDIA. Nemotron speech streaming EN 0.6B. Hugging Face model card, 2026. URL https://huggingface.co/
+nvidia/nemotron-speech-streaming-en-0.6b.
+[26] ONNX Runtime developers. Onnx runtime. https://onnxruntime.ai/, 2021. Version: 1.21.1.
+[27] Patrick K. O’Neill, Vitaly Lavrukhin, Somshubra Majumdar, Vahid Noroozi, Yuekai Zhang, Oleksii Kuchaiev, Ja-
+gadeeshBalam, YuliyaDovzhenko, KeenanFreyberg,MichaelD.Shulman, BorisGinsburg, ShinjiWatanabe, and
+Georg Kucsko.
+SPGISpeech: 5,000 Hours of Transcribed Financial Audio for Fully Formatted End-to-End
+Speech Recognition. In Interspeech 2021, pages 1434–1438, 2021. doi: 10.21437/Interspeech.2021-1860.
+[28] Daniel S. Park, William Chan, Yu Zhang, Chung-Cheng Chiu, Barret Zoph, Ekin D. Cubuk, and Quoc V. Le.
+SpecAugment: A Simple Data Augmentation Method for Automatic Speech Recognition. In Interspeech 2019,
+pages 2613–2617, 2019. doi: 10.21437/Interspeech.2019-2680.
+[29] Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine Mcleavey, and Ilya Sutskever. Robust speech
+recognition via large-scale weak supervision. In Andreas Krause, Emma Brunskill, Kyunghyun Cho, Barbara En-
+gelhardt, Sivan Sabato, and Jonathan Scarlett, editors, Proceedings of the 40th International Conference on
+Machine Learning, volume 202 of Proceedings of Machine Learning Research, pages 28492–28518. PMLR, 23–
+29 Jul 2023. URL https://proceedings.mlr.press/v202/radford23a.html.
+[30] Dima Rekesh, Nithin Rao Koluguri, Samuel Kriman, Somshubra Majumdar, Vahid Noroozi, He Huang, Oleksii
+Hrinchuk, Krishna Puvvada, Ankur Kumar, Jagadeesh Balam, and Boris Ginsburg. Fast conformer with linearly
+scalable attention for efficient speech recognition. In 2023 IEEE Automatic Speech Recognition and Under-
+standing Workshop (ASRU), pages 1–8. IEEE, December 2023. doi: 10.1109/asru57964.2023.10389701. URL
+http://dx.doi.org/10.1109/asru57964.2023.10389701.
+[31] MonicaSekoyan,NithinRaoKoluguri,NuneTadevosyan,PiotrZelasko,TravisBartley,NikolayKarpov,Jagadeesh
+Balam,andBorisGinsburg. Canary-1b-v2&parakeet-tdt-0.6b-v3: Efficientandhigh-performancemodelsfor
+multilingual asr and ast, 2025. URL https://arxiv.org/abs/2509.14128.
+[32] Noam Shazeer. Glu variants improve transformer, 2020. URL https://arxiv.org/abs/2002.05202.
+[33] Xian Shi, Xiong Wang, Zhifang Guo, Yongqi Wang, Pei Zhang, Xinyu Zhang, Zishan Guo, Hongkun Hao, Yu Xi,
+Baosong Yang, Jin Xu, Jingren Zhou, and Junyang Lin. Qwen3−asr technical report, 2026. URL https://arxiv.org/
+abs/2601.21337.
+[34] Warit Sirichotedumrong, Adisai Na-Thalang, Potsawee Manakul, Pittawat Taveekitworachai, Sittipong Sripais-
+arnmongkol, and Kunat Pipatanakul.
+Typhoon asr real-time: Fastconformer-transducer for thai automatic
+speech recognition, 2026. URL https://arxiv.org/abs/2601.13044.
+[35] Warit Sirichotedumrong, Tanawin Samutsin, Shah Faisal Wani, Sittipong Sripaisarnmongkol, and Kunat Pi-
+patanakul. Typhoonasrstreaming: Steerablelow-latencythaispeechrecognitionwithreal-timeshallowfusion,
+13
+
+
+2026. URL https://arxiv.org/abs/2609.14991.
+[36] David Snyder, Guoguo Chen, and Daniel Povey. Musan: A music, speech, and noise corpus, 2015. URL https:
+//arxiv.org/abs/1510.08484.
+[37] Wayupuk Sommuang,
+Siwakorn Kaewwichai,
+Sakson Bunta,
+and Pattara Tipaksorn.
+Pathumma
+STT
+Fastconformer
+RNNT
+Large
+(TH),
+2026.
+URL
+https://huggingface.co/nectec/
+Pathumma-stt-th-fastconformer-rnnt-large.
+[38] VaibhavSrivastav,StevenZheng,EricBezzam,EustacheLeBihan,NithinRaoKoluguri,PiotrŻelasko,Somshubra
+Majumdar, Adel Moumen, and Sanchit Gandhi. Open asr leaderboard: Towards reproducible and transparent
+multilingual and long-form speech recognition evaluation, 2026. URL https://arxiv.org/abs/2510.06961.
+[39] Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen Bo, and Yunfeng Liu. Roformer: Enhanced transformer
+withrotarypositionembedding. Neurocomputing, 568:127063, February2024. ISSN0925−2312. doi: 10.1016/
+j.neucom.2023.127063. URL http://dx.doi.org/10.1016/j.neucom.2023.127063.
+[40] Pattara Tipaksorn, Sumonmas Thatphithakkul, Vataya Chunwijitra, and Kwanchiva Thangthai. Lotusdis: A thai
+far-field meeting corpus for robust conversational asr, 2025. URL https://arxiv.org/abs/2509.18722.
+[41] Typhoon Team, SCB 10X.
+Thai dialect isan speech corpus.
+https://huggingface.co/datasets/typhoon-ai/
+thai-dialect-isan-dataset, 2025. Accessed 2026−11−27.
+[42] Typhoon Team, SCB 10X. Typhoon whisper (typhoon-whisper-large-v3 and typhoon-whisper-turbo). https://
+huggingface.co/typhoon-ai/typhoon-whisper-large-v3,2026. HuggingFacemodelcards.Accessed2026−
+11−27.
+[43] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz Kaiser,
+and Illia Polosukhin.
+Attention is all you need.
+In I. Guyon, U. Von Luxburg, S. Bengio, H. Wallach, R. Fer-
+gus, S. Vishwanathan, and R. Garnett, editors, Advances in Neural Information Processing Systems, vol-
+ume 30. Curran Associates, Inc., 2017.
+URL https://proceedings.neurips.cc/paper_files/paper/2017/file/
+3f5ee243547dee91fbd053c1c4a845aa-Paper.pdf.
+[44] Changhan Wang, Morgane Riviere, Ann Lee, Anne Wu, Chaitanya Talnikar, Daniel Haziza, Mary Williamson, Juan
+Pino, and Emmanuel Dupoux. VoxPopuli: A large-scale multilingual speech corpus for representation learning,
+semi-supervised learning and interpretation. In Chengqing Zong, Fei Xia, Wenjie Li, and Roberto Navigli, edi-
+tors, Proceedings of the 59th Annual Meeting of the Association for Computational Linguistics and the 11th In-
+ternational Joint Conference on Natural Language Processing (Volume 1: Long Papers), pages 993–1003, On-
+line, August 2021. Association for Computational Linguistics. doi: 10.18653/v1/2021.acl-long.80. URL https:
+//aclanthology.org/2021.acl-long.80/.
+[45] Shinji Watanabe, Takaaki Hori, Suyoun Kim, John R. Hershey, and TomokiHayashi. Hybrid ctc/attention architec-
+ture for end-to-end speech recognition. IEEE Journal of Selected Topics in Signal Processing, 11(8):1240–1253,
+December 2017. ISSN 1941−0484. doi: 10.1109/jstsp.2017.2763455. URL http://dx.doi.org/10.1109/JSTSP.
+2017.2763455.
+[46] Kai-Tuo Xu, Feng-Long Xie, Xu Tang, and Yao Hu. Fireredasr: Open-source industrial-grade mandarin speech
+recognition models from encoder-decoder to llm integration, 2025. URL https://arxiv.org/abs/2501.14350.
+[47] Yifan Yang, Zheshu Song, Jianheng Zhuo, Mingyu Cui, Jinpeng Li, Bo Yang, Yexing Du, Ziyang Ma, Xunying Liu,
+Ziyuan Wang, Ke Li, Shuai Fan, Kai Yu, Wei-Qiang Zhang, Guoguo Chen, and Xie Chen. GigaSpeech 2: An evolv-
+ing, large-scale and multi-domain ASR corpus for low-resource languages with automated crawling, transcrip-
+tion and refinement. In Wanxiang Che, Joyce Nabende, Ekaterina Shutova, and Mohammad Taher Pilehvar, edi-
+tors, Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long
+Papers), pages 2673–2686, Vienna, Austria, July 2025. Association for Computational Linguistics. ISBN 979−8−
+89176−251−0. doi: 10.18653/v1/2025.acl-long.135. URL https://aclanthology.org/2025.acl-long.135/.
+[48] Zengwei Yao, Wei Kang, Xiaoyu Yang, Fangjun Kuang, Liyong Guo, Han Zhu, Zengrui Jin, Zhaoqing Li, Long Lin,
+andDanielPovey. Cr-ctc: Consistencyregularizationonctcforimprovedspeechrecognition,2025. URLhttps:
+//arxiv.org/abs/2410.05101.
+[49] Fan Yu, Shiliang Zhang, Yihui Fu, Lei Xie, Siqi Zheng, Zhihao Du, Weilong Huang, Pengcheng Guo, Zhijie Yan, Bin
+Ma, Xin Xu, and Hui Bu. M2MeT: The ICASSP 2022 multi-channel multi-party meeting transcription challenge.
+In ICASSP 2022 - 2022 IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP),
+pages 6167–6171. IEEE, May 2022. doi: 10.1109/icassp43922.2022.9746465. URL http://dx.doi.org/10.1109/
+icassp43922.2022.9746465.
+14
+
+
+[50] Neil Zeghidour, Eugene Kharitonov, Manu Orsini, Václav Volhejn, Gabriel de Marmiesse, Edouard Grave, Patrick
+Pérez, Laurent Mazaré, and Alexandre Défossez.
+Streaming sequence-to-sequence learning with delayed
+streams modeling, 2025. URL https://arxiv.org/abs/2509.08753.
+[51] Binbin Zhang, Hang Lv, Pengcheng Guo, Qijie Shao, Chao Yang, Lei Xie, Xin Xu, Hui Bu, Xiaoyu Chen, Chenchen
+Zeng, Di Wu, and Zhendong Peng. WenetSpeech: A 10000+ hours multi-domain mandarin corpus for speech
+recognition. In ICASSP 2022 - 2022 IEEE International Conference on Acoustics, Speech and Signal Process-
+ing (ICASSP), pages 6182–6186. IEEE, May 2022. doi: 10.1109/icassp43922.2022.9746682. URL http://dx.doi.
+org/10.1109/icassp43922.2022.9746682.
+[52] Binbin Zhang, Di Wu, Zhendong Peng, Xingchen Song, Zhuoyuan Yao, Hang Lv, Lei Xie, Chao Yang, Fuping Pan,
+and Jianwei Niu. WeNet 2.0: More productive end-to-end speech recognition toolkit, 2022. URL https://arxiv.
+org/abs/2203.15455.
+[53] Piotr Żelasko, Kunal Dhawan, Daniel Galvez, Krishna C. Puvvada, Ankita Pasad, Nithin Rao Koluguri, Ke Hu, Vi-
+taly Lavrukhin, Jagadeesh Balam, and Boris Ginsburg. Training and inference efficiency of encoder-decoder
+speech models, 2025. URL https://arxiv.org/abs/2503.05931.
+15

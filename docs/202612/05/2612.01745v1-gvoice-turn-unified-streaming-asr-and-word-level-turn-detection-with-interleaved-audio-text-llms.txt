@@ -1,0 +1,693 @@
+GVOICE-TURN: UNIFIED STREAMING ASR AND WORD-LEVEL TURN DETECTION
+WITH INTERLEAVED AUDIO-TEXT LLMS
+Hang Shao, Jingyong Hou, Yuanbo Fang, Fei Jiang, Dong Yang
+Gvoice, Tencent
+ABSTRACT
+Recent advances in spoken large language model (SLLM)-
+based full-duplex dialogue systems have enabled increasingly nat-
+ural real-time interactions. However, accurate turn state prediction
+under streaming constraints remains a fundamental challenge, as
+the system must reliably distinguish interruptions, backchannels,
+and turn completion with limited context and low latency. Existing
+approaches typically rely on pipeline architectures, where voice
+activity detection (VAD), automatic speech recognition (ASR), and
+turn prediction are performed by separate modules. Such designs not
+only introduce additional latency but also prevent effective integra-
+tion of semantic information from ASR into turn decision making,
+leading to suboptimal performance in streaming scenarios. In this
+work, we propose Gvoice-Turn, a unified streaming framework
+that jointly models ASR and turn state prediction within a single
+LLM-based architecture. Our model generates transcriptions while
+simultaneously predicting word-level turn state labels, enabling
+fine-grained and low-latency turn detection. Notably, the proposed
+model is lightweight (0.6B parameters) while maintaining strong
+performance. To support evaluation in realistic streaming settings,
+we construct a word-level streaming turn detection benchmark,
+which captures long-form conversational dynamics. Furthermore,
+we introduce a delayed decision mechanism with retrospective re-
+finement, allowing the model to revise recent predictions using
+limited future context, thereby improving turn state accuracy with
+minimal additional latency.
+Index Terms— Streaming Turn Detection, Streaming Auto-
+matic Speech Recognition, Spoken Large Language Models.
+1. INTRODUCTION
+In recent years, spoken dialogue systems [1–5] have been gradu-
+ally evolving from traditional half-duplex interaction to full-duplex
+interaction.
+In half-duplex settings, conversations proceed in a
+turn-by-turn manner, where the system cannot listen and speak
+simultaneously, resulting in less natural interactions. In contrast,
+full-duplex dialogue models are capable of listening while speaking,
+which more closely aligns with human communication. However,
+full-duplex systems must handle a range of complex scenarios,
+including user interruptions, filtering out non-informative backchan-
+nels, and responding to user pause or stop commands. Therefore,
+real-time dynamic turn-taking is a crucial component for enabling
+effective full-duplex interaction.
+Existing approaches to full-duplex dialogue can be broadly cat-
+egorized into two paradigms. The first adopts an end-to-end formu-
+lation, where full-duplex capability is integrated directly into a sin-
+gle dialogue model that jointly models both user and system speech
+streams [6–10]. These methods typically rely on full-duplex con-
+versational data to enable continuous interaction, without explicitly
+modeling turn states, although some variants introduce dedicated
+turn state tokens to improve controllability [11–14]. Despite their
+unified design, such approaches suffer from a fundamental limita-
+tion: the tight coupling between interaction control and content gen-
+eration makes it difficult to disentangle decision-making from re-
+sponse generation, thereby restricting both controllability and inter-
+pretability. In addition, the scarcity of large-scale full-duplex con-
+versational data poses a significant challenge to their generalization
+and scalability.
+The second approach follows a modular full-duplex paradigm,
+where an external turn state prediction module is combined with a
+half-duplex dialogue model to enable full-duplex interaction [15–
+19]. A typical pipeline adopts a VAD-ASR-Turn Detection frame-
+work, where long speech is first segmented using voice activity de-
+tection, then transcribed into text by an ASR model, and finally pro-
+cessed by a text-based turn detection module to determine whether
+the dialogue model should respond. However, traditional VAD meth-
+ods primarily rely on acoustic information and lack semantic under-
+standing, which can lead to inaccurate segmentation. Combined with
+subsequent ASR and text-based turn detection modules, this cas-
+caded design introduces additional latency and leads to error accu-
+mulation across stages. Although there have been some attempts at
+semantic-based VAD [19], these methods do not explicitly leverage
+semantic representations as input, and the role of ASR-derived se-
+mantic information in turn detection remains insufficiently explored.
+Therefore, we propose Gvoice-Turn, a unified framework that
+jointly models LLM-based ASR architectures and turn-state predic-
+tion. We simulate streaming input using a multi-turn conversational
+formatting scheme, and introduce an audio–text interleaved input
+representation to enable unified modeling of speech and text within
+a single LLM backbone. This results in an LLM-based ASR system
+that achieves strong performance on standard streaming ASR bench-
+marks. On top of the LLM decoding head, we further introduce a
+dedicated state prediction head for turn-state classification. More-
+over, existing turn detection benchmarks are predominantly formu-
+lated as utterance-level classification tasks, which fail to accurately
+reflect performance under realistic streaming conditions. To address
+this limitation, we construct a new streaming-oriented word-level
+turn detection benchmark. Finally, we propose a delayed decision
+strategy with retrospective state refinement, allowing the model to
+revise previously predicted states based on newly observed context,
+thereby further improving turn-state labeling accuracy.
+In summary, our main contributions are as follows:
+1. We propose Gvoice-Turn, which formulates streaming LLM-
+based ASR as a multi-turn conversational problem and jointly
+models it with turn-state prediction. It achieves strong perfor-
+mance on utterance-level benchmarks such as Easy-Turn.
+2. To better evaluate turn detection in realistic streaming set-
+tings, we construct Gvoice-Turn-Test, a streaming turn-state
+arXiv:2612.01745v1  [cs.HC]  1 Dec 2026
+
+
+prediction benchmark that enables more accurate evaluation
+of word-level state labels under real streaming conditions.
+The proposed model also achieves strong performance on this
+benchmark.
+3. We introduce a delayed decision mechanism with revisable
+historical states for streaming scenarios, where semantic
+boundary decisions may depend on future context. This ap-
+proach further improves the accuracy of turn-state prediction.
+2. RELATED WORK
+2.1. Streaming LLM-based ASR
+Recent studies [20–23] predominantly adopt an architecture that
+couples an audio encoder, an adapter, and a large language model.
+In this paradigm, the audio encoder extracts acoustic representations,
+while the adapter projects these features into the LLM embedding
+space, enabling unified modeling by concatenating audio and text
+embeddings as inputs to the LLM backbone.
+Conventional approaches, such as Connectionist Temporal Clas-
+sification (CTC) [24] and Recurrent Neural Network Transducer
+(RNNT) [25], are inherently well-suited for streaming ASR due to
+their monotonic alignment properties. Building upon these founda-
+tions, recent efforts to integrate LLMs into streaming ASR [26–29]
+have substantially advanced the capability of LLM-based streaming
+systems. Representative studies in this direction include Transducer-
+Llama [30], which integrates a large language model into a factor-
+ized transducer framework as a non-blank prediction module for
+contextual enhancement.
+SpeechLLM-XL [26] and Speech Re-
+aLLM [27] explore streaming-capable training strategies by seg-
+menting speech and text into structured sequences.
+In addition,
+MoChA-ASR [28] adopts monotonic chunk-wise attention com-
+bined with a read–write policy network and a MinLT optimization
+objective to reduce latency in streaming recognition. More recently,
+Uni-ASR [29] introduces a unified LLM-based architecture that sup-
+ports both streaming and non-streaming inference within a single
+model design.
+2.2. Streaming Turn Detection
+Full-duplex dialogue systems require robust handling of interrup-
+tions and rejection, thereby necessitating accurate modeling of
+user turn states [31]. Traditional pipelines, such as Ten-Turn [15],
+first segment speech into short utterances using VAD, then tran-
+scribe them with an ASR model, and finally perform turn-level
+prediction on the resulting text. Recent approaches, including Easy-
+Turn [16] and FastTurn [17], integrate ASR and text-level turn
+detection into a unified process, eliminating the need for a cas-
+caded ASR–classification pipeline.
+However, they still rely on
+VAD for segmentation and operate on offline utterance-level inputs.
+To enable real-time turn-state prediction, streaming turn detection
+methods have been proposed.
+For instance, SoulX-Duplex [32]
+and X2-Turn [33] perform chunk-level turn-state inference under
+streaming conditions. In addition, Next-Turn [34] predicts dialogue
+turns by modeling the temporal interval between the current time
+step and the onset of the next utterance.
+3. METHOD
+The overall architecture of Gvoice-Turn is illustrated in Fig. 1. In the
+following sections, we mainly describe the definition of turn state
+labels, the modeling of audio-text tokens, the training pipeline, and
+the delayed decision strategies for streaming state prediction.
+3.1. Joint Streaming ASR and Turn State Prediction
+3.1.1. Turn State Token Design
+We define five turn state labels to enable dynamic state transitions in
+full-duplex dialogue systems, as follows:
+• Complete: Indicates that the user’s utterance is semantically
+complete and a system response can be generated.
+• Incomplete: Indicates that the user’s input is not yet seman-
+tically complete, and the system should continue listening for
+further speech.
+• Backchannel:
+Indicates backchannel behaviors from the
+user, such as acknowledgments like “uh-huh” or “yeah”.
+• Wait: Indicates that the user has intentionally paused the con-
+versation.
+• Idle: Indicates that the current audio chunk contains silence
+or background noise.
+3.1.2. Joint Streaming ASR and Turn State Prediction with Dual-
+Head Modeling
+To enable turn state prediction without degrading the autoregressive
+text generation capability of the LLM, we adopt a dual-head archi-
+tecture, where separate heads are used to model ASR text tokens and
+turn state tokens, respectively.
+The input audio features are first encoded by a causal streaming
+conformer encoder, which downsamples the original 100 Hz Mel-
+spectrogram to 12.5 Hz. The resulting audio tokens are then jointly
+modeled with text tokens generated autoregressively by the LLM
+backbone. On the input side, we adopt an interleaved audio–text
+input format:
+Lasr = −
+L
+X
+j=1
+log P(Tj | Interleave(A≤i, T<j))
+(1)
+where Ai denotes audio tokens and Tj denotes text tokens. L is
+the total length of the output text token sequence. Note that the ratio
+between audio token index i and text token index j is not fixed and
+may vary across different chunks and utterances.
+For turn state prediction, we leverage the text hidden state at the
+current decoding step to predict the corresponding turn state:
+Lturn = −
+L
+X
+t=1
+log P(St | Ht)
+(2)
+where Ht denotes the hidden state of the t-th output token, and
+St represents the corresponding turn state label, L denotes the total
+length of the output token sequence.
+Finally, the model is optimized using a joint training objective:
+Lmodel = Lasr + λLturn
+(3)
+where λ is a balancing coefficient that controls the trade-off be-
+tween ASR performance and turn state prediction accuracy.
+
+
+Fig. 1. Overview of the Gvoice-Turn framework. It supports chunk-level streaming input (e.g., 320 ms) and jointly models streaming ASR
+and state prediction in a unified architecture. Audio frames are downsampled to 12.5 Hz and, together with text tokens, are fed into the
+backbone LLM in an interleaved manner.
+3.2. Streaming Word-Level Turn State Prediction
+Existing open-source turn detection benchmarks are primarily
+utterance-level and focus on single-sentence evaluation.
+To as-
+sess turn detection performance under long-form streaming audio,
+we construct a word-level turn state prediction benchmark.
+Un-
+like CTC-based ASR systems, which naturally provide frame-level
+alignments, LLM-based ASR models do not produce explicit align-
+ments. To enable streaming training and evaluation, we therefore
+employ the Montreal Forced Aligner (MFA) [35] to obtain word-
+level timestamps. For Chinese tokens, we remove one-to-many map-
+pings in the tokenizer to enforce a strict one-to-one correspondence
+between tokens and characters. Based on the resulting word-level
+timestamps, we determine which characters correspond to each au-
+dio chunk, thereby recovering the transcript segment associated with
+each chunk in a streaming dialogue setting.
+To construct word-level turn state labels, we further employ
+DeepSeek-V4-Flash to segment long utterances and assign one of
+three labels: complete, backchannel, or wait. For each segmented
+unit, only the final word is assigned the corresponding state la-
+bel, while all preceding words are labeled as incomplete. Audio
+segments without valid MFA alignments are labeled as idle.
+In
+addition, we incorporate background noise, electronic sounds, and
+singing segments into the dataset, which are also labeled as idle.
+3.3. Delayed Decision with Retrospective State Revision
+In long-form streaming audio scenarios, certain turn states cannot
+be determined immediately, as they require future context for dis-
+ambiguation. This is particularly common when the end of one ut-
+terance and the beginning of the next exhibit potential continuity,
+making boundary detection ambiguous. To address this issue, we in-
+troduce a delayed decision strategy that revises recent historical turn
+states during streaming training and inference. Specifically, at the
+i-th decoding step, the state of a previous token at step j is updated
+as follows:
+PSj = Softmax(Linear(Hj + Hi)),
+(j < i)
+(4)
+where Hi and Hj denote the hidden states of the text tokens at
+steps i and j, respectively.
+Turn state labels are no longer fixed; instead, they evolve dy-
+namically under streaming input. We employ DeepSeek-V4-Flash
+to segment each semantic unit and, at each candidate boundary (e.g.,
+the i-th token), estimate the minimum number of future tokens (de-
+noted as k) required to confidently determine whether the segmenta-
+tion is valid. Accordingly, at a candidate boundary corresponding to
+the i-th token, the turn state is initially set to incomplete. Once the
+stream reaches the (i + k)-th token, the previously assigned state at
+position i is revisited and updated to its final turn state label.
+4. EXPERIMENT
+4.1. Data and Model
+We use approximately 200k hours of in-house Chinese speech data,
+together with publicly available datasets such as Emilia, to train the
+first-stage modality alignment. Subsequently, we apply the MFA to
+obtain word-level timestamps, which are used to construct stream-
+ing ASR training data. The audio encoder is a 24-layer causal Con-
+former with 8-head relative self-attention (512-dimensional output,
+2048-dimensional feed-forward network, Swish activation) and a
+depthwise convolution module with a kernel size of 33. The in-
+put features are 80-dimensional log-Mel filterbanks extracted from
+16 kHz audio using a 25 ms window and a 10 ms frame shift (i.e.,
+100 Hz frame rate), followed by ×8 downsampling via a convolu-
+tional front-end. Dynamic chunking and strict causal masking are
+employed to support streaming ASR. The audio encoder contains
+approximately 160M parameters. Together with a two-layer MLP
+adapter and a Qwen3-0.6B LLM backbone, the overall model has
+approximately 800M parameters.
+4.2. Training Details
+The audio encoder is first pretrained with a CTC objective using a
+learning rate of 2e-4 for 50 epochs. It is then integrated with the
+LLM for subsequent alignment training. The overall training proce-
+dure consists of two stages. In the first stage, large-scale offline ASR
+
+
+data is used to train the audio–text adapter for cross-modal represen-
+tation alignment. In the second stage, we further leverage streaming
+ASR and turn detection data to jointly train the adapter and LLM
+backbone, enabling the model to perform both streaming ASR and
+word-level turn state prediction.
+We optimize the model using the Adam optimizer with an ini-
+tial learning rate of 5 × 10−4. A warmup learning rate scheduler is
+applied with 5,000 warmup steps, followed by a linear decay strat-
+egy. The model is trained for 3 epochs in total. To stabilize training
+under large-scale streaming sequences, we apply gradient clipping
+with a norm threshold of 1.0 and gradient accumulation over 2 steps
+to effectively increase the batch size.
+Table 1. Utterance-level Turn State Evaluation on Easy-Turn Testset
+Model
+Streaming
+ACCcomp
+ACCincomp
+ACCbc
+ACCwait
+Paraformer + Ten Turn [15]
+N
+86.67
+89.30
+-
+-
+Smart Turn V3
+N
+91.33
+60.00
+-
+-
+Easy-Turn [16]
+N
+96.33
+97.67
+91
+-
+SoulX-Duplug [32]
+Y
+89.33
+79.33
+-
+-
+X2-Turn [33]
+Y
+91
+93
+96
+-
+Gvoice-Turn(Ours)
+Y
+97
+98.33
+91
+96
+4.3. Utterance-Level Turn State Evaluation
+For utterance-level turn state evaluation, we adopt the Easy-Turn
+benchmark. Table 1 reports the performance of different models un-
+der both streaming and non-streaming settings. Overall, our model
+achieves consistently strong performance across all turn state cate-
+gories, including complete, incomplete, backchannel, and wait. In
+particular, Gvoice-Turn achieves the best or competitive results on
+most metrics, with notable improvements on incomplete and wait
+states, which are critical for real-time interaction modeling. It is also
+worth noting that several baseline systems do not support the wait
+state, highlighting the advantage of our unified formulation for fine-
+grained turn state prediction.
+4.4. Streaming Word-Level Turn State Evaluation
+Table 2. Streaming word-level turn state evaluation. ACC denotes
+accuracy under the teacher-forcing setting, while WSER (Word-
+level State Error Rate) measures the discrepancy between autore-
+gressively generated state predictions and ground-truth labels in re-
+alistic streaming scenarios. The symbol ”*” indicates that both CTC-
+prefill and delayed decision strategies are applied.
+Model
+ACCcomp
+ACCincomp
+ACCbc
+ACCwait
+WSER
+SoulX-Duplug [32]
+60.22
+89.24
+82.35
+N/A
+14.63
+X2-Turn [33]
+67.51
+88.42
+86.71
+N/A
+12.79
+Ours(960ms)
+75.78
+97.08
+89.07
+91.76
+7.41
++CTC-prefill
+-
+-
+-
+-
+6.45
+++Delay-Decision
+81.29
+96.18
+92.47
+91.97
+6.36
+Ours(640ms)
+71.16
+97.71
+88.29
+92.66
+8.18
+Ours∗(640ms)
+80.57
+96.15
+91.89
+93.66
+6.81
+Ours(480ms)
+68.90
+98.15
+87.23
+91.96
+12.69
+Ours∗(480ms)
+73.68
+96.93
+90.11
+92.83
+8.86
+Ours(320ms)
+62.45
+98.83
+85.09
+90.45
+15.16
+Ours∗(320ms)
+70.09
+97.61
+88.48
+92.15
+9.00
+The evaluation results are presented in Table 2. To evaluate turn
+state prediction under long-form streaming audio, we construct a
+word-level benchmark. The dataset consists of two parts: (1) con-
+catenated short audio segments, designed to improve coverage of
+rare states such as backchannel and wait; and (2) real long-form au-
+dio with turn state labels annotated at the text level. Since variations
+in ASR outputs across different models can significantly affect word-
+level turn state evaluation, we adopt a teacher-forcing inference pro-
+tocol to eliminate the impact of recognition errors. Specifically, at
+each decoding step, the ground-truth transcript is fed into the model,
+allowing us to isolate and evaluate turn state prediction performance
+under the assumption of perfect ASR.
+For the CTC-prefill setting, the initial 2 seconds of audio are
+decoded using the CTC head, and the resulting transcript is used
+to initialize the LLM decoder. Subsequent tokens are then gener-
+ated autoregressively by the LLM. This design is motivated by the
+observation that the LLM decoder tends to produce less reliable pre-
+dictions in early streaming stages due to insufficient context. There-
+fore, the acoustic model is used to provide a strong initialization at
+the beginning, while the LLM gradually takes over as more context
+becomes available.
+Table 3. We evaluate the ASR performance in terms of CER on
+open-source Chinese benchmark datasets, with our model operating
+under a 960 ms chunk-based input setting. Stage-Turn refers to the
+streaming model obtained after training on streaming ASR and turn
+detection data.
+Model
+Fleurs-ZH
+SpeechIO
+WenetSpeech(net/meeting)
+CV-ZH
+AIShell2
+Offline Models
+Whisper-large-v3
+4.09
+7.56
+9.86/19.11
+12.91
+5.06
+Qwen3-ASR-0.6B
+2.88
+3.44
+5.97/6.88
+6.89
+3.15
+Doubao-ASR
+2.69
+2.93
+-
+5.95
+2.85
+Fun-ASR-nano
+2.56
+-
+6.01/6.60
+-
+-
+FireRedASR-AED
+-
+-
+4.88/4.76
+-
+-
+Streaming Models
+Uni-ASR
+3.43
+-
+6.44/8.04
+-
+-
+X2-Turn
+6.22
+8.22
+10.39/12.18
+17.82
+5.36
+Ours(Stage1)
+3.25
+3.31
+6.29/5.97
+6.46
+2.92
+Ours(Stage-Turn)
+5.35
+5.52
+8.52/9.42
+9.82
+4.96
++CTC-prefill
+5.01
+4.72
+8.21/8.98
+8.92
+4.05
+4.5. Evaluation on Streaming ASR
+In real-world scenarios, ASR performance significantly affects the
+accuracy of word-level turn state prediction; therefore, it is essential
+to evaluate the streaming ASR capability of the model. As shown in
+Table 3, our model achieves slightly better offline ASR performance
+compared to the similarly sized Qwen3-ASR-0.6B. After joint train-
+ing for streaming ASR and turn detection, the ASR performance
+shows a certain degree of degradation. However, this degradation
+can be effectively mitigated by applying the CTC-prefill decoding
+strategy described in Section 4.4 during streaming inference.
+4.6. Latency Analysis
+The primary source of latency in the current system arises from the
+waiting time introduced by the chunk size. Under standard streaming
+settings, the latency for word-level turn state prediction is approxi-
+mately 320 ms. With the delayed decision strategy, the turn state at
+the current token cannot always be determined immediately. Em-
+pirically, we observe that the correct state can typically be resolved
+within at most two subsequent tokens. As a result, this strategy in-
+troduces an additional latency of approximately 160 ms.
+5. CONCLUSION
+In this paper, we propose Gvoice-Turn, a unified model that jointly
+performs streaming ASR and turn detection, enabling simultaneous
+prediction of text tokens and turn state tokens. To evaluate perfor-
+mance under long-form streaming audio conditions, we construct a
+streaming turn detection benchmark, on which our model achieves
+competitive results compared with state-of-the-art approaches. Fur-
+thermore, we introduce a delayed decision strategy that revises his-
+torical state predictions, further improving turn state accuracy. In
+future work, we will focus on enabling more fine-grained streaming
+ASR and turn detection with shorter chunk sizes.
+
+
+6. REFERENCES
+[1] W. Yu et al., “Salmonn-omni:
+A codec-free llm for full-
+duplex speech understanding and generation,” arXiv preprint
+arXiv:2411.18138, 2024.
+[2] A. Smith et al., “Article title,” Journal, vol. 62, pp. 291–294,
+January 1920.
+[3] H. Gao et al., “Lucy: Linguistic understanding and control
+yielding early stage of her,” arXiv preprint arXiv:2501.16327,
+2025.
+[4] Z. Long et al., “Vita-audio: Fast interleaved cross-modal token
+generation for efficient large speech-language model,” arXiv
+preprint arXiv:2505.03739, 2025.
+[5] Q. Zhang et al., “Omniflatten: An end-to-end gpt model for
+seamless voice conversation,” in Proceedings of the 63rd An-
+nual Meeting of the Association for Computational Linguistics
+(Volume 1: Long Papers), 2025, pp. 14 570–14 580.
+[6] A. D´efossez et al., “Moshi: a speech-text foundation model for
+real-time dialogue,” arXiv preprint arXiv:2410.00037, 2024.
+[7] B. Veluri et al., “Beyond turn-based interfaces: Synchronous
+llms as full-duplex dialogue agents,” in Proceedings of the
+2024 Conference on Empirical Methods in Natural Language
+Processing, 2024, pp. 21 390–21 402.
+[8] T. A. Nguyen et al., “Generative spoken dialogue language
+modeling,” Transactions of the Association for Computational
+Linguistics, vol. 11, pp. 250–266, 2023.
+[9] T. F. Team et al., “Fun-audio-chat technical report,” arXiv
+preprint arXiv:2512.20156, 2025.
+[10] R. Roy et al., “Personaplex: Voice and role control for full
+duplex conversational speech models,” in ICASSP 2026-2026
+IEEE International Conference on Acoustics, Speech and Sig-
+nal Processing (ICASSP).
+IEEE, 2026, pp. 16 137–16 141.
+[11] C. Fu et al., “Vita: Towards open-source interactive omni mul-
+timodal llm,” arXiv preprint arXiv:2408.05211, 2024.
+[12] Q.
+Chen
+et
+al.,
+“Minmo:
+A
+multimodal
+large
+lan-
+guage model for seamless voice interaction,” arXiv preprint
+arXiv:2501.06282, 2025.
+[13] Z. Ma et al., “Language model can listen while speaking,” in
+Proceedings of the AAAI Conference on Artificial Intelligence,
+vol. 39, no. 23, 2025, pp. 24 831–24 839.
+[14] X. Wang et al., “Freeze-omni: A smart and low latency speech-
+to-speech dialogue model with frozen llm,” arXiv preprint
+arXiv:2411.00774, 2024.
+[15] T. Team, “Ten turn detection: Turn detection for full-duplex
+dialogue communication,” https://github.com/ten-framework/
+ten-turn-detection, 2024, accessed: 2026-09-10.
+[16] G. Li et al., “Easy turn:
+Integrating acoustic and lin-
+guistic modalities for robust turn-taking in full-duplex spo-
+ken dialogue systems,” in ICASSP 2026-2026 IEEE Interna-
+tional Conference on Acoustics, Speech and Signal Processing
+(ICASSP).
+IEEE, 2026, pp. 16 957–16 961.
+[17] C. Wang et al., “Fastturn: Unifying acoustic and streaming se-
+mantic cues for low-latency and robust turn detection,” arXiv
+preprint arXiv:2604.01897, 2026.
+[18] J. Chen et al., “Fireredchat: A pluggable, full-duplex voice in-
+teraction system with cascaded and semi-cascaded implemen-
+tations,” arXiv preprint arXiv:2509.06502, 2025.
+[19] W. Wu et al., “Phoenix-vad: Streaming semantic endpoint
+detection for full-duplex speech interaction,” arXiv preprint
+arXiv:2509.20410, 2025.
+[20] X. Shi et al., “Qwen3-asr technical report,” arXiv preprint
+arXiv:2601.21337, 2026.
+[21] J. Xu et al., “Qwen3-omni technical report,” arXiv preprint
+arXiv:2509.17765, 2025.
+[22] Q. Team, “Qwen3. 5-omni technical report,” arXiv preprint
+arXiv:2604.15804, 2026.
+[23] K. An et al., “Funaudio-asr technical report,” arXiv e-prints,
+pp. arXiv–2509, 2025.
+[24] A. Graves, “Connectionist temporal classification,” in Su-
+pervised sequence labelling with recurrent neural networks.
+Springer, 2012, pp. 61–93.
+[25] A. Graves, “Sequence transduction with recurrent neural net-
+works,” arXiv preprint arXiv:1211.3711, 2012.
+[26] J. Jia et al., “Efficient streaming llm for speech recognition,” in
+ICASSP 2025-2025 IEEE International Conference on Acous-
+tics, Speech and Signal Processing (ICASSP).
+IEEE, 2025,
+pp. 1–5.
+[27] F. Seide et al., “Speech reallm–real-time streaming speech
+recognition with multimodal llms by teaching the flow of
+time,” arXiv preprint arXiv:2406.09569, 2024.
+[28] G. Wan et al., “Streaming speech recognition with decoder-
+only large language models and latency optimization,” in
+ICASSP 2026-2026 IEEE International Conference on Acous-
+tics, Speech and Signal Processing (ICASSP).
+IEEE, 2026,
+pp. 16 367–16 371.
+[29] Y. Xia et al., “Uni-asr: Unified llm-based architecture for non-
+streaming and streaming automatic speech recognition,” arXiv
+preprint arXiv:2603.11123, 2026.
+[30] K. Deng et al., “Transducer-llama:
+Integrating llms into
+streamable transducer-based speech recognition,” in ICASSP
+2025-2025 IEEE International Conference on Acoustics,
+Speech and Signal Processing (ICASSP).
+IEEE, 2025, pp.
+1–5.
+[31] J. Lu et al., “A survey of full-duplex spoken dialogue sys-
+tems: Architectural hierarchy, interaction ontology, and deci-
+sion state machine,” arXiv preprint arXiv:2606.19453, 2026.
+[32] R. Yan et al., “Soulx-duplug: Plug-and-play streaming state
+prediction module for realtime full-duplex speech conversa-
+tion,” arXiv preprint arXiv:2603.14877, 2026.
+[33] K. Fu et al., “X2-turn: Frame-synchronous dual-head mod-
+eling for joint streaming asr and turn state prediction,” arXiv
+preprint arXiv:2608.10878, 2026.
+[34] T. Tsoi et al., “Next-turn: Duration-aware streaming endpoint
+detection via time-to-next-speech-onset prediction,” arXiv
+preprint arXiv:2606.18094, 2026.
+[35] M. McAuliffe et al., “Montreal forced aligner: Trainable text-
+speech alignment using kaldi,” in Proc. Interspeech 2017,
+2017, pp. 498–502.
