@@ -1,0 +1,296 @@
+Title: Beyond Recognition Accuracy: Efficient CPU Streaming ASR for Dysarthric Speech
+
+URL Source: https://arxiv.org/pdf/2612.03556v1
+
+Published Time: Thu, 03 Dec 2026 02:47:46 GMT
+
+Number of Pages: 12
+
+Markdown Content:
+# Beyond Recognition Accuracy: Efficient CPU Streaming ASR for Dysarthric Speech 
+
+Sanjid Hasan 1 Zaina Rahman 2 Suhita Islam Aurthi 2
+
+Md Rashaduzzaman Rakib 2 Sadia Jahan Turabe 2 Md. Wasif Rahman 21Dept. of Electrical and Electronic Engineering 2Dept. of Computer Science and Engineering Khulna University of Engineering and Technology, Khulna 9203, Bangladesh 
+
+{hasan2203090,rahman2207021,aurthi2207052, rakib2307038,turabe2307065,rahman2307101}@stud.kuet.ac.bd 
+
+## Abstract 
+
+Real-time dysarthric speech recognition is difficult because articulation varies widely across speakers while streaming systems must run under strict CPU latency limits. We present our Track 2 (Streaming ASR) system for the Speech Acces-sibility Project Challenge 2 (SAPC2). We fine-tuned a 66.1M-parameter causal Zipformer transducer on the SAPC2 training set, supplemented with TORGO recordings and 41,850 synthetic utterances from Qwen and Kokoro TTS. Train-ing used randomized causal chunk sizes, SpecAugment, and acoustic perturba-tions. We also expanded the vocabulary from 500 to 510 tokens to emit digits directly while keeping the original token IDs intact. For CPU deployment, we exported the model to mixed-precision INT8 ONNX and streamed 100-ms au-dio chunks through sherpa-onnx . On the official Test1 leaderboard, our greedy model reached 22.18% CER and 31.73% WER—beating the 34.59% CER base-line—with a 1.38 s median stable first-token latency and 117 ms last-token delay. On a 100-recording local subset, 4-path beam search further lowered WER to 19.47% (12.59% CER). Perceptual annotations of 437 samples show that recog-nition errors track perceived speech clarity (19.30% WER on clear vs. 57.28% on unclear speech) at least as strongly as medical etiology. Finally, we introduce Cadrate ASR, a 2.70M-parameter dual-rate CNN–GRU prototype that cuts CPU compute time below Zipformer, highlighting the trade-off between raw inference speed and recognition accuracy. 
+
+Index Terms : Dysarthric Speech, Streaming ASR, Zipformer Transducer, INT8 Quantization, Perceptual Analysis 
+
+## 1 Introduction 
+
+Dysarthria is a motor speech disorder linked to neurological conditions such as Parkinson’s disease, cerebral palsy, ALS, Down syndrome, and stroke. It disrupts vocal control and articulation, producing slurred, slow, or irregular speech that varies across speakers and even within a single utterance [8, 19]. Standard ASR models trained on typical voices struggle with this variability. Streaming ASR makes the problem even harder. A streaming model must emit text incrementally from short audio chunks without seeing future context. Earlier Speech Accessibility Project (SAP) systems relied on heavy offline models like Parakeet-TDT 1.1B [23] and Whisper large-v3 [17, 24, 27] running on GPUs [29]. The Speech Accessibility Project Challenge 2 (SAPC2) shifts the focus to real-time accessibility [22]. In Track 2, systems 
+
+> 40th Conference on Neural Information Processing Systems (NeurIPS 2026). Workshop: Speech Accessibility Project Challenge 2 (SAPC2). arXiv:2612.03556v1 [cs.SD] 2 Dec 2026 01
+> SAPC2 Data
+> 336,075 train utts 742.72h + 41.8k TTS
+> TORGO + Aug
+> 02
+> Text & Vocab
+> Normalized targets Disfluency removal 500 →510 BPE
+> 03
+> Adaptation
+> Causal Zipformer 16/32f chunks SpecAugment
+> 04
+> ONNX Export
+> Graph optimization INT8 encoder/joiner FP32 predictor
+> 05
+> CPU Streaming
+> sherpa-onnx
+> 100-ms chunks Greedy / Beam-4
+> 06
+> Evaluation
+> WER & CER TTFT-stable / TTLT Perceptual audit
+
+Figure 1. Overview of our SAPC2 Track 2 streaming ASR pipeline, spanning domain-specific data curation, digit-extended vocabulary transplantation, causal Zipformer fine-tuning, mixed-precision INT8 ONNX export, and multi-dimensional accuracy–latency evaluation. 
+
+process incoming 100-ms audio chunks strictly on CPU hardware [21]. Models are judged on both accuracy—character error rate (CER) and word error rate (WER)—and responsiveness, measured via stable time to first token (TTFT-stable) and time to last token (TTLT). How compact, causal transducers navigate this accuracy–latency trade-off remains an open question. To address this, we adapt a pretrained 66.1M-parameter causal Zipformer transducer [28] on the full 742.72-hour SAPC2 training set, supplemented with TORGO [19] and 41,850 synthetic TTS utterances. We train with randomized causal chunk sizes, SpecAugment [16], and a transplanted 510-token vocabulary [6] that adds ten digit tokens ( 0–9) without overwriting pretrained weights. Deployed on CPU as a mixed-precision INT8 ONNX model via sherpa-onnx [11], our greedy submission hits 22.18% CER and 31.73% WER on the official Test1 leaderboard. This beats the 34.59% CER challenge baseline while maintaining a 1.38 s median TTFT-stable and 117 ms median TTLT. Beyond our leaderboard submission, we present three key findings: • Decoding vs. Latency: Without retraining, switching from greedy search to 4-path modified beam search drops local WER from 22.02% to 19.47% (12.59% CER), with only a minor increase in total CPU decode time. • Perceptual Error Stratification: Comparing Zipformer against FastConformer [18] and Nemotron INT4 across 437 manually annotated samples reveals that WER jumps from 19.30% on clear dysarthric speech to 57.28% on unclear speech—showing that perceived vocal clarity drives ASR errors just as strongly as clinical etiology. • Extreme Efficiency Limits: We build Cadrate ASR , a 2.70M-parameter dual-rate causal CNN–GRU prototype trained from scratch. While it beats Zipformer in CPU real-time factor and P95 chunk latency, its lower accuracy suggests that ultra-fast architectures still need large-scale pretraining to handle disordered speech. 
+
+## 2 Related Work 
+
+Dysarthric Speech Recognition and SAP Challenges. Early dysarthric ASR research focused on small-scale corpora such as UA-Speech [12], TORGO [19], and EasyCall [25], which contain isolated words or short commands from few speakers. The Speech Accessibility Project (SAP) [8] enabled large-scale, speaker-independent modeling and established the 2025 SAP Challenge [29]. Top-performing 2025 systems adapted large offline backbones: Takahashi et al. [23] fine-tuned Parakeet-TDT 1.1B with speed perturbation and wide-beam decoding, while Wang et al. [27] applied self-training to Whisper large-v3. Other competitive approaches explored pathology-aware speech encoding [2], controllable LLM-prompted synthetic speech [26], model merging [3], and curriculum-based AdaLoRA fine-tuning [24]. However, all of these systems relied on non-causal full-utterance attention and GPU inference, rendering them incompatible with SAPC2 Track 2’s strict CPU streaming constraints [22]. 
+
+Streaming Architectures and On-Device Deployment. Incremental speech recognition relies on causal transducers such as RNN-T [4] and efficient encoders including Zipformer [28], FastConformer [18], and ergodic streaming models like Moonshine v2 [14]. Deploying these models on CPU requires aggressive quantization and runtime optimization [1, 11]. Crucially, raw computational speed (e.g., real-time factor) does not fully capture user-perceived responsiveness, which depends heavily on token emission delay, partial hypothesis stability, and endpointing [20]. We therefore evaluate both 2Table 1. Summary of SAPC2 corpus splits, speaker etiology breakdown, and augmentation sources.                       
+
+> Dataset Split / Source Utterances Hours Speakers Key Characteristics & Distribu-tion
+> SAPC2 Train [8, 22] 336,075 742.72 875 PD: 311, CP: 167, ALS: 167, DS: 145, Stroke: 85 SAPC2 Dev [22] 47,929 106.62 124 0% speaker overlap; 20.02% text prompt overlap Synthetic TTS (Qwen + Kokoro) 41,850 ——Timing, channel, and volume pertur-bations TORGO + 6-Stage Acoustic Aug. Suppl. ——Noise, 0 .9×stretch, +2 st pitch, 4 kHz LPF, echo, reverb
+
+stable first-token latency (TTFT-stable) and finalization delay (TTLT) across quantized streaming candidates. 
+
+Data Augmentation and Vocabulary Adaptation. Spectral masking via SpecAugment [16], syn-thetic TTS data generation [26], and multi-stage acoustic perturbations [7] improve ASR robustness under domain shift. Simultaneously, subword vocabulary adaptation techniques such as tokenizer transplantation [6] allow models to emit domain-specific tokens without destroying pretrained weights. We combine conservative digit-token transplantation with multi-source augmentation to stabilize streaming transducer decoding on dysarthric speech. 
+
+## 3 Dataset Preparation and Augmentation 
+
+Corpus Dynamics and Normalization. Table 1 summarizes our training and evaluation data. The SAPC2 Train and Dev splits have zero speaker overlap, enforcing strict zero-shot speaker evaluation [8, 22]. Most recordings (82%) are under 10 s; ALS speakers average the longest utterances (8.97 s) due to slower speech, while Down syndrome speakers average the shortest (6.73 s). Although every audio recording is unique, 68% of training files share repeated voice-assistant commands (e.g., “Start listening.” , “Hey Google.” , “Alexa.” , each spoken over 2,100 times across 830+ speakers). We trained on the disfluency-free normalized transcripts, yielding 88,694 unique text targets. 
+
+Synthetic and Acoustic Augmentation. To boost lexical and acoustic diversity, we added TORGO dysarthric speech [19] and 41,850 synthetic clips from Qwen-TTS and Kokoro-TTS [9]. Inspired by extreme acoustic hardening [7], we also built a 6-stage distortion pipeline—cascading Gaussian noise ( σ = 0.02), 0 .9× time stretch, +2-semitone pitch shift, 4 kHz Butterworth low-pass filtering, single-tap echo, and five-tap reverb—to separate channel degradation from dysarthric articulation (see Appendix C). 
+
+## 4 Streaming ASR Architectures and Deployment 
+
+4.1 Primary System: Causal Zipformer and Vocabulary Transplantation 
+
+We build our primary Track 2 submission on a pretrained streaming Zipformer RNN-T model (∼66.1M parameters) trained via the Icefall framework [10, 28]. Its multi-rate causal encoder processes 80-dimensional log-Mel filterbank features incrementally without future lookahead, paired with a stateless prediction network and pruned transducer loss. Because normalized SAPC2 transcripts contain numerals that the base 500-token BPE vocabulary decomposes sub-optimally, we applied conservative vocabulary expansion [6] from 500 to 510 tokens by appending the ten ASCII digits ( 0–9). To avoid catastrophic forgetting, the original 500 embedding and joiner projection rows were preserved intact, while the 10 new token rows were initialized with scaled Gaussian noise and zero bias. We fine-tuned the model on a single NVIDIA RTX 4070 GPU (12 GB VRAM) using FP16 mixed precision, a base learning rate of 3 × 10 −5, duration-based dynamic batching ( ≤ 120 s per batch), and SpecAugment [16]. To match the 100-ms streaming harness [21], training randomized causal 3Table 2. Architectural and deployment comparison between our adapted Zipformer system and our proposed Cadrate ASR prototype. 
+
+Specification Adapted Zipformer (Primary) Cadrate ASR (Prototype) 
+
+Encoder Backbone Multi-rate Causal Transformer (6 stacks) Dual-rate Causal Depthwise CNN–GRU Temporal Resolutions 50, 25, 12.5, 6.25, 12.5, 25 Hz 25 Hz (fast acoustic) & 12.5 Hz (slow context) Cross-Rate Integration Downsampling, upsampling, bypasses Causal gated additive channel fusion Decoding Objective Pruned RNN-T (Greedy / Modified Beam-4) Framewise CTC (Greedy collapse) Vocabulary & Precision 510 BPE (INT8 encoder/joiner, FP32 pred.) 510 BPE (FP32 / INT8 streaming state) Trainable Parameters ∼66.1M (pretrained + fine-tuned) ∼2.70M (trained from scratch) 
+
+Table 3. Comparison of offline baselines, zero-shot streaming candidates, and our adapted Zipformer configura-tions across the SAPC2 official Test1 leaderboard and local development splits.                                                            
+
+> System / Configuration Evaluation Split WER (%) CER (%) TTFT-stable TTLT / Speed
+> Official SAPC2 Track 2 Leaderboard (CPU Streaming, 100-ms chunks)
+> SAPC2 Track 2 Challenge Baseline Official Test1 52.77 34.59 —367 ms
+> Ours: Zipformer INT8 (Greedy) Official Test1 31.73 22.18 1.38 s 117 ms
+> Offline vs. Streaming Paradigms & Local Development Evaluations (Dev-501 / Dev-100)
+> Whisper Large-v3 (Zero-shot Offline) Dev (Offline) 36.56 15.34 N/A RTF >1.0 (CPU) Parakeet RNN-T (Fine-tuned Offline) Dev (Offline) 22.22 9.67 N/A RTF >1.0 (CPU) Zipformer Pretrained (Zero-shot) Dev-501 (Stream) 58.20 34.91 N/A —Zipformer Fine-tuned (Val Baseline) Dev-501 (Stream) 27.48 18.90 N/A —Zipformer E19 INT8 (Greedy) Dev-501 / 100 21.74 / 22.02 — / 14.70 ∼395 ms †140 s total
+> Zipformer E19 INT8 (Beam-4) Dev-100 19.47 12.59 ∼395 ms †157 s total Zipformer E19 INT8 (Beam-4, Pad 1.28s) Dev-100 19.44 12.58 —277 s total
+> Cadrate ASR 2.70M (From Scratch) Local Val High WER —Ultra-low Lowest CPU RTF
+> †Denotes median local Time-to-First-Token (TTFT). Complete 15-configuration decoding ablations and 57-utterance Moonshine v2 bench-marks are reported in Appendix B.
+
+chunk sizes between 16 and 32 frames with left-context lengths of 128 or 256 frames. Validation loss and streaming WER were tracked across 19 epochs, with Epoch 19 (E19) selected as our primary checkpoint. For CPU execution, we exported the E19 checkpoint to ONNX, applied INT8 dynamic quantization to the encoder and joiner while keeping the lightweight predictor in FP32, and deployed via sherpa-onnx [11]. We evaluate both greedy decoding (official submission) and 4-path modified beam search with 0.96 s–1.28 s tail padding. 
+
+4.2 Proposed Prototype: Cadrate ASR 
+
+To investigate the lower bound of CPU compute and state memory, we developed Cadrate ASR , a compact 2.70M-parameter causal dual-rate architecture trained from scratch. Cadrate ASR stacks 4 consecutive 100-Hz filterbank frames into a 25-Hz fast acoustic pathway (256 channels, 8 gated depthwise dilated convolutional blocks with kernel size k = 7 and dilations {1, 2, 4, 8}) alongside a 12.5-Hz slow contextual pathway (192 channels, 4 causal convolutional blocks followed by a unidirectional GRU). A channel-wise sigmoid-gated additive fusion module injects the slow recurrent context into the fast pathway while strictly preserving causal alignment, followed by a framewise CTC head. Unlike Zipformer’s attention caches and RNN-T decoder, Cadrate ASR maintains a fixed 249 KiB neural state (63,744 FP32 values) across chunks and uses greedy CTC decoding. Table 2 summarizes both systems; full mathematical formulations and complexity derivations are provided in Appendix A. 
+
+## 5 Experimental Results and Analysis 
+
+5.1 Streaming vs. Offline Reality and Official Leaderboard Performance 
+
+As shown in Table 3, heavy offline models such as Whisper Large-v3 (36.56% WER) and our fine-tuned Parakeet RNN-T (22.22% WER) perform well with full-utterance context, but fail in the 100-ms CPU streaming harness with Real-Time Factors (RTF) above 1.0. Conversely, a zero-shot streaming Zipformer yields 58.20% WER on dysarthric speech prior to domain adaptation. 422 24 26 28 30 32 34 36        
+
+> CER on Test1 (%)
+> 1000 1250 1500 1750 2000 2250 2500
+> TTFT p50 (ms)
+> NeMo ONNX WER 30.15% E8 + 0.96 s pad WER 31.73% E8 mixed INT8 WER 31.90% E19 FP32 WER 33.06% Baseline WER 52.77%
+> (a) CER vs. TTFT p50
+> 22 24 26 28 30 32 34 36
+> CER on Test1 (%)
+> 0100 200 300 400 500 600
+> TTLT p50 (ms)
+> NeMo ONNX WER 30.15% E8 + 0.96 s pad WER 31.73% E8 mixed INT8 WER 31.90% E19 FP32 WER 33.06% Baseline WER 52.77%
+> (b) CER vs. TTLT p50
+
+SAPC2 Test1 Pareto Trade-offs: Accuracy vs. Latency 
+
+> Official scoring outputs; latency statistics use 89 timed utterances. Lower CER and lower latency are preferable. Baseline Zipformer E8 + 0.96 s padding Zipformer E8 mixed INT8 ONNX Zipformer E19 FP32 NeMo ONNX
+
+Figure 2. Accuracy-latency trade-offs on SAPC2 Test1 comparing character error rate (CER) against median time to first token (TTFT) and median time to last token (TTLT) across 89 timed utterances. Lower values are preferable. ALS (n=107) Cerebral palsy (n=120) Down syndrome (n=81) Parkinson’s (n=152) Stroke (n=41) 
+
+Zipformer e19 FastConformer Nemotron INT4 
+
+23.1 36.0 40.5 26.0 29.4 56.1 69.6 74.5 42.8 65.7 48.5 66.2 68.6 35.8 54.7 
+
+(a) WER (%) 
+
+ALS (n=107) Cerebral palsy (n=120) Down syndrome (n=81) Parkinson’s (n=152) Stroke (n=41) 16.6 28.9 31.1 18.7 20.2 35.7 50.2 51.7 27.7 41.6 39.4 59.2 60.3 27.2 44.1 
+
+(b) CER (%) 
+
+020 40 60 
+
+> Error rate (%)
+
+Figure 3. Heatmap of ASR error rates (WER/CER) across clinical etiologies, illustrating strong performance on Parkinson’s Disease and ALS versus elevated error rates on Cerebral Palsy and Down Syndrome. 
+
+Domain fine-tuning and digit-token transplantation lowered greedy streaming WER to 27.48% on validation and 31.73% WER / 22.18% CER on the official SAPC2 Test1 leaderboard—a 12.41% absolute CER reduction over the 34.59% challenge baseline—with a median TTFT-stable of 1.38 s and median TTLT of 117 ms (Figure 2). On a 100-recording local subset, switching from greedy search (22.02% WER) to 4-path modified beam search in mixed-precision INT8 further dropped WER to 19.47% (12.59% CER) with a median local TTFT of ∼395 ms and only a 17 s increase in total decode time (157 s vs. 140 s; full 15-run sweep in Appendix B.2). Meanwhile, our 2.70M-parameter Cadrate ASR prototype achieved lower CPU RTF and P95 chunk latency than Zipformer, but did not generalize well to unseen speakers, suggesting that low compute must be paired with pretrained acoustic representations. 
+
+5.2 Performance Across Clinical Etiologies and Perceptual Characteristics 
+
+Breaking errors down by clinical etiology (Figure 3) shows that Zipformer E19 performed best on Parkinson’s Disease and ALS (CERs consistently below 20%), where acoustic patterns remain relatively stable. In contrast, Cerebral Palsy and Down Syndrome were the hardest groups, at 36.0% and 40.5% WER (28.9% and 31.1% CER), consistent with their greater articulatory and timing variability. To look past broad clinical labels, we manually audited 437 recordings from the 501-utterance evaluation set across perceptual dimensions of clarity, articulation, fluency, and speech rate (protocol 5Table 4. ASR performance across manually annotated perceptual speech characteristics ( n ≥ 16) on the 501-utterance evaluation cohort. Lower WER and CER (%) indicate better recognition.                                                                  
+
+> Perceptual Characteristic nZipformer E19 (Ours) FastConformer Nemotron INT4 WER CER WER CER WER CER
+> Clear 152 19.30 13.78 40.15 25.32 33.03 24.70 Slow 21 21.02 14.36 42.05 25.83 28.30 23.46 Muffled 30 23.08 14.64 40.00 24.77 38.46 26.56 Drowsy 25 28.68 21.18 67.55 45.43 49.81 39.61 Imprecise articulation 19 33.56 25.98 77.18 51.08 77.85 68.69 Stammered 16 33.95 26.18 72.84 49.34 70.37 60.13 Slurred 48 35.30 26.77 68.05 47.24 62.30 54.15 Unclear 46 57.28 44.52 89.74 65.93 90.40 81.01
+
+in Appendix D). Table 4 compares Zipformer E19 against FastConformer [18] and Nemotron INT4 across the eight main perceptual categories ( n ≥ 16; rare categories with n ≤ 7 are in Appendix D). Zipformer E19 beats both baselines in every category, by 7–44 percentage points in WER. Crucially, errors track perceived speech clarity closely: Zipformer WER jumps from 19.30% on Clear (n = 152) and 21.02% on Slow (n = 21) speech to 33.56–35.30% on Imprecise , Stammered , and Slurred speech, reaching 57.28% (44.52% CER) on Unclear speech ( n = 46). 
+
+## 6 Discussion 
+
+Our experiments highlight four practical lessons for building real-time dysarthric ASR. First, do-main adaptation matters more than model size . Fine-tuning a compact 66.1M-parameter causal Zipformer with randomized chunk sizes and digit-token transplantation clearly outperformed Fast-Conformer and Nemotron INT4 on the same 501-utterance set, while off-the-shelf Moonshine v2 reached 67.78–74.71% WER on a separate 57-recording set (Appendix B). Architecture alone does not solve disordered speech; direct exposure to dysarthric acoustics is essential. Second, accuracy and output stability pull in opposite directions . Switching from greedy decoding to 4-path beam search with 1.28 s tail padding cut local WER by over 2.5% absolute without retraining. However, beam search revises partial hypotheses as new chunks arrive, widening the gap between the first visible word and the first stable word (TTFT-stable) [20]. For someone using a speech interface, a slightly slower transcript that stays put is often more helpful than an instant transcript that keeps flickering. Third, raw CPU speed cannot replace pretraining . Mixed-precision INT8 ONNX export allowed our Zipformer to stream smoothly on CPU. While our 2.70M-parameter Cadrate ASR prototype pushed CPU latency and memory state even lower (249 KiB), training from scratch left it unable to generalize to unseen dysarthric speakers. Low compute cost is only useful once recognition accuracy crosses a practical threshold. Finally, clinical labels hide wide variations in speech clarity . Our manual audit of 437 recordings showed that WER tracks perceived vocal clarity (19.30% on clear vs. 57.28% on unclear speech) at least as closely as medical diagnosis. Standardizing perceptual benchmarks alongside clinical etiologies can help pinpoint where streaming decoders break down. 
+
+## 7 Conclusion and Future Directions 
+
+We presented a domain-adapted causal Zipformer for SAPC2 Track 2, combining multi-chunk fine-tuning, digit-token extension, and synthetic speech augmentation. Our submission achieved 22.18% CER and 31.73% WER on official Test1, substantially outperforming the 34.59% CER baseline, with median TTFT-stable of 1.38 s and TTLT of 117 ms. On a 100-recording local subset, beam-4 decoding further reduced WER to 19.47%. Our perceptual analysis revealed persistent challenges with unclear, slurred, and imprecisely articulated speech, while Cadrate ASR highlighted the trade-off between computational efficiency and recognition accuracy. 6Future work will focus on improving robustness across diverse speech characteristics, reducing stable-output latency, and developing lightweight architectures that generalize reliably to unseen speakers. Ultimately, accessible streaming ASR must deliver not only fast predictions, but accurate and stable recognition for people with diverse speech impairments. 
+
+## Acknowledgments and Disclosure of Funding 
+
+We thank the organizers of the Speech Accessibility Project Challenge 2 (SAPC2) for providing the dataset, baseline infrastructure, and evaluation platform. We also thank the Department of Computer Science and Engineering (CSE) at Khulna University of Engineering and Technology (KUET) for their research support. The authors declare no external funding or competing financial interests. 
+
+## References 
+
+[1] Nenad Banfic, David Fan, Kunal Vaishnavi, Sam Kemp, Sunghoon Choi, Rui Ren, Sayan Shaw, and Meng Tang. Pushing the limits of on-device streaming ASR: A compact, high-accuracy English model for low-latency inference. arXiv preprint arXiv:2604.14493 , 2026. doi:10.48550/arXiv.2604.14493. [2] Ilja Baumann, Dominik Wagner, Korbinian Riedhammer, and Tobias Bocklet. Pathology-aware speech encoding and data augmentation for dysarthric speech recognition. In Proceedings of Interspeech 2025 ,pages 3289–3293, 2025. doi:10.21437/Interspeech.2025-2724. [3] Alexandre Ducorroy and Rachid Riad. Robust fine-tuning of speech recognition models via model merging: application to disordered speech. In Proceedings of Interspeech 2025 , pages 3279–3283, 2025. doi:10.21437/Interspeech.2025-182. [4] Alex Graves. Sequence transduction with recurrent neural networks. arXiv preprint arXiv:1211.3711 ,2012. [5] Wei Han, Zhengdong Zhang, Yu Zhang, Jiahui Yu, Chung-Cheng Chiu, James Qin, Anmol Gulati, Ruoming Pang, and Yonghui Wu. ContextNet: Improving convolutional neural networks for automatic speech recognition with global context. In Proceedings of Interspeech , pages 3610–3614, 2020. [6] Sanjid Hasan and Md. Abdur Rahman. Tokenizer transplantation: Mitigating autoregressive collapse in edge-efficient Bengali ASR. arXiv preprint arXiv:2607.09598 , 2026. doi:10.48550/arXiv.2607.09598. Accepted at MusIML Workshop, ICML 2026. [7] Sanjid Hasan, Risalat Labib, A H M Fuad, and Bayazid Hasan. Make it hard to hear, easy to learn: Long-form Bengali ASR and speaker diarization via extreme augmentation and perfect alignment. arXiv preprint arXiv:2602.23070 , 2026. doi:10.48550/arXiv.2602.23070. [8] Mark Hasegawa-Johnson, Xiuwen Zheng, Heejin Kim, Clarion Mendes, Meg Dickinson, Erik Hege, Chris Zwilling, Marie Moore Channell, Laura Mattie, Heather Hodges, Lorraine Ramig, Mary Bellard, Mike Shebanek, Leda Sarı, Kaustubh Kalgaonkar, David Frerichs, Jeffrey P. Bigham, Leah Findlater, Colin Lea, Sarah Herrlinger, Peter Korn, Shadi Abou-Zahra, Rus Heywood, Katrin Tomanek, and Bob MacDonald. Community-supported shared infrastructure in support of speech accessibility. Journal of Speech, Language, and Hearing Research , 67(11):4162–4175, 2024. doi:10.1044/2024_JSLHR-24-00122. [9] hexgrad. Kokoro-82M: An open-weight text-to-speech model. Hugging Face model card, 2025. URL https://huggingface.co/hexgrad/Kokoro-82M. [10] k2-fsa contributors. icefall: Speech recognition recipes. GitHub repository, 2026. URL https://github.com/ k2-fsa/icefall. Accessed November 2, 2026. [11] k2-fsa contributors. sherpa-onnx. Software and documentation, 2026. URL https://k2-fsa.github.io/sherpa/ onnx/. Accessed November 2, 2026. [12] Heejin Kim, Mark Hasegawa-Johnson, Adrienne Perlman, Jon Gunderson, Thomas S. Huang, Kenneth Watkin, and Simone Frame. Dysarthric speech database for universal access research. In Proceedings of Interspeech , pages 1741–1744, 2008. [13] Samuel Kriman, Stanislav Beliaev, Boris Ginsburg, Jocelyn Huang, Oleksii Kuchaiev, Vitaly Lavrukhin, Ryan Leary, Jason Li, and Yang Zhang. QuartzNet: Deep automatic speech recognition with 1D time-channel separable convolutions. In IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP) , pages 6124–6128, 2020. [14] Manjunath Kudlur, Evan King, James Wang, and Pete Warden. Moonshine v2: Ergodic stream-ing encoder ASR for latency-critical speech applications. arXiv preprint arXiv:2602.12241 , 2026. doi:10.48550/arXiv.2602.12241. [15] Somshubra Majumdar, Jagadeesh Balam, Oleksii Hrinchuk, Vitaly Lavrukhin, Vahid Noroozi, and Boris Ginsburg. Citrinet: Closing the gap between non-autoregressive and autoregressive end-to-end models for automatic speech recognition. arXiv preprint arXiv:2104.01721 , 2021. 
+
+7[16] Daniel S. Park, William Chan, Yu Zhang, Chung-Cheng Chiu, Barret Zoph, Ekin D. Cubuk, and Quoc V. Le. SpecAugment: A simple data augmentation method for automatic speech recognition. In Proceedings of Interspeech , pages 2613–2617, 2019. doi:10.21437/Interspeech.2019-2680. [17] Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya Sutskever. Robust speech recognition via large-scale weak supervision. In Proceedings of the 40th International Conference on Machine Learning (ICML) , volume 202 of Proceedings of Machine Learning Research ,pages 28492–28518, 2023. [18] Dima Rekesh, Nithin Rao Koluguri, Samuel Kriman, Somshubra Majumdar, Vahid Noroozi, He Huang, Oleksii Hrinchuk, Krishna Puvvada, Ankur Kumar, Jagadeesh Balam, and Boris Ginsburg. Fast Conformer with linearly scalable attention for efficient speech recognition. In IEEE Automatic Speech Recognition and Understanding Workshop (ASRU) , 2023. doi:10.48550/arXiv.2305.05084. [19] Frank Rudzicz, Aravind Kumar Namasivayam, and Talya Wolff. The TORGO database of acoustic and articulatory speech from speakers with dysarthria. Language Resources and Evaluation , 46:523–541, 2012. doi:10.1007/s10579-011-9145-0. [20] Yuan Shangguan, Jian Li, Qiao Liang, Raziel Alvarez, and Ian McGraw. Dissecting user-perceived latency of on-device E2E speech recognition. In Proceedings of Interspeech , pages 4553–4557, 2021. doi:10.21437/Interspeech.2021-1922. [21] Speech Accessibility Project Challenge 2. SAPC-template: Track 2 streaming ASR starting kit. GitHub repository, 2026. URL https://github.com/xiuwenz2/SAPC-template. Track 2 starting kit; accessed November 2, 2026. [22] Speech Accessibility Project Challenge 2. Speech Accessibility Project Challenge 2, 2026. URL https: //xiuwenz2.github.io/SAPC2-website/. Accessed November 2, 2026. [23] Kaito Takahashi, Keigo Hojo, Toshimitsu Sakai, Yukoh Wakabayashi, and Norihide Kitaoka. Fine-tuning Parakeet-TDT for dysarthric speech recognition in the Speech Accessibility Project Challenge. In 
+
+Proceedings of Interspeech 2025 , pages 3304–3308, 2025. doi:10.21437/Interspeech.2025-1484. [24] Tianyi Tan, Xinan Chen, Xiaohuai Le, Wenzhi Fan, Xianjun Xia, Chuanzeng Huang, and Jing Lu. CBA-Whisper: Curriculum learning-based AdaLoRA fine-tuning on Whisper for low-resource dysarthric speech recognition. In Proceedings of Interspeech 2025 , pages 3309–3313, 2025. doi:10.21437/Interspeech.2025-1705. [25] Rosanna Turrisi, Arianna Braccia, Marco Emanuele, Simone Giulietti, Maura Pugliatti, Mariachiara Sensi, Luciano Fadiga, and Leonardo Badino. EasyCall corpus: A dysarthric speech dataset. In Proceedings of Interspeech , pages 41–45, 2021. [26] Dominik Wagner, Ilja Baumann, Natalie Engert, Seanie Lee, Elmar Nöth, Korbinian Riedhammer, and Tobias Bocklet. Personalized fine-tuning with controllable synthetic speech from LLM-generated tran-scripts for dysarthric speech recognition. In Proceedings of Interspeech 2025 , pages 3294–3298, 2025. doi:10.21437/Interspeech.2025-2155. [27] Shiyao Wang, Jiaming Zhou, Shiwan Zhao, and Yong Qin. A self-training approach for Whisper to enhance long dysarthric speech recognition. In Proceedings of Interspeech 2025 , pages 3299–3303, 2025. doi:10.21437/Interspeech.2025-934. [28] Zengwei Yao, Liyong Guo, Xiaoyu Yang, Wei Kang, Fangjun Kuang, Yifan Yang, Zengrui Jin, Long Lin, and Daniel Povey. Zipformer: A faster and better encoder for automatic speech recognition. In 
+
+International Conference on Learning Representations , 2024. [29] Xiuwen Zheng, Bornali Phukon, Jonghwan Na, Ed Cutrell, Kyu J. Han, Mark Hasegawa-Johnson, Pan-Pan Jiang, Aadhrik Kuila, Colin Lea, Bob MacDonald, Gautam Mantena, Venkatesh Ravichandran, Leda Sari, Katrin Tomanek, Chang D. Yoo, and Chris Zwilling. The Interspeech 2025 Speech Accessibility Project Challenge. In Proceedings of Interspeech 2025 , pages 3269–3273, 2025. doi:10.21437/Interspeech.2025-566. 
+
+8A Cadrate ASR: Architectural and Mathematical Specifications  
+
+> Figure 4. Detailed architecture, pathway roles, gated causal fusion equations, and persistent streaming state breakdown of Cadrate ASR.
+
+This appendix provides the complete mathematical formulation of our proposed Cadrate ASR proto-type, including its acoustic frontend, gated depthwise dilated convolutional blocks, slow recurrent contextual pathway, causal cross-rate feature fusion, CTC decoding, and streaming state memory complexity, supplementing Section 4.2. 
+
+A.1 Acoustic Frontend and Frame Grouping 
+
+The model receives mono audio sampled at 16 kHz and extracts 80-dimensional log-Mel filterbank features using a 25-ms analysis window and a 10-ms frame shift: 
+
+F = [ f1, . . . , fN ], ft ∈ R80 . (1) To reduce the temporal rate early, four consecutive feature frames are concatenated into a 320-dimensional vector and projected into a 256-dimensional embedding space: 
+
+gt = [ f4t−3; f4t−2; f4t−1; f4t ] ∈ R320 , xt = SiLU (LN (gt )Ws + bs) . (2) This reduces the acoustic feature rate from 100 Hz to 25 Hz while preserving fine-grained intra-group frame dynamics. 
+
+A.2 Gated Depthwise Convolutional Blocks 
+
+Both the fast and slow pathways employ gated depthwise temporal convolutional blocks. For an input representation xt , the block applies Layer Normalization, a linear expansion, and a sigmoid gating mechanism: 
+
+[at , bt ] = We LN (xt ) + be, ut = at ⊙ σ (bt ). (3) A causal depthwise convolution with kernel size k = 7 and dilation factor d ∈ { 1, 2, 4, 8} is then applied, followed by a SiLU activation, pointwise projection, and residual connection: 
+
+v1: T = DWConv k=7,d (u1: T ), yt = xt + Wp SiLU (vt ). (4) 
+
+A.3 Fast Acoustic Pathway, Slow Contextual Pathway, and Causal Cross-Rate Fusion 
+
+The fast acoustic pathway comprises eight convolutional blocks (two groups of four at 25 Hz). After the first four blocks, the slow pathway downsamples two consecutive fast frames to 12.5 Hz in a 9192-dimensional space and processes them through four causal convolutional blocks followed by a single-layer unidirectional GRU: 
+
+s(0) 
+
+> j
+
+= Wd [x2 j−1; x2 j] + bd , h j = GRU 
+
+
+
+s(4) 
+
+> j
+
+, h j−1
+
+
+
+, h j ∈ R192 . (5) To maintain strict causality during cross-rate fusion back into the 25-Hz pathway, odd and even fast frames align with c2 j−1 = h j−1 and c2 j = h j, respectively: 
+
+γt = σ (Wgxt + bg), ext = xt + γt ⊙ Wcct . (6) 
+
+A.4 CTC Prediction, Streaming State Size, and Computational Complexity 
+
+The refined representations pass through a softmax layer trained with the Connectionist Temporal Classification (CTC) loss: 
+
+Pt = Softmax (Wo LN (ext ) + bo) , LCTC = − log ∑
+
+> π∈B−1(y)
+> T
+
+# ∏
+
+> t=1
+
+P(πt | X). (7) For a convolutional block with kernel size k = 7 and dilation d, the causal cache requires Lcache =(k − 1)d past activations per channel. Across all 12 convolutional blocks (two 4-block fast stacks with 
+
+Cf = 256 and one 4-block slow stack with Cs = 192) plus the 192-D GRU state and 192-D retained fusion state, the exact persistent state size is: 
+
+Nstate = 2(256 )( 6)( 1 + 2 + 4 + 8) + ( 192 )( 6)( 1 + 2 + 4 + 8) + 192 + 192 
+
+= 63 ,744 values ≈ 249 KiB (FP32) . (8) Ignoring constant block factors, the asymptotic time complexity scales linearly with sequence length (Ts ≈ Tf /2): 
+
+CCadrate = O Tf (C2 
+
+> f
+
++ kC f +Cf V ) + Ts(Cf Cs +C2 
+
+> s
+
++ kC s) . (9) The convolutional modules relate to 1D separable designs in QuartzNet [13] and Citrinet [15], while our dual-rate recurrent context mechanism adapts the global context motivation of ContextNet [5] to strict fixed-state causal streaming. Table 5 provides an extended side-by-side comparison with Zipformer [28]. 
+
+Table 5. Extended architectural comparison between Zipformer and Cadrate ASR.               
+
+> Design Aspect Zipformer [28] Cadrate ASR (Ours)
+> Encoder organization Multirate Transformer (6 stacks) Two-pathway causal CNN–GRU Temporal resolutions 50, 25, 12.5, 6.25, 12.5, and 25 Hz 25-Hz fast pathway and 12.5-Hz slow path-way Primary temporal op. Self-attention and nonlinear attention Gated depthwise dilated convolution Contextual memory Attention-based context aggregation Unidirectional GRU with persistent state Normalization / Act. BiasNorm and Swoosh activations LayerNorm and SiLU Inference state Cached attention states + RNN-T predictor Fixed 249 KiB conv/GRU state + last token
+
+## B Moonshine Benchmarks and Zipformer Decoding Ablations 
+
+B.1 Off-the-Shelf Moonshine and Zipformer Exploratory Benchmarks 
+
+To establish an off-the-shelf baseline prior to domain adaptation, we evaluated Moonshine v2 streaming variants [14] and an unadapted streaming Zipformer on a separate 57-recording local cohort (Tables 6 and 7). Without SAPC2 domain fine-tuning, all off-the-shelf models suffered severe recognition degradation (67.78–74.71% WER). Furthermore, while Moonshine Tiny and Small emitted initial tokens within 62–124 ms, frequent hypothesis revisions delayed their stable-first-word proxies to 2.98–4.25 s. 10 Table 6. Zero-shot recognition accuracy on the separate 57-recording exploratory evaluation cohort. 
+
+Model Configuration n WER (%) CER (%) 
+
+Moonshine ONNX 57 67.78 46.64 Moonshine greedy 57 73.11 52.67 Off-the-shelf Zipformer 57 73.32 51.67 Moonshine Small (pre-fix) a 57 74.71 62.39 
+
+> aHistorical result prior to rolling-buffer correction, retained for experimental completeness.
+
+Table 7. Exploratory streaming latency measurements (in ms, referenced to audio-send start) on 57 local recordings. 
+
+Configuration n First Output (ms) Stable Proxy (ms) TTLT (ms) 
+
+Moonshine ONNX 57 2336 2736 131 Moonshine greedy 57 2806 2825 285 Moonshine Tiny 57 62 2986 671 Moonshine Small 57 124 4252 3325 Moonshine other 57 146 4139 3824 Moonshine greedy output 57 2817 2825 306 Off-the-shelf Zipformer 57 2495 2906 546 
+
+B.2 Zipformer 15-Configuration Decoding and Padding Sweep 
+
+Table 8 details our 15-configuration local ablation on 100 development recordings evaluating numer-ical precision (INT8 vs. FP32), beam width (4, 6, 8, 12), blank penalties, and tail padding. INT8 4-path modified beam search reduced WER from 22.02% (greedy) to 19.47% (12.59% CER) while running 2 .9× faster than FP32 beam-4 (157 s vs. 457 s). Adding 1.28 s of end-of-utterance padding yielded the best overall accuracy (19.44% WER, 12.58% CER) by preventing premature truncation of prolonged dysarthric syllables. 
+
+Table 8. Local Zipformer decoding, precision, blank penalty, and tail-padding sweep on 100 development recordings. 
+
+Decoding Configuration WER (%) CER (%) Total Decode Time (s) 
+
+INT8, beam 4, pad 1.28 s 19.44 12.58 277 INT8, beam 4 19.47 12.59 157 INT8, beam 4, blank 0.5 19.53 12.64 183 INT8, beam 6 19.53 12.72 1086 INT8, beam 4, blank 0.25 19.54 12.65 180 FP32, beam 4 19.64 12.82 457 FP32, beam 8 19.67 12.81 553 INT8, beam 12 19.73 12.88 1496 INT8, beam 4, pad 0.64 s 19.96 12.84 214 INT8, beam 4, blank 0.75 20.27 13.43 204 FP32, greedy 21.83 14.53 269 FP32, greedy, blank 0.5 21.92 14.60 409 INT8, greedy baseline 22.02 14.70 140 FP32, greedy, blank 1.0 22.55 15.44 2799 FP32, greedy, blank 2.0 24.83 17.72 513 
+
+## C Deterministic 6-Stage Acoustic Distortion Pipeline 
+
+To evaluate acoustic hardening against severe channel and environmental distortions [7], we imple-mented a sequential 6-stage signal processing pipeline detailed in Section 3: 1. Gaussian Noise: Additive white Gaussian noise ( σ = 0.02) simulating microphone pre-amp hiss. 2. Time Stretching: A 0 .9× phase-vocoder temporal stretch simulating slowed, labored syllable production. 11 3. Pitch Shifting: An upward shift of +2 semitones introducing vocal tract length variation. 4. Low-Pass Filtering: A 6th-order Butterworth filter (4000 Hz cutoff) replicating narrowband edge microphones. 5. Discrete Echo: A single-tap reflection (0 .25 s delay, 0 .4 amplitude decay). 6. Multi-Tap Reverberation: A simulated room impulse response with five cascading delays (0 .03 s to 0 .22 s) and exponentially decaying gains. 
+
+## D Perceptual Speech Annotation Protocol and Rare Subgroups 
+
+A total of 437 utterances from the 501-recording evaluation set were manually audited through re-peated listening by the authors and categorized along non-mutually-exclusive auditory dimensions: in-telligibility ( Clear , Unclear , Unintelligible ), articulation ( Slurred , Imprecise articulation , Mumbled ), fluency ( Stammered , Shaky ), prosody ( Slow , Drowsy ), and channel quality ( Muffled , Low volume ). Listening criteria were calibrated using dysarthric speech examples and post-stroke/neurological refer-ence recordings; these tags represent descriptive auditory observations rather than clinical diagnoses. Table 9 reports ASR performance on the four rare perceptual categories ( n ≤ 7). 
+
+Table 9. ASR performance on low-frequency perceptual speech categories ( n ≤ 7).                                      
+
+> Perceptual Characteristic nZipformer E19 (Ours) FastConformer Nemotron INT4 WER CER WER CER WER CER
+> Low volume 738.24 34.77 55.88 40.80 47.06 43.10 Shaky 748.05 33.14 75.32 49.86 75.32 67.99 Mumbled 440.30 29.70 79.10 52.73 79.10 71.21 Unintelligible speech 366.67 55.89 87.04 63.88 96.30 94.68
+
+12

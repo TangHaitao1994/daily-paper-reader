@@ -1,0 +1,632 @@
+Title: SHEMA: Learning to Listen with Temporal-Depth Prefixes for Frozen SpeechLLMs
+
+URL Source: https://arxiv.org/pdf/2612.03229v1
+
+Published Time: Thu, 03 Dec 2026 02:13:04 GMT
+
+Number of Pages: 13
+
+Markdown Content:
+## SHEMA: Learning to Listen with Temporal-Depth Prefixes for Frozen SpeechLLMs 
+
+Yunsu Kim 
+
+Department of Artificial Intelligence Sungkyunkwan University 
+
+diakys@g.skku.edu 
+
+Eunil Park *
+
+Department of Applied Artificial Intelligence Sungkyunkwan University 
+
+eunilpark@skku.edu 
+
+Abstract 
+
+Existing SpeechLLM adaptation methods pri-marily focus on improving language model reasoning, while largely overlooking how in-coming speech is represented during streaming. We propose SHEMA, a listening-centric frame-work that steers intermediate speech repre-sentations through temporal-depth-conditioned prefixes. A lightweight prefix generator is trained solely with downstream response su-pervision, keeping both the speech encoder and LLM decoder frozen. Across two Speech-LLM backbones and three tasks, SHEMA con-sistently outperforms parameter-matched en-coder LoRA, while achieving competitive per-formance with LLM-side LoRA in several set-tings. Representation analyses reveal multi-dimensional perturbations that remain distin-guishable through the frozen LLM decoder. Inference-time interventions further confirm their functional importance, highlighting the effectiveness of steering how SpeechLLMs lis-ten rather than modifying how they reason. 
+
+1 Introduction 
+
+Recent Speech Large Language Models (Speech-LLMs) have evolved beyond speech transcription toward directly performing question answering, di-alogue, and reasoning from speech input (Zhang et al., 2023; Chu et al., 2024; Tang et al., 2024). A typical SpeechLLM processes incoming speech through a speech encoder and passes the resulting representations to a language model for reasoning and response generation. Recent omni-modal mod-els further adopt streaming speech encoders (Ma et al., 2025; Xu et al., 2025; Wang et al., 2025), enabling speech to be processed incrementally as it arrives. Task-specific adaptation of SpeechLLMs often focuses on fine-tuning language-model-side com-ponents to improve reasoning and response genera-tion (Das et al., 2024; Shan et al., 2025). However, 
+
+> *
+
+Corresponding author. Speaker                             
+
+> The meeting.. was moved.. to Friday. Shall we
+> Reschedule ?
+> Listener
+> ?
+> t = 0
+> t=1
+> t=2
+> t=3
+> (a) A speaker produces an utterance in sequential chunks, and th elistener adapts
+> how they listen as each chunk arrives.
+> (b) Instead of modifying decoder -side reasoning ,we steer speech representations
+> inside the frozen encoder .
+> Speech
+> Encoder
+> LLM
+> Decoder
+> Speech Encoder
+> PP
+> t = 0 t = 1
+> LLM
+> Decoder
+> Prior work
+> SHEMA (Ours)
+> Fixed listening
+> LLM reasoning
+> during listening
+> Steer listening over
+> time & layer depth
+
+Figure 1: Motivation for SHEMA . (a) Human listen-ing dynamically varies as speech unfolds, rather than following a fixed processing pattern. (b) Unlike decoder-centered adaptation, SHEMA steers intermediate speech representations across time and encoder depth while keeping the pretrained SpeechLLM frozen. 
+
+response quality depends not only on how the lan-guage model reasons, but also on how speech is represented before reaching it. As illustrated in Figure 1(a), human listening is a dynamic process in which the way incoming speech is perceived can vary as an utterance unfolds. This perspective raises a fundamental question: 
+
+Can we improve a SpeechLLM’s responses by adapting how it listens over time? 
+
+A common approach to speech encoder adapta-tion is to update encoder parameters using meth-ods such as LoRA (Hu et al., 2022). Prior studies have also explored prompt tuning by introducing learnable prompts into intermediate encoder lay-ers (Liu et al., 2022; Jia et al., 2022; Yang et al., 2025). However, these approaches typically ap-ply adaptations shared across temporal positions, without explicitly varying them as speech unfolds. Moreover, existing speech prompt tuning methods primarily target specific speech tasks, such as ASR, 1arXiv:2612.03229v1 [cs.CL] 2 Dec 2026 or introduce speech-derived prompts at the LLM input. In contrast, we explore whether a frozen speech encoder can process different parts of an ut-terance with distinct representation biases without modifying its pretrained weights. To this end, we propose SHEMA , a listening-centric adaptation framework that steers intermedi-ate speech representations according to temporal position and encoder depth. As illustrated in Fig-ure 1(b), SHEMA generates lightweight temporal– depth prefixes that temporarily participate in en-coder self-attention, allowing the same frozen en-coder to process different speech segments with dif-ferent representation biases. Trained solely through downstream response supervision, SHEMA adapts the listening process without modifying the pre-trained SpeechLLM weights. Across two SpeechLLM backbones and three speech reasoning/QA tasks, SHEMA outperforms parameter-matched LoRA (Hu et al., 2022) and deep prompt tuning (Liu et al., 2022) in all six settings, while outperforming higher-rank LoRA in five settings. Our analyses reveal window-dependent perturbation directions and broader ef-fective perturbation geometry before the LLM. Fur-thermore, inference-time rank truncation shows that preserving multiple perturbation directions is important for prediction in most settings. Our contributions are summarized as follows: • Listening-centric adaptation for frozen SpeechLLMs. We propose SHEMA , which steers intermediate speech representations across time and encoder depth using lightweight prefixes while keeping the pretrained Speech-LLM backbone frozen. • Parameter-efficient adaptation. Across two SpeechLLM backbones and three downstream tasks, SHEMA outperforms parameter-matched LoRA and deep prompt tuning in all six settings. • Functional characterization of temporal steer-ing. We characterize SHEMA’s representation changes from intermediate encoder layers to the frozen LLM decoder and demonstrate the func-tional importance of multidimensional perturba-tions through inference-time interventions. 
+
+2 Related Work 
+
+2.1 Thinking While Listening in Streaming Speech Models 
+
+Recent SpeechLLMs enable continuous speech pro-cessing and full-duplex interaction (Ma et al., 2025; Défossez et al., 2024; Wang et al., 2025; Xu et al., 2025; Chiang et al., 2026), while other studies in-vestigate concurrent reasoning during speech re-ception (Shih et al., 2026; Wu et al., 2026). Un-like these approaches, SHEMA adapts intermedi-ate speech representations within a frozen encoder without modifying LLM reasoning or decoding procedures. 
+
+2.2 Prompt-based Adaptation of Speech Models 
+
+Prefix-Tuning and P-Tuning v2 introduce contin-uous prompts across Transformer layers (Li and Liang, 2021; Liu et al., 2022), while deep visual prompt tuning extends layer-wise prompt injection to vision encoders (Jia et al., 2022). These methods typically learn prompts that remain fixed for a given layer across input positions, rather than explicitly conditioning them on temporal progression. Prompt-based adaptation has also been explored for speech encoders, including non-native speech recognition, code-switching ASR, and speaker ver-ification (Yoon et al., 2023; Yang et al., 2025; Li et al., 2024). These approaches primarily optimize prompts for task-specific speech encoders, without explicitly conditioning layer-wise interventions on streaming temporal positions. Another line of work transforms speech into continuous prompts for language models (Liang et al., 2025; Baskar et al., 2024; Deng et al., 2025). These approaches primarily adapt the speech-to-LLM interface by supplying speech-derived repre-sentations as language model inputs, rather than di-rectly steering intermediate speech encoder layers. In contrast, SHEMA generates temporal–depth-conditioned prefixes within the frozen streaming speech encoder and optimizes them solely through downstream LLM response supervision. 
+
+3 Method 
+
+3.1 Problem Formulation 
+
+A streaming SpeechLLM processes an input speech sequence x as a sequence of temporally ordered native speech windows (Xu et al., 2025; Wang et al., 2w0(t = 0)  w1(t = 1)  w2(t = 2)    
+
+> Input speech
+> (streaming audio )
+
+. . . 
+
+> wT(t = T)
+> Frozen Speech Streaming Encoder
+> Encoder layer 1
+> P
+> Encoder layer ℓ-1
+> Encoder layer ℓ-1
+
+. . .                  
+
+> Encoder layer 1
+> P
+> Encoder layer ℓ-1
+> Encoder layer ℓ-1
+> Encoder layer 1
+> P
+> Encoder layer ℓ-1
+> Encoder layer ℓ-1
+> Encoder layer 1
+> P
+> Encoder layer ℓ-1
+> Encoder layer ℓ-1
+> Prefix generator
+> temporal
+> Embedding et
+> layer
+> Embedding el
+> +
+> Linear ⟶ GELU ⟶ Linear
+> P0,ℓ P1,ℓ P2,ℓ PT,ℓ
+> Prefixes generated for different temporal
+> groups tand layers ℓ
+> Frozen LLM Decoder
+> P0,ℓ
+> Prefix token
+> (length 𝑚 )
+> Speech token s
+> (length 𝑁 )
+> 𝑯 0= [𝑷 𝟎,ℓ ; 𝑿 0] ∈ ℝ (𝒎+𝑵)×𝒅
+> Self -Attention
+> P0,ℓ
+> Layer output
+> P1,ℓ
+> Speech token s
+> (length 𝑁 )
+> 𝑯 1= [𝑷 1,ℓ ; 𝑿 1] ∈ ℝ (𝒎+𝑵)×𝒅
+> Self -Attention
+> P1,ℓ
+> Layer output
+> Prefix token
+> (length 𝑚 )
+
+. . .       
+
+> 𝑯 0𝑯 1𝑯 T
+> Append
+> Remove
+> Append
+> Remove
+> Encoder layer ℓ
+> 𝐭 = 𝟎 𝐭 = 𝟏 𝐭 = 2 𝐭 = T
+> Text Prompt
+
+Figure 2: Overview of SHEMA . Streaming speech is processed as temporally ordered groups by a frozen speech encoder, while a prefix generator produces lightweight prefixes conditioned on temporal position t and encoder layer 
+
+ℓ. At the target layer, each prefix is temporarily prepended to the current speech tokens, participates in self-attention within the same temporal group, and is then removed so that only the updated speech-token representations continue through the encoder. The resulting speech representations are finally passed to a frozen LLM decoder for response generation. 
+
+2025), 
+
+x = {x1, x 2, . . . , x T }. (1) We denote a pretrained SpeechLLM by an au-dio encoder E, a modality projector P , and a lan-guage decoder D. The encoder processes incoming speech windows sequentially and produces speech representations projected into the language model input space for downstream response generation. Let the pretrained backbone parameters be: 
+
+θ = {θE , θ P , θ D}, (2) and let ϕ denote the trainable parameters of the proposed prefix generator. During training, we keep θ fixed and optimize only ϕ using downstream response supervision. 
+
+3.2 Temporal–Depth Prefix Intervention 3.2.1 Prefix Generation 
+
+Let the hidden speech representation and the cor-responding prefix at temporal group t and encoder layer l:
+
+Ht,l ∈ RNt×da ,Pt,l ∈ RK×da , (3) where Nt is the number of speech tokens, da is the hidden dimension of the speech encoder, and K
+
+is the number of prefix vectors generated for each temporal–depth coordinate (t, l ).Prefix generation is conditioned solely on the temporal group index t and encoder layer index l.We assign a learnable temporal embedding etime 
+
+t to each temporal group and a learnable layer embed-ding elayer 
+
+l to each target encoder layer. The two embeddings are combined as 
+
+et,l = etime 
+
+t + elayer 
+
+l . (4) We define a lightweight prefix generator Gϕ,parameterized by ϕ, that maps the combined temporal–depth embedding et,l to K prefix vec-tors: 
+
+Pt,l = Gϕ(et,l ) ∈ RK×da . (5) The generator does not receive the speech con-tent or intermediate hidden representations as in-put. The same generator is shared across all tem-poral groups and target encoder layers. Therefore, 
+
+SHEMA does not independently learn a prefix for every time–layer pair, but instead learns a shared mapping from temporal and depth coordinates to prefix activations. This allows the intervention to vary across both the temporal progression of streaming speech and the representation hierarchy, while keeping the number of trainable parameters small. 33.2.2 Window-Grouped Layer-Local Intervention 
+
+Streaming speech encoders operate at different na-tive temporal resolutions, with each backbone pro-cessing speech using its own native audio-window duration. We group g consecutive native windows and assign them a shared temporal index: 
+
+t(i) = 
+
+ ig
+
+
+
+, (6) where i denotes the native window index. All na-tive windows within the same group share the same temporal embedding etime  
+
+> t(i)
+
+, and therefore the same temporal condition for a given encoder layer. A smaller group size allows the prefix to vary more frequently throughout the utterance, whereas a larger group size produces a more slowly varying intervention trajectory. For each temporal group t and target encoder layer l, the generated prefix Pt,l is introduced only within the self-attention computation of that layer (Li and Liang, 2021; Liu et al., 2022; Yang et al., 2025). Given the incoming speech representation 
+
+Ht,l , we prepend the prefix, apply the frozen en-coder layer, and remove the prefix positions after the layer computation: 
+
+eHt,l = [ Pt,l ; Ht,l ],
+
+eHt,l +1 = El( eHt,l ),Ht,l +1 = eHt,l +1 [K :] .
+
+(7) The prefix participates directly in self-attention and can influence how the original speech tokens interact, whereas the prefix tokens are removed before the representation is passed to the next layer. This prepend-and-strip operation preserves the original speech token sequence length and avoids cumulative growth when prefixes are in-serted across multiple layers. The effect of each prefix is carried forward through modified speech-token representations. 
+
+3.3 Response-Supervised Listening Adaptation 
+
+Training uses only the ground-truth response y of the downstream task with the standard autoregres-sive response loss, 
+
+Lresp = −
+
+> M
+
+X
+
+> i=1
+
+log pθ,ϕ (yi | y<i , x ) . (8) The pretrained backbone parameters θ remain fixed, while only the steering parameters ϕ are up-dated: 
+
+ϕ ← ϕ − η∇ϕLresp . (9) 
+
+4 Experiments 
+
+4.1 Experimental Setup Backbones. To evaluate SHEMA , we use two SpeechLLMs with distinct streaming architectures: Qwen2.5-Omni (Xu et al., 2025) and Freeze-Omni (Wang et al., 2025). Qwen2.5-Omni employs block-wise audio encoding with 2-second windows, whereas Freeze-Omni uses a stateful streaming en-coder with 160-ms input chunks connected to a frozen text LLM through an adapter. These differ-ences allow us to evaluate SHEMA across distinct temporal resolutions and streaming architectures. As SHEMA steers representations across succes-sive speech windows, it is primarily designed for native streaming encoders. Applying it to non-streaming encoders requires explicit speech seg-mentation, potentially reducing efficiency. 
+
+Datasets. We select tasks that require both under-standing spoken information and reasoning over it, allowing us to evaluate the importance of listening adaptation for downstream responses. We evalu-ate on HITOM (Wu et al., 2023), SLUE-SQA5 (Shon et al., 2023), and SocialMaze (Xu et al., 2026), covering reasoning and spoken question an-swering. HITOM and SocialMaze are converted to speech using Kokoro TTS (hexgrad, 2025), while SLUE-SQA5 uses real speech from Spo-ken Wikipedia. We standardize all datasets to 2,000/100/200 train/dev/test examples. Further de-tails on dataset construction and sampling are pro-vided in Appendix A. Each example is provided as a single continuous audio sequence, with temporal grouping performed only inside the model. 
+
+Baselines. We compare SHEMA with LoRA (Hu et al., 2022) applied to the speech encoder. Our primary LoRA baseline utilizes r = 8 and α =16 with a comparable parameter budget, and we additionally evaluate r = 16 to test the effect of increased capacity. 
+
+4.2 Experimental Details. 
+
+All methods use AdamW (Loshchilov and Hutter, 2019) with a learning rate of 1 × 10 −4, weight decay 0.01, gradient clipping at 1.0, and gradient accumulation over 8 examples. For SHEMA , we 4Qwen2.5-Omni Freeze-Omni                                                                               
+
+> Method Scale SocialMaze HITOM SLUE Method Scale SocialMaze HITOM SLUE Raw –.723/.445 .662/.560 .537/.415 Frozen –.001/.000 .105/.080 .076/.010 LLM LoRA r= 8 .965/.930 .940/.920 .648/.550 LLM LoRA r= 5 .950/.900 .892/.875 .622/.535 LoRA r= 8 .910/.820 .889/.830 .607/.510 LoRA r= 8 .907/.813 .718/.608 .477/.390 LoRA r= 16 .931/.850 .862/.817 .626/.530 LoRA r= 16 .930/.870 .760/.677 .503/.410
+> SHEMA
+> 2s .933/.867 .903/.880 .627/ .537
+> SHEMA
+> 4×.915/.830 .728/.635 .447/.375 4s .937 /.873 .920/.903 .620/.528 8×.925 /.850 .784/.708 .509 /.418
+> 6s .923/.847 .927 /.908 .628/.528 12 ×.918/.835 .786 /.710 .444/.360 8s .934/.868 .915/.892 .631 /.537 16 ×.902/.803 .776/.702 .479/.385
+
+Table 1: Test performance (F1/EM) on SocialMaze, HITOM, and SLUE-SQA5. All results are averaged over three random seeds (0, 1, and 2). Raw denotes the pretrained backbone without task-specific adaptation. Bold indicates the best performance among encoder adaptation methods under the matched parameter budget (LoRA r = 8 and SHEMA).                              
+
+> Model Dataset SHEMA (a) (b) (c) Qwen SocialMaze .937 .907 .920 .928 HITOM .927 .860 .899 .882 SLUE .631 .609 .596 .605 Freeze SocialMaze .925 .848 .909 .830 HITOM .786 .687 .704 .708 SLUE .509 .433 .489 .504
+
+Table 2: Ablation of prefix conditioning strategies. (a) Time-only conditioning; (b) layer-only conditioning; (c) content-aware conditioning. Values report mean token-level F1 over three random seeds. SHEMA and (a) use the temporal grouping with the highest mean F1 for each setting. Bold indicates the best performance per setting. 
+
+set K = 4 and use embedding dimension de = 64 
+
+for etime  
+
+> t
+
+and elayer  
+
+> l
+
+. We implement Gϕ as a two-layer MLP with hidden dimension dh = 467 for Qwen2.5-Omni and dh = 376 for Freeze-Omni, matching the parameter budget of LoRA r = 8 .Prefixes are injected into all encoder layers. We sweep temporal group sizes of g ∈ { 1, 2, 3, 4} for Qwen2.5-Omni and g ∈ { 4, 8, 12 , 16 } for Freeze-Omni, where g denotes the number of native win-dows per group. All methods are trained for two epochs, and the best checkpoint for each method is selected based on development-set F1. Further details are provided in Table 7 in Appendix B. 
+
+4.3 Evaluation Metrics 
+
+Since all three tasks involve free-form answer gen-eration with clearly defined reference answers, we adopt SQuAD-style token-level F1 and exact match (EM) as evaluation metrics (Rajpurkar et al., 2016). Predictions and references are normalized by low-ercasing, removing punctuation and articles ( a, an ,
+
+the ), and standardizing whitespace. F1 measures token-level overlap as the harmonic mean of preci-sion and recall, while EM requires an exact match between normalized predictions and references. 
+
+4.4 Main Results 
+
+Table 1 reports the F1 and EM scores across two SpeechLLM backbones and three downstream tasks. Under a comparable parameter budget, 
+
+SHEMA outperforms encoder LoRA ( r = 8 ) in all six backbone–task settings on both metrics, with particularly notable gains on HITOM. More-over, SHEMA achieves higher F1 than the higher-capacity encoder LoRA ( r = 16 ) in five of six settings, despite using fewer trainable parameters. The optimal temporal grouping varies across backbones and tasks, indicating that the appropriate temporal resolution depends on the listening con-text. Although LLM LoRA achieves higher perfor-mance, SHEMA remains competitive in several set-tings while keeping the LLM entirely frozen. These results demonstrate that temporal–depth condition-ing provides an effective and parameter-efficient means of adapting how frozen SpeechLLMs pro-cess incoming speech. 
+
+4.5 Ablation Study 
+
+We evaluate temporal–depth conditioning by com-paring SHEMA with three alternative strategies, as shown in Table 2. SHEMA consistently outper-forms time-only and layer-only conditioning across all six settings. Time-only conditioning causes sub-stantial degradation on Freeze-Omni, while layer-only conditioning underperforms across both back-5bones, highlighting the benefit of joint temporal– depth conditioning. To assess the necessity of content-dependent adaptation, we also evaluate a content-aware vari-ant that generates prefixes from the final hidden representations of the preceding temporal group. While achieving comparable performance in sev-eral settings, it generally underperforms SHEMA ,particularly on Freeze-Omni. Furthermore, content-aware conditioning introduces additional compu-tation and sequential dependencies during training and inference. These findings motivate our choice of temporal–depth conditioning as an effective and efficient approach to adapting the listening process of frozen SpeechLLMs. Further implementation details are provided in the Appendix C. 
+
+5 Analysis Frozen Speech Streaming Encoder                            
+
+> RQ1 –Encoder Layers
+> :How Does SHEMA Steer Speech Representations Across Time and Depth ?
+> Frozen LLM Decoder
+> RQ 2–Encoder Representations
+> :What Distinguishes SHEMA -Adapted Speech Representations ?
+> RQ 3–Decoder Representations
+> :How Are These Differences Transformed by the Frozen Decoder ?
+
+Figure 3: Overview of the three research questions. 
+
+We analyze SHEMA across three stages, as illus-trated in Figure 3. We first examine temporal–depth steering within the speech encoder layers (RQ1), then investigate the geometry and functional im-portance of the overall speech encoder representa-tions (RQ2). Finally, we trace how these changes are transformed through the frozen LLM decoder (RQ3). 
+
+5.1 RQ1: How Does SHEMA Steer Speech Representations Across Time and Depth? Temporal Representation Dynamics. We first examine how SHEMA alters speech representa-tions across temporal windows. For the same speech input, we define the frozen-relative pertur-bation as 
+
+δw,l = Hmethod 
+
+w,l − Hfrozen 
+
+w,l , (10) where w and l denote the temporal window and encoder layer, respectively. This perturbation iso-lates the representation changes induced by each adaptation method under identical speech input. 0 10 20 30 0510 15 20 25                                    
+
+> mid (L15) feature dim
+> Ours
+> 010 20 30 0510 15 20 25
+> only layer prompt
+> 010 20 30 0510 15 20 25
+> Lora r8
+> 010 20 30
+> window
+> 0510 15 20 25
+> late (L31) feature dim
+> 010 20 30
+> window
+> 0510 15 20 25
+> 010 20 30
+> window
+> 0510 15 20 25
+> 0.4
+> 0.2
+> 0.0 0.2 0.4
+> 20
+> 020
+> Qwen2.5-Omni · SocialMaze (test row 0) -- delta = H_method - H_frozen (x=window/time, y=feature dim) 010 20 30 0510 15 20 25 30
+> mid (L15) window
+> Ours
+> 010 20 30 0510 15 20 25 30
+> only layer prompt
+> 010 20 30 0510 15 20 25 30
+> Lora r8
+> 010 20 30
+> window
+> 0510 15 20 25 30
+> late (L31) window
+> 010 20 30
+> window
+> 0510 15 20 25 30
+> 010 20 30
+> window
+> 0510 15 20 25 30
+> 1.0
+> 0.5
+> 0.0 0.5 1.0
+> 1.0
+> 0.5
+> 0.0 0.5 1.0
+> Qwen2.5-Omni · SocialMaze (test row 0) -- window-to-window delta direction cosine similarity (cos(delta_w, delta_w'))
+
+Figure 4: Temporal representation perturbations on a representative Qwen2.5-Omni SocialMaze example. 
+
+Top: Feature-wise perturbations across temporal win-dows. Bottom: Pairwise cosine similarity of pertur-bation directions. Middle and late encoder layers are shown. 
+
+Figure 4 visualizes these perturbations across temporal windows and encoder layers. While DPT and LoRA exhibit relatively stable perturbation pat-terns, SHEMA shows pronounced changes across successive windows, suggesting more temporally differentiated representation steering. Additional visualiations for Freeze-Omni are provided in Ap-pendix Figure 7, and quantitative analyses of tem-poral variance and directional similarity are re-ported in Appendix D 
+
+Functional Importance of Temporal–Depth As-signments. While the preceding analysis shows that SHEMA induces distinct representation changes across temporal windows and encoder lay-ers, it remains unclear whether these variations are functionally important for prediction. To exam-ine this, we assess whether disrupting the learned temporal–depth assignments degrades performance through four inference-time interventions: Time-shuffled randomly permutes temporal prefixes per sample, Time-reversed reverses their order, Fixed-first repeats the first prefix across windows, and 
+
+Layer-shuffled permutes prefixes across encoder layers. Table 3 shows that all four interventions re-duce F1 across all six settings. Notably, layer 6Table 3: Effect of temporal–depth prefix interventions. Original reports token-level F1 (%), while (a)–(d) report changes in percentage points relative to Original. (a) Time-shuffled, (b) Time-reversed, (c) Fixed-first, and (d) Layer-shuffled. Q and F denote Qwen2.5-Omni and Freeze-Omni, respectively. F1 averaged (mean) over n=200 test samples per setting.                                    
+
+> Setting Original (a) (b) (c) (d)
+> Q / SocialMaze 94.25 -7.25 -10.50 -13.25 -20.00 Q / HITOM 92.25 -9.75 -16.35 -15.20 -14.90 Q/ SLUE 64.06 -1.04 -3.47 -4.31 -8.33 F / SocialMaze 94.25 -1.50 -2.00 -0.25 -24.25 F/ HITOM 82.05 -7.47 -11.65 -15.00 -30.97 F / SLUE 53.18 -1.80 -7.79 -2.59 -33.09
+
+shuffling causes the largest degradation in every setting, highlighting the importance of assigning prefixes to their learned encoder depths. Among temporal interventions, reversing the prefix order generally produces larger drops than random shuf-fling, suggesting that the learned temporal progres-sion matters beyond simply using distinct prefixes across windows. These findings demonstrate that SHEMA’s effectiveness depends on the learned temporal–depth assignments, rather than merely introducing additional prefix tokens. 
+
+5.2 RQ2: What Changes in the Speech Representations Produced by SHEMA? 
+
+While RQ1 examined representation changes across individual temporal windows and encoder layers, we now investigate the overall perturbation geometry at the encoder output ( HE ) and the LLM input ( HP ). Following Eq. (10), we construct token-level per-turbation matrices ∆HE and ∆HP by comparing adapted and frozen representations under identical speech inputs at the encoder and projector outputs, respectively. We measure their effective rank using the singular-value participation ratio: 
+
+reff (∆ H) = (P 
+
+> i
+
+σi)2
+
+P 
+
+> i
+
+σ2
+
+> i
+
+, (11) where σi denotes the singular values of the per-turbation matrix ∆H. A higher effective rank in-dicates that the perturbation is distributed across more effective directions rather than concentrated in a few dominant directions. 
+
+Representation Geometry. Table 4 shows that SHEMA achieves the highest effective rank at the encoder output ( HE ) in all six settings and 
+
+Table 4: Effective rank of representation perturbations at the encoder output ( HE ) and projector output ( HP ). Values are medians over 200 test samples. Bold indi-cates the highest rank per setting and stage.                                         
+
+> Stage Method SocialMaze HITOM SLUE Qwen2.5-Omni
+> HE
+> SHEMA 56.16 143.03 116.68
+> LoRA 853.83 91.66 60.54 LoRA 16 49.63 83.31 53.28
+> HP
+> SHEMA 147.53 207.97 152.84
+> LoRA 8109.77 133.38 99.18 LoRA 16 163.42 179.88 137.78
+> Freeze-Omni
+> HE
+> SHEMA 160.64 171.86 195.28
+> LoRA 8112.75 82.34 103.22 LoRA 16 124.97 80.93 103.24
+> HP
+> SHEMA 89.16 101.85 97.11
+> LoRA 865.14 87.11 65.07 LoRA 16 64.05 86.06 56.46
+
+at the LLM input ( HP ) in five. This indicates that SHEMA distributes its perturbations across a broader set of effective directions than LoRA. Rather than concentrating representation changes along a few dominant directions, SHEMA induces more multidimensional perturbations in the speech representations delivered to the frozen LLM. 
+
+Functional Importance of Multidimensional Perturbations. We further examine whether the broader perturbation geometry observed in SHEMA is functionally relevant to prediction. We truncate the perturbation at the LLM input ( ∆HP )to its top r ∈ { 1, 4, 16 , 64 , 256 , full } singular di-rections while preserving its original Frobenius norm. Figure 5 shows that SHEMA is generally more sensitive to severe rank truncation than LoRA, par-ticularly on reasoning tasks. Restoring additional directions substantially recovers SHEMA’s perfor-mance in these settings, whereas LoRA exhibits smaller changes. The effect is less consistent on SLUE-SQA5, where intermediate ranks can occa-sionally match or exceed the full-rank performance. Together, these findings suggest that SHEMA’s pre-dictions often depend on information distributed across multiple perturbation directions, although higher effective rank alone does not guarantee bet-ter task performance. Detailed quantitative results are provided in Table 8 in Appendix E. 70.60 0.75 0.90  
+
+> SocialMaze F1
+> Qwen2.5-Omni
+> 0.6 0.7 0.8 0.9
+> Freeze-Omni
+> 0.78 0.84 0.90
+> HITOM F1
+> 0.64 0.72 0.80
+> 0.56 0.60 0.64 0.68
+> SLUE-SQA5 F1
+> 0.3 0.4 0.5
+> x: r = 1, 4, 16, 64, 256, full
+> RQ3b: Rank-truncation recovery (F1 vs rank)
+> Ours LoRA-r8
+
+Figure 5: Rank-truncation recovery across six backbone– dataset settings. The x-axis denotes the retained pertur-bation rank r ∈ { 1, 4, 16 , 64 , 256 , full }.
+
+5.3 RQ3: How Does the Frozen Decoder Process These Changes? 
+
+We investigate how the representation perturba-tions identified in RQ2 evolve through the frozen LLM decoder. Following Eq. (10), we define the perturbation at decoder layer k as ∆Hk =
+
+Hmethod  
+
+> k
+
+− Hfrozen  
+
+> k
+
+, where k = 0 denotes the de-coder input and k = L the final layer. We measure the effective rank of ∆Hk using Eq. (11) and quan-tify its relative magnitude growth as 
+
+Rnorm (k) = ∥∆Hk∥F
+
+∥∆H0∥F
+
+. (12) This ratio measures how much the perturbation is amplified relative to its magnitude at the decoder input, rather than changes in the full hidden repre-sentation. 
+
+Perturbation Geometry Across Decoder Lay-ers. Table 5 shows that SHEMA exhibits higher perturbation effective rank than LoRA at both the decoder input and output across all six settings. In contrast, LoRA consistently exhibits greater rela-tive perturbation-norm growth. This indicates that SHEMA maintains a more multidimensional out-put perturbation despite lower relative amplifica-tion through the frozen decoder. Figure 6 further shows that effective rank gen-erally increases through decoder layers for both methods. Although LoRA temporarily surpasses SHEMA at intermediate layers in some settings, 150 300 450 600   
+
+> SocialMaze
+> reff
+> Qwen2.5-Omni
+> 60 120 180 240
+> Freeze-Omni
+> 200 400 600
+> HITOM
+> reff
+> 100 200 300 400 150 300 450
+> SLUE-SQA5
+> reff
+> 60 120 180 240
+> x: decoder layer (0 28)
+> RQ3: Decoder layer-wise trajectory of perturbation rank
+> Ours LoRA-r8
+> reversal (LoRA rank > Ours) square = final layer
+
+Figure 6: Effective rank of representation perturbations across frozen LLM decoder layers. Shaded regions indicate layers where LoRA exceeds SHEMA. Squares mark the final decoder layer. The x-axis spans decoder layers from input to output. Table 5: Perturbation geometry at the frozen decoder in-put ( r0) and output ( rL), with relative norm growth (Rnorm ). Values are means over 200 test samples (SHEMA / LoRA r8). Bold indicates the higher value. 
+
+Setting r0 rL Rnorm 
+
+Q / HITOM 203.0 /129.9 507.3 /461.2 6.75/ 10.23 
+
+Q / SocialMaze 147.5 /106.1 495.4 /435.1 5.45/ 6.00 
+
+Q / SLUE 152.7 /99.8 368.2 /365.1 5.94/ 6.96 
+
+F / HITOM 100.9 /84.6 242.1 /199.3 4.75/ 6.08 
+
+F / SocialMaze 89.2 /65.2 184.8 /154.5 4.05/ 4.21 
+
+F / SLUE 99.4 /66.1 166.3 /143.2 5.24/ 5.45 
+
+SHEMA recovers a higher effective rank at the out-put in all six settings. These results show that the broader perturbation geometry induced by SHEMA is not merely confined to the speech encoder, but remains distinguishable at the output of the frozen decoder. 
+
+6 Conclusion 
+
+We introduced SHEMA, which adapts frozen SpeechLLMs through temporal–depth-conditioned prefixes trained solely with response supervision. SHEMA outperforms parameter-matched encoder LoRA and conventional prompt tuning across six settings. Our analyses demonstrate temporally dif-ferentiated, multidimensional representation steer-ing that remains observable through the frozen LLM decoder. 87 Limitations 
+
+Our evaluation covers two SpeechLLM backbones and three tasks, two of which use TTS-synthesized speech, limiting generalization to real-world condi-tions. We partially address this limitation by includ-ing SLUE-SQA5, which contains natural speech. Furthermore, SHEMA conditions prefixes on tem-poral position and encoder depth rather than speech content, and thus does not fully realize context-adaptive listening. Nevertheless, our ablation re-sults show that content-aware conditioning pro-vides limited performance benefits while introduc-ing additional computational costs and sequential dependencies. Future work will explore incorporat-ing preceding speech context directly into the en-coder during pretraining, enabling more genuinely context-adaptive listening. 
+
+References 
+
+Murali Karthick Baskar, Andrew Rosenberg, Bhuvana Ramabhadran, Neeraj Gaur, and Zhong Meng. 2024. Speech prefix-tuning with RNNT loss for improving LLM predictions. In Interspeech 2024 , pages 1895– 1899. Cheng-Han Chiang, Xiaofei Wang, Linjie Li, Chung-Ching Lin, Kevin Lin, Shujie Liu, Zhendong Wang, Zhengyuan Yang, Hung-yi Lee, and Lijuan Wang. 2026. Shanks: Simultaneous hearing and thinking for spoken language models. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pages 8951– 8972. Yunfei Chu, Jin Xu, Qian Yang, Haojie Wei, Xipin Wei, Zhifang Guo, Yichong Leng, Yuanjun Lv, Jinzheng He, Junyang Lin, Chang Zhou, and Jingren Zhou. 2024. Qwen2-Audio Technical Report. arXiv preprint arXiv:2407.10759 .Nilaksh Das, Saket Dingliwal, Srikanth Ronanki, Rohit Paturi, Zhaocheng Huang, Prashant Mathur, Jie Yuan, Dhanush Bekal, Xing Niu, Sai Muralidhar Jayanthi, et al. 2024. Speechverse: A large-scale generalizable audio language model. Preprint , arXiv:2405.08295. Alexandre Défossez, Laurent Mazaré, Manu Orsini, Amélie Royer, Patrick Pérez, Hervé Jégou, Edouard Grave, and Neil Zeghidour. 2024. Moshi: A speech-text foundation model for real-time dialogue. arXiv preprint arXiv:2410.00037 .Keqi Deng, Guangzhi Sun, and Phil Woodland. 2025. Wav2Prompt: End-to-end speech prompt learning and task-based fine-tuning for text-based LLMs. In 
+
+Proceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association for Compu-tational Linguistics: Human Language Technologies (Volume 1: Long Papers) , pages 6940–6956. Associ-ation for Computational Linguistics. hexgrad. 2025. Kokoro-82M. Hugging Face model repository. Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen. 2022. LoRA: Low-rank adaptation of large language models. In International Conference on Learning Representations .Menglin Jia, Luming Tang, Bor-Chun Chen, Claire Cardie, Serge Belongie, Bharath Hariharan, and Ser-Nam Lim. 2022. Visual prompt tuning. In Computer Vision – ECCV 2022 .Xiang Lisa Li and Percy Liang. 2021. Prefix-tuning: Optimizing continuous prompts for generation. In 
+
+Proceedings of the 59th Annual Meeting of the Asso-ciation for Computational Linguistics and the 11th International Joint Conference on Natural Language Processing (Volume 1: Long Papers) , pages 4582– 4597. Association for Computational Linguistics. Zhe Li, Man-wai Mak, Hung-yi Lee, and Helen Meng. 2024. Parameter-efficient Fine-tuning of Speaker-Aware Dynamic Prompts for Speaker Verification. In 
+
+Interspeech 2024 , pages 2675–2679. Jinhua Liang, Xubo Liu, Wenwu Wang, Mark D. Plumbley, Huy Phan, and Emmanouil Benetos. 2025. Acoustic prompt tuning: Empowering large language models with audition capabilities. IEEE Transac-tions on Audio, Speech and Language Processing ,33:949–961. Xiao Liu, Kaixuan Ji, Yicheng Fu, Weng Tam, Zhengx-iao Du, Zhilin Yang, and Jie Tang. 2022. P-tuning: Prompt tuning can be comparable to fine-tuning across scales and tasks. In Proceedings of the 60th Annual Meeting of the Association for Computational Linguistics (Volume 2: Short Papers) , pages 61–68. Association for Computational Linguistics. Ilya Loshchilov and Frank Hutter. 2019. Decoupled weight decay regularization. In International Confer-ence on Learning Representations .Ziyang Ma, Yakun Song, Chenpeng Du, Jian Cong, Zhuo Chen, Yuping Wang, Yuxuan Wang, and Xie Chen. 2025. Language model can listen while speak-ing. In Proceedings of the AAAI Conference on Arti-ficial Intelligence , volume 39, pages 24831–24839. Pranav Rajpurkar, Jian Zhang, Konstantin Lopyrev, and Percy Liang. 2016. SQuAD: 100,000+ questions for machine comprehension of text. In Proceedings of the 2016 Conference on Empirical Methods in Natural Language Processing , pages 2383–2392. As-sociation for Computational Linguistics. Weiqiao Shan, Yuang Li, Yuhao Zhang, Yingfeng Luo, Chen Xu, Xiaofeng Zhao, Long Meng, Yunfei Lu, Min Zhang, Hao Yang, Tong Xiao, and JingBo Zhu. 2025. Enhancing speech large language models with 
+
+9prompt-aware mixture of audio encoders. In Proceed-ings of the 2025 Conference on Empirical Methods in Natural Language Processing , pages 19305–19320. Association for Computational Linguistics. Yi-Jen Shih, Desh Raj, Chunyang Wu, Wei Zhou, SK Bong, Yashesh Gaur, Jay Mahadeokar, Ozlem Kalinli, and Mike Seltzer. 2026. Can speech LLMs think while listening? In International Conference on Learning Representations .Suwon Shon, Siddhant Arora, Chyi-Jiunn Lin, Ankita Pasad, Felix Wu, Roshan Sharma, Wei-Lun Wu, Hung-yi Lee, Karen Livescu, and Shinji Watanabe. 2023. SLUE phase-2: A benchmark suite of diverse spoken language understanding tasks. In Proceed-ings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) .Association for Computational Linguistics. Changli Tang, Wenyi Yu, Guangzhi Sun, Xianzhao Chen, Tian Tan, Wei Li, Lu Lu, Zejun Ma, and Chao Zhang. 2024. SALMONN: Towards generic hearing abilities for large language models. In The Twelfth International Conference on Learning Representa-tions .Xiong Wang, Yangze Li, Chaoyou Fu, Yike Zhang, Yun-hang Shen, Lei Xie, Ke Li, Xing Sun, and Long Ma. 2025. Freeze-Omni: A smart and low latency speech-to-speech dialogue model with frozen LLM. In Proceedings of the 42nd International Conference on Machine Learning , volume 267 of Proceedings of Machine Learning Research , pages 63345–63354. PMLR. Donghang Wu, Tianyu Zhang, Yuxin Li, Hexin Liu, Chen Chen, Eng Siong Chng, and Yoshua Bengio. 2026. The silent thought: Modeling internal cogni-tion in full-duplex spoken dialogue models via la-tent reasoning. In Proceedings of the 43rd Interna-tional Conference on Machine Learning . Accepted to ICML 2026; final proceedings URL not verified. Yufan Wu, Yinghui He, Yilin Jia, Rada Mihalcea, Yu-long Chen, and Naihao Deng. 2023. Hi-ToM: A benchmark for evaluating higher-order theory of mind reasoning in large language models. In Find-ings of the Association for Computational Linguistics: EMNLP 2023 , pages 10691–10706. Association for Computational Linguistics. Jin Xu, Zhifang Guo, Jinzheng He, Hangrui Hu, Ting He, Shuai Bai, Keqin Chen, Jialin Wang, Yang Fan, Kai Dang, Bin Zhang, Xiong Wang, Yunfei Chu, and Junyang Lin. 2025. Qwen2.5-Omni Technical Report. arXiv preprint arXiv:2503.20215 .Zixiang Xu, Yanbo Wang, Yue Huang, Haomin Zhuang, Yujun Zhou, Jiayi Ye, Sixian Li, Zirui Song, Lang Gao, Chenxi Wang, Zhaorun Chen, Wang Pan, Yue Zhao, Jieyu Zhao, Xiangliang Zhang, and Xiuying Chen. 2026. SocialMaze: A benchmark for evaluat-ing and enhancing social reasoning in large language models in complex social environments. In Find-ings of the Association for Computational Linguis-tics: EMNLP 2026 . Association for Computational Linguistics. Accepted; proceedings metadata forth-coming. Hongli Yang, Yizhou Peng, Hao Huang, and Sheng Li. 2025. Adapting Whisper for Parameter-efficient Code-Switching Speech Recognition via Soft Prompt Tuning. In Interspeech 2025 , pages 5203–5207. Eunseop Yoon, Hee Suk Yoon, John Harvill, Mark Hasegawa-Johnson, and Chang Yoo. 2023. INTapt: Information-theoretic adversarial prompt tuning for enhanced non-native speech recognition. In Find-ings of the Association for Computational Linguis-tics: ACL 2023 , pages 9893–9902. Dong Zhang, Shimin Li, Xin Zhang, Jun Zhan, Pengyu Wang, Yaqian Zhou, and Xipeng Qiu. 2023. SpeechGPT: Empowering large language models with intrinsic cross-modal conversational abilities. In Findings of the Association for Computational Linguistics: EMNLP 2023 , pages 15757–15773. As-sociation for Computational Linguistics. 
+
+10 Appendix A Dataset Construction and Splits 
+
+HITOM. We generate 9,000 stories using the original rule-based generator (Wu et al., 2023). We construct new train/dev/test partitions using a fixed random seed (0), rather than reusing the original data splits. 
+
+SocialMaze. We sample examples from the easy configuration of SocialMaze (Xu et al., 2026) and construct train/dev/test partitions with seed 0. 
+
+SLUE-SQA5. We subsample the official training, validation, and test partitions (Shon et al., 2023) us-ing seed 0, preserving the original split boundaries. 
+
+Cross-Backbone Consistency. Each dataset con-tains 2,000/100/200 train/dev/test examples. Identi-cal data partitions are used for Qwen2.5-Omni and Freeze-Omni. 
+
+B Parameter Budget 
+
+We match the trainable parameter counts of SHEMA and encoder LoRA ( r = 8 ) as closely as possible. Encoder LoRA ( r = 16 ) uses twice the parameters of its r = 8 counterpart, while LLM LoRA is configured with a comparable pa-rameter budget. Detailed parameter counts are provided in Table 7. Notably, SHEMA achieves comparable or superior performance to encoder LoRA ( r = 16 ) with approximately half the train-able parameters, demonstrating its effectiveness in parameter-efficient speech encoder adaptation. 
+
+C Content-Aware Prefix Conditioning 
+
+We implement a content-aware variant that gener-ates prefixes from the final hidden representation of the preceding speech window: 
+
+Pt = Gϕ(sg( ct−1)) , (13) where sg denotes stop-gradient and Gϕ is a two-layer MLP with GELU activation. A learnable vector initializes c−1 for the first window. Unlike SHEMA, this variant uses neither temporal nor layer embeddings, and broadcasts the same prefix across all encoder layers. Speech windows are processed sequentially, with stop-gradient applied between windows to avoid backpropagation through the recurrent chain. The resulting speech representations are concate-nated and passed to the frozen LLM. Only the 0 20 40 60 80 0510 15 20 25                                               
+
+> mid (L11) feature dim
+> Ours
+> 020 40 60 80 0510 15 20 25
+> only layer prompt
+> 020 40 60 80 0510 15 20 25
+> Lora r8
+> 020 40 60 80
+> window
+> 0510 15 20 25
+> late (L23) feature dim
+> 020 40 60 80
+> window
+> 0510 15 20 25
+> 020 40 60 80
+> window
+> 0510 15 20 25
+> 6
+> 4
+> 2
+> 0246
+> 750
+> 500
+> 250
+> 0250 500 750
+> Freeze-Omni · SocialMaze (test row 0) -- delta = H_method - H_frozen (x=window/time, y=feature dim) 020 40 60 80 020 40 60 80
+> mid (L11) window
+> Ours
+> 020 40 60 80 020 40 60 80
+> only layer prompt
+> 020 40 60 80 020 40 60 80
+> Lora r8
+> 020 40 60 80
+> window
+> 020 40 60 80
+> late (L23) window
+> 020 40 60 80
+> window
+> 020 40 60 80
+> 020 40 60 80
+> window
+> 020 40 60 80
+> 1.0
+> 0.5
+> 0.0 0.5 1.0
+> 1.0
+> 0.5
+> 0.0 0.5 1.0
+> Freeze-Omni · SocialMaze (test row 0) -- window-to-window delta direction cosine similarity (cos(delta_w, delta_w'))
+
+Figure 7: Temporal representation perturbations on a representative freeze-omni SocialMaze example. Top: 
+
+Feature-wise perturbations across temporal windows. 
+
+Bottom: Pairwise cosine similarity of perturbation di-rections. Middle and late encoder layers are shown. 
+
+prefix generator is trained using response cross-entropy loss, while the encoder and LLM remain frozen. Training follows the same two-epoch con-figuration as SHEMA. 
+
+Causal Intervention Analysis. To examine whether the content-aware variant relies on pre-ceding speech representations, we evaluate three inference-time conditions: Normal uses the pre-ceding window’s hidden state, Zeroed replaces it with the learned initialization vector, and Shuffled 
+
+randomly permutes hidden states across windows. Zeroed tests content necessity, while Shuffled tests temporal specificity. Table 6 shows that removing content condition-ing significantly reduces F1 across all six settings, with paired-bootstrap 95% confidence intervals ex-cluding zero. However, shuffling content produces significant degradation only on SocialMaze for both backbones. This suggests that content condi-tioning contributes to prediction broadly, whereas sensitivity to its temporal assignment varies across tasks. The stronger sensitivity on SocialMaze may reflect its reliance on tracking temporally ordered social interactions. 11 Setting Normal F1 Zeroed F1 Shuffled F1 ∆Zeroed [95% CI] ∆Shuffled [95% CI]                               
+
+> Qwen / SocialMaze .9275 .7225 .8925 +.2050 [.1625, .2450] +.0350 [.0100, .0600]
+> Qwen / HITOM .8790 .6945 .8758 +.1845 [.1225, .2450] +.0032 [-.0103, .0180] Qwen / SLUE-SQA5 .6409 .5366 .6409 +.1043 [.0417, .1713] +.0000 [-.0150, .0150] Freeze / SocialMaze .8300 .7125 .7975 +.1175 [.0775, .1550] +.0325 [.0100, .0575]
+> Freeze / HITOM .7300 .6030 .7065 +.1270 [.0630, .1920] +.0235 [-.0040, .0530] Freeze / SLUE-SQA5 .5038 .4005 .4959 +.1033 [.0462, .1654] +.0080 [-.0079, .0254]
+
+Table 6: Causal intervention results for content-aware prefix conditioning across six backbone–dataset settings (n = 200 test examples per setting). Normal uses the preceding window’s original hidden state, Zeroed replaces it with the learned initialization vector, and Shuffled randomly permutes preceding hidden states across temporal windows. ∆ denotes the F1 decrease relative to Normal, with paired-bootstrap 95% confidence intervals in brackets. Bold indicates statistically significant degradation (95% CI excluding zero).                            
+
+> Model Method Dim. / Rank Params.
+> Qwen SHEMA dh= 467 2,429,843 LoRA r= 8 2,621,440 LoRA r= 16 5,242,880 LLM LoRA r= 8 2,523,136 Freeze SHEMA dh= 376 1,571,960 LoRA r= 8 1,572,864 LoRA r= 16 3,145,728 LLM LoRA r= 5 1,576,960
+
+Table 7: Trainable parameter counts and configurations across two SpeechLLM backbones. dh denotes the hid-den dimension of the SHEMA prefix generator, and r
+
+denotes the LoRA rank. 
+
+D Additional Temporal Steering Analyses 
+
+This section provides additional visualizations and quantitative measurements supporting RQ1. 
+
+D.1 Freeze-Omni Visualization 
+
+Figure 7 extends the temporal perturbation anal-ysis to Freeze-Omni. While layer-only prompt-ing and LoRA exhibit relatively stable perturba-tion patterns across windows, SHEMA produces more temporally varying representations, particu-larly in the late encoder layers. The pairwise cosine similarity matrices further show that SHEMA in-duces more diverse perturbation directions across windows, whereas the baselines maintain largely similar directions. These observations support the temporal steering behavior identified in Qwen2.5-Omni, suggesting that SHEMA’s temporal differ-entiation extends across distinct speech encoder architectures. 
+
+D.2 Temporal Perturbation Variance 
+
+We measure the variance of representation pertur-bations across temporal windows to quantify how strongly each method changes its representations over time. Table 9 reports the median ratio of each baseline’s temporal variance to SHEMA’s within the same backbone–task setting. DPT and LoRA exhibit only 0.15–0.42 and 0.00– 0.02 times SHEMA’s temporal variance, respec-tively, across all six settings. These results indi-cate that SHEMA produces substantially greater temporal variation in representation perturbations, whereas DPT and LoRA induce relatively stable changes across successive speech windows. 
+
+E Detailed Rank-Truncation Results 
+
+Table 8 provides the complete results of the norm-preserving rank-truncation experiments in RQ2. For each method, we retain the top r ∈{1, 4, 16 , 64 , 256 } singular directions and rescale the truncated perturbation to preserve its original Frobenius norm. Each entry reports F1 and its difference from the full-perturbation condition. SHEMA exhibits a larger rank-one performance drop than LoRA in five of six settings, with partic-ularly substantial degradation on SocialMaze and HITOM. As more directions are restored, SHEMA generally recovers its performance, suggesting that its predictions rely on information distributed across multiple perturbation directions. However, intermediate ranks occasionally outperform the full perturbation, particularly on SLUE-SQA5, indi-cating that preserving all directions is not always necessary for optimal prediction. 
+
+E.1 Adjacent-Window Directional Similarity 
+
+While temporal variance measures the extent of rep-resentation changes, we further examine whether their directions also vary across windows. We com-pute cosine similarity between perturbations in ad-12 Setting Method r = 1 r = 4 r = 16 r = 64 r = 256 Full 
+
+Qwen / SocialMaze SHEMA .603 (-.340) .635 (-.307) .725 (-.218) .932 (-.010) .940 (-.003) .943 LoRA r8 .830 (-.070) .868 (-.032) .892 (-.008) .895 (-.005) .895 (-.005) .900 Qwen / HITOM SHEMA .780 (-.142) .814 (-.108) .877 (-.045) .910 (-.012) .922 (0.000) .923 LoRA r8 .805 (-.064) .824 (-.045) .855 (-.015) .852 (-.018) .864 (-.005) .870 Qwen / SLUE SHEMA .592 (-.049) .623 (-.018) .627 (-.013) .654 (+.013) .654 (+.013) .641 LoRA r8 .571 (-.044) .627 (+.012) .631 (+.016) .621 (+.006) .624 (+.009) .615 Freeze / SocialMaze SHEMA .682 (-.260) .802 (-.140) .840 (-.103) .945 (+.002) .943 (0.000) .943 LoRA r8 .748 (-.172) .640 (-.280) .657 (-.263) .900 (-.020) .915 (-.005) .920 Freeze / HITOM SHEMA .600 (-.221) .658 (-.163) .683 (-.137) .775 (-.045) .803 (-.018) .821 LoRA r8 .602 (-.095) .632 (-.064) .646 (-.051) .665 (-.031) .688 (-.008) .697 Freeze / SLUE SHEMA .276 (-.256) .509 (-.023) .540 (+.008) .542 (+.010) .538 (+.006) .532 LoRA r8 .304 (-.168) .473 (+.002) .481 (+.010) .474 (+.003) .489 (+.018) .471 
+
+Table 8: Detailed results of norm-preserving rank truncation across six backbone–dataset settings. Each cell reports token-level F1, with the change relative to the full-rank perturbation in parentheses. Negative values indicate performance degradation after truncation. Values are rounded to three decimal places. 
+
+Setting DPT / Ours LoRA / Ours Qwen / SocialMaze 0.16 × 0.00 ×
+
+Qwen / HITOM 0.42 × 0.02 ×
+
+Qwen / SLUE-SQA5 0.15 × 0.01 ×
+
+Freeze / SocialMaze 0.33 × 0.02 ×
+
+Freeze / HITOM 0.24 × 0.01 ×
+
+Freeze / SLUE-SQA5 0.28 × 0.00 ×
+
+Table 9: Temporal variance of representation pertur-bations relative to SHEMA (Ours). Each entry is the median ratio of a baseline’s across-window perturbation variance to SHEMA’s, computed over N =20 held-out test samples per setting ( N =15 for Freeze/HITOM). 
+
+Setting Ours DPT LoRA Qwen / SocialMaze 0.87 ±0.05 0.91 ±0.04 0.96 ±0.02 Qwen / HITOM 0.81 ±0.05 0.92 ±0.03 0.71 ±0.12 Qwen / SLUE-SQA5 0.78 ±0.09 0.90 ±0.05 0.95 ±0.02 Freeze / SocialMaze 0.54 ±0.05 0.89 ±0.05 0.97 ±0.00 Freeze / HITOM 0.78 ±0.06 0.89 ±0.03 0.95 ±0.02 Freeze / SLUE-SQA5 0.78 ±0.08 0.86 ±0.09 0.92 ±0.09 
+
+Table 10: Adjacent-window cosine similarity of per-turbation directions. Lower values indicate stronger directional changes across time. 
+
+jacent speech windows, where lower similarity in-dicates greater directional changes. Table 10 shows that SHEMA exhibits lower similarity than DPT in all six settings and lower similarity than LoRA in five settings. Notably, LoRA generally maintains highly similar perturba-tion directions across windows, whereas SHEMA induces more temporally differentiated directions. The exception is Qwen/HITOM, where LoRA shows lower similarity than SHEMA. Together with the variance analysis, these findings suggest that SHEMA’s temporal steering involves changes in both perturbation magnitude and direction rather than merely scaling a fixed perturbation pattern. 13
