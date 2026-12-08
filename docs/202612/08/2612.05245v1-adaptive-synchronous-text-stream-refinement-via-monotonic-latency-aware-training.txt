@@ -1,0 +1,2218 @@
+Adaptive Synchronous Text Stream Refinement via
+Monotonic Latency-Aware Training
+Khanh Le1,2,*, Kiet Anh Hoang2,*, Bao Nguyen2, Duy Vo2, Dung Vo2, Thai Tran2,
+Edward Nguyen2, Danh Vo2, Vu Le2, Mai Nguyen2, Khoa D. Doan1
+1VinUniversity, Vietnam
+2UNEY, Switzerland
+{khanhld218, khoadoan106}@gmail.com, kiet.ha@uney.com
+Abstract
+Incremental text streams from real-time appli-
+cations such as streaming automatic speech
+recognition (ASR), translation, and live writ-
+ing assistants frequently suffer from compound-
+ing corruptions, including formatting omis-
+sions, casing errors, and diverse typographi-
+cal or acoustic noise. Prior streaming post-
+processing methods remain fragmented, rely-
+ing on rule-based tagger-transducer cascades
+that scale poorly and cannot execute complex,
+multi-word structural rewrites. Meanwhile, si-
+multaneous sequence generation models are
+optimized for cross-lingual reordering. When
+applied to monotonic intra-lingual refinement,
+their fixed positional schedules (e.g., wait-k)
+suffer from tokenization asymmetry, resulting
+in severe decoder misalignment and halluci-
+nations. In this work, we present an end-to-
+end seq2seq framework for synchronous text
+stream refinement, introducing (1) adaptive
+phrase-aligned mixup training with stochas-
+tic cross-attention masking to mitigate mis-
+alignment hallucinations; (2) a forced latency
+penalty loss regularizing the decoder toward
+monotonic alignment; and (3) a dynamic emis-
+sion policy leveraging weak cross-attention to
+newly arrived frontier tokens. Evaluated on
+Vietnamese, our model narrows the gap to
+offline quality while dominating all simulta-
+neous generation baselines across all latency
+budgets, achieving 1.58× inference through-
+put via fully cached, batched execution. Ad-
+ditional experiments with an alternative back-
+bone and an English benchmark confirm this
+robust quality-latency behavior, while evalu-
+ation on real ASR transcripts yields a 12.1%
+relative reduction in word error rate. Our code
+is available at https://github.com/khanld/
+text-stream-refinement.
+1
+Introduction
+Real-time speech and language processing applica-
+tions, such as streaming automatic speech recog-
+*Equal contribution.
+nition (ASR) (Le and Chau, 2024), simultaneous
+translation (Ma et al., 2019), and live caption-
+ing (Yamamoto et al., 2021), generate incremen-
+tal text streams that must be processed token by
+token. These raw streams exhibit compounding
+corruptions: missing punctuation and capitaliza-
+tion (Nguyen et al., 2020), unnormalized semiotic
+entities and out-of-vocabulary phrases (Nguyen
+et al., 2023), ASR-induced insertions, subword
+misspellings, and word merges (Le et al., 2025b),
+and typographical noise from interactive typing,
+including transpositions, character deletions, and
+dropped diacritics (Gan et al., 2024). In languages
+such as Vietnamese, regional pronunciation vari-
+ations further introduce consonant confusion pat-
+terns (e.g., d↔gi, s↔x) that manifest across both
+ASR transcriptions and informal typed text (Do
+et al., 2021). We define the incremental conversion
+of these noisy sequences into formatted written text
+as synchronous text stream refinement.
+Prior work addresses these errors largely in iso-
+lation and offline. Task-specific models for inverse
+text normalization (ITN) (Sproat and Jaitly, 2017;
+Sunkara et al., 2021; Nguyen et al., 2023), for-
+matting restoration (Nguyen et al., 2020), spelling
+correction (Do et al., 2021), and LLM-based correc-
+tion (Tang et al., 2026) require complete utterances.
+Conversely, streaming systems (Gaur et al., 2023;
+Ho et al., 2025) utilize hybrid tagger-transducer
+pipelines over text chunks. However, their reliance
+on rule-based Weighted Finite-State Transducers
+(WFSTs) limits scalability, complex multi-word
+structural rewrites, and robust error recovery (Le
+et al., 2025b; Hoang et al., 2026).
+A natural alternative is to adapt end-to-end si-
+multaneous machine translation (SiMT) models
+to this task. However, SiMT, which enables in-
+cremental generation (Ma et al., 2019; Zhang and
+Feng, 2023; Wang et al., 2025), optimizes for cross-
+lingual reordering by prioritizing strong anticipa-
+tory attention to future tokens. Synchronous re-
+arXiv:2612.05245v1  [cs.CL]  3 Dec 2026
+
+
+finement is fundamentally different: it is mono-
+tonic yet exhibits structural asymmetry, where a
+single target token often corresponds to a multi-
+word source phrase. Consequently, fixed-offset
+policies, such as wait-k, systematically misalign
+the decoder, causing hallucinations and training-
+inference mismatch (Raffel et al., 2023; Hoang
+et al., 2026). While Hoang et al. (2026) recently
+proposed a streaming end-to-end ITN model using
+a Read-Tag-Write policy, achieving performance
+comparable to offline models and outperforming
+hybrid and wait-k baselines, their approach focuses
+narrowly on ITN rather than comprehensive, syn-
+chronous text stream refinement.
+To overcome these challenges, we propose an
+end-to-end framework tailored for synchronous text
+stream refinement. First, we replace fragmented
+pipelines by unifying the resolution of diverse cor-
+ruptions into a single comprehensive model. Sec-
+ond, to resolve the misalignments and hallucina-
+tions of fixed schedules like wait-k, we dynam-
+ically synchronize generation with the incoming
+stream. During training, we ground the decoder in
+phrase-level alignments and apply a latency penalty
+to ensure sufficient source evidence and enforce
+monotonicity. During inference, we exploit the
+inherent monotonicity of intra-lingual refinement:
+rather than anticipating future context, the model
+commits to a prediction once cross-attention to the
+newest frontier token decays. Our main contribu-
+tions are as follows:
+• Monotonic Latency-Aware Training: We
+introduce Adaptive Phrase-Aligned Mixup
+Training and a Forced Latency Penalty Loss.
+Combining stochastic phrase-aligned mask-
+ing with a future-attention penalty ensures
+target tokens observe sufficient source evi-
+dence. This removes the positional misalign-
+ment of wait-k, reduces the training-inference
+gap, and biases the decoder toward monotonic
+alignment.
+• Dynamic Weak-Attention Emission Policy:
+We propose an adaptive, zero-overhead infer-
+ence mechanism. Since monotonic refinement
+requires no future context anticipation, the
+decoder emits tokens once attention to the
+newest source token weakens, indicating that
+the prediction is grounded in the observed
+prefix, without requiring an external policy
+network.
+• Comprehensive Evaluation: We evaluate
+our framework on Vietnamese, an isolat-
+ing, tonal language where regional variations,
+ASR corruptions, and minor mistypes dras-
+tically alter downstream meaning (Nguyen
+et al., 2019, 2023; Do et al., 2021). Built on
+T5 (Raffel et al., 2020), our model closely ap-
+proaches non-streaming offline quality while
+operating at substantially lower latency than
+simultaneous generation baselines. We ad-
+ditionally compare against a hybrid tagger-
+WFST pipeline, validate the framework with
+a second backbone (BARTpho) and on an En-
+glish text normalization benchmark, and eval-
+uate on real ASR transcripts, observing a con-
+sistent quality-latency trade-off.
+2
+Related Work
+Error Profiles.
+Real-time text streams exhibit
+compounding corruptions: structural formatting
+loss, ASR artifacts (Le et al., 2025b), and inter-
+active keyboard noise (Gan et al., 2024). Prior
+solutions address them separately: ITN models
+normalize semiotic and phonetic spans (Sunkara
+et al., 2021; Nguyen et al., 2023), capitalization
+and punctuation models restore boundaries and
+casing (Nguyen et al., 2020), and spelling cor-
+rection models resolve mistypes and regional mis-
+spellings (Do et al., 2021). We instead train a single
+model to resolve all these error types jointly. De-
+tails of the complete error taxonomy are provided
+in Appendix A.1.
+Offline and Streaming Text Refinement.
+ITN
+and formatting traditionally rely on rule-based
+WFST grammars, such as Kestrel (Ebden and
+Sproat, 2015) and NeMo (Zhang et al., 2021), of-
+fline seq2seq models (Sunkara et al., 2021), or se-
+quence taggers (Antonova et al., 2022; Nguyen
+et al., 2023). Although recent LLM-based genera-
+tive frameworks perform unified correction (Tang
+et al., 2026), they require complete utterances.
+Streaming systems typically process chunks via hy-
+brid tagger-transducer pipelines (Gaur et al., 2023;
+Ho et al., 2025), yet rigid tag-and-WFST cascades
+cannot perform flexible, context-dependent multi-
+word rewrites or recover from severe ASR bound-
+ary errors (Do et al., 2021; Le et al., 2025b), while
+manual rule authoring limits scalability. While
+Hoang et al. (2026) introduced a streaming end-
+to-end ITN model with a Read-Tag-Write policy
+to remove manual rules, it still relies on a sepa-
+
+
+rate span tagger. In contrast, our framework uses a
+single data-driven seq2seq model at inference with-
+out external taggers, transducers, or fixed-offset
+policies.
+Streaming
+Transducers.
+Neural
+transduc-
+ers (Graves, 2012) are a standard architecture for
+streaming ASR and could in principle be applied to
+text-to-text refinement. They are, however, locally
+normalized, which Variani et al. (2022) identify
+as a source of label bias that limits a streaming
+model’s ability to revise early decisions, whereas
+formatting decisions often depend on upcoming
+context.
+For low-resource languages such as
+Vietnamese, existing open-source ASR models and
+datasets are predominantly spoken-form and lack
+written-text formatting (Le et al., 2025a; Vu et al.,
+2026), leaving normalization and punctuation to a
+downstream stage. We therefore study refinement
+as a separate text-to-text stage, which also covers
+typed input, and adopt an encoder-decoder archi-
+tecture whose cross-attention offers an explicit
+signal for emission control. We do not compare
+against a text-to-text transducer experimentally.
+Simultaneous Sequence Generation.
+Incremen-
+tal generation is extensively studied in SiMT, where
+models alternate between reading source tokens
+and writing targets. Fixed schedules, such as static
+wait-k (Ma et al., 2019) or Multipath Wait-k (El-
+bayad et al., 2020), impose constant positional
+lags, while MoE Wait-k (Zhang and Feng, 2021)
+adds elasticity by routing inputs across special-
+ized experts.
+Conversely, adaptive policies dy-
+namically determine read/write boundaries using
+trainable monotonic pointers (Arivazhagan et al.,
+2019), cross-attention alignment heuristics (Alig-
+nAtt, Papi et al. 2023), or information-theoretic
+prefix balances (ITST, Zhang and Feng 2022; Wait-
+info, Zhang et al. 2022). Because SiMT targets
+cross-lingual translation, these methods are de-
+signed to handle long-range anticipatory dependen-
+cies and structural reordering. By contrast, intralin-
+gual refinement is monotonic, rendering fixed token
+offsets prone to tokenization-induced misalignment
+and trainable controllers unnecessarily costly. Our
+policy is closest to AlignAtt in inspecting cross-
+attention and to ITST and Wait-info in shaping the
+policy signal during training: rather than applying
+a post-hoc alignment heuristic to an unregularized
+model, we emit once the cross-attention mass on
+the newest frontier tokens drops below a threshold,
+providing a backward-grounded signal that the pre-
+diction is anchored in the observed prefix. Training
+the decoder with phrase-aligned masks and a forced
+latency penalty makes this signal reliable without
+introducing extra parameters.
+3
+Methodology
+We formulate synchronous text stream refinement
+as a simultaneous seq2seq task: given a noisy
+source stream x = (x1, . . . , xS), the model in-
+crementally generates a refined target stream y =
+(y1, . . . , yT ), jointly deciding what to generate and
+when to emit. Because refinement exhibits tok-
+enization asymmetry, where a single target token
+may map to a multi-word source phrase, fixed-
+schedule policies systematically misalign the de-
+coder and induce hallucinations. To synchronize
+generation and enforce strict monotonicity, we
+build on T5 (Raffel et al., 2020) and introduce three
+components: (1) adaptive phrase-aligned mixup
+training (with attention masking strategies illus-
+trated in Figure 1), (2) a forced latency penalty
+loss, and (3) a dynamic weak-attention emission
+policy.
+3.1
+Adaptive Phrase-Aligned Mixup Training
+Failure of wait-k for text refinement.
+The stan-
+dard wait-k policy (Ma et al., 2019) assumes a
+roughly one-to-one token ratio between source and
+target. In text refinement, however, this assump-
+tion breaks down severely: a single target token
+(e.g., a normalized numeral “5,413”) may corre-
+spond to a multi-word source phrase (e.g., “năm
+nghìn bốn trăm mười ba”), while many source to-
+kens (e.g., plain words) map one-to-one to their
+targets. A fixed positional offset k therefore sys-
+tematically misaligns the decoder: it either forces
+the model to predict a target token before the cor-
+responding source phrase has been read, causing
+hallucinations, or it introduces unnecessary latency
+for simple copy operations. This misalignment oc-
+curs in both training and inference, making wait-k
+unreliable for refinement tasks.
+Phrase-level alignment as the foundation.
+Our
+approach instead exploits the deterministic phrase-
+level source-target alignments produced during
+dataset construction. Each source phrase is tok-
+enized into a contiguous span of subword tokens.
+The end position of that span, e(p), is the index of
+the last source token belonging to phrase p. For
+each target token yi belonging to target phrase q,
+we identify the corresponding source phrase p(q)
+
+
+Figure 1: (a) Encoder self-attention mask. (b) Decoder cross-attention mask. (c) Decoder self-attention mask.
+Colored cells indicate visible attention positions, while blank cells are masked. Dark blue denotes exact phrase
+alignment, and light blue on the right indicates the lookahead region. The table illustrates phrase alignment, where
+the same color indicates exact alignment between source and target phrases.
+and set the alignment boundary (as demonstrated
+by the color-coded alignment in Figure 1):
+a(i) = e(p(q))
+(1)
+This gives the exact index of the last source to-
+ken that is semantically necessary for predicting yi,
+regardless of tokenization asymmetry.
+Stochastic lookahead masking.
+Inspired by
+multipath wait-k training (Elbayad et al., 2020)
+and dynamic right-context masking for streaming
+ASR (Le and Chau, 2024), we introduce a stochas-
+tic lookahead margin m sampled per token from
+a configurable set M. The cross-attention mask
+M ∈{0, 1}T×S (depicted in Figure 1b) is then:
+Mi,j = 1
+
+j ≤a(i) + mi
+
+(2)
+where mi ∼Uniform(M) and Mi,j = 1 permits
+target token yi to attend to source token xj. At
+mi = 0, the target token sees exactly its corre-
+sponding source phrase, while a positive mi adds
+extra right-context tokens beyond the phrase end.
+The EOS target token is always permitted to attend
+to all source tokens.
+Mask application is itself stochastic at the batch
+level, where each batch is masked with probabil-
+ity ρ ∈(0, 1]. This mixup between streaming and
+non-streaming acts as a curriculum, allowing a sin-
+gle model to simultaneously learn high-quality of-
+fline refinement and low-latency streaming gener-
+ation. Because the mask is grounded in phrase-
+level alignments rather than positional offsets, the
+decoder is never forced to predict a target token
+before its source evidence is available, avoiding
+the misalignment-induced hallucinations of wait-k
+while retaining its latency-control benefits.
+3.2
+Efficient Batched Inference with Encoder
+and Decoder Caching
+The self-attention KV-cache mechanism is widely
+used, particularly in causal inference. However,
+caching in encoder-decoder architectures is more
+challenging due to the presence of the cross-
+attention module. When new source tokens ar-
+rive, the decoder’s cross-attention must recompute
+attention over the newly appended source inputs.
+Consequently, the decoder self-attention states also
+need to be recomputed, preventing effective reuse
+of cached representations. Furthermore, this in-
+ference behavior still does not align with training,
+even if the encoder is causal, since target tokens
+are trained to attend to the full source sequence.
+In contrast, Adaptive Phrase-Aligned Mixup en-
+ables partial cross-attention between the decoder
+and encoder, making KV-caching feasible during
+streaming inference.
+We employ KV caching on both the encoder and
+decoder sides. The causal encoder processes only
+the new token xs at each step and reuses cached
+keys and values, reducing the per-step encoder cost
+from O(s2) to O(s). The decoder forwards only
+the last committed token yi−1 with cached self- and
+cross-attention states, reducing the per-step cost
+from O(i2+i·s) to O(i+s). Because the encoder is
+causal, the hidden state of a past source position is
+never revised, so its cross-attention keys and values
+are permanent and only the newly revealed hs is
+
+
+projected and appended at each step. For batched
+inference, cache slots beyond each sequence’s true
+length are masked out. The full formulation and
+details are given in Appendix A.2.
+3.3
+Forced Latency Penalty Loss
+A key limitation of phrase-aligned training is the
+training-inference mismatch in attention behav-
+ior. During training, exact phrase alignments are
+available, allowing target tokens to attend only to
+aligned source tokens and avoid distributing atten-
+tion to unrelated inputs. During inference, how-
+ever, alignments are unavailable, and the model’s
+attention may spread to newly arrived but irrele-
+vant source tokens. The Adaptive Phrase-Aligned
+Mixup itself does not explicitly regulate attention to
+unrelated tokens. Thus, despite the adaptive mask-
+ing strategy constraining the decoder’s receptive
+field, seq2seq models still tend to place attention
+near the boundary of the visible context and delay
+generation until the latest available source tokens
+are observed.
+To address this, we introduce a Forced Latency
+Penalty Loss as an auxiliary regularization term
+applied to every decoder layer rather than to a sin-
+gle chosen layer, so that the inductive bias toward
+monotonic alignment is injected uniformly through
+the decoder stack. Let W (l) ∈[0, 1]H×T×S de-
+note the cross-attention tensor of decoder layer
+l ∈{1, . . . , Ldec}, where H is the number of atten-
+tion heads. We average across heads at each layer
+to obtain a per-layer attention matrix:
+¯W (l) =
+1
+H
+H
+X
+h=1
+W (l)
+h
+(3)
+where ¯W (l)
+i,j is the resulting attention probability of
+target token yi to source token xj at decoder layer
+l. The set of misaligned positions is defined by the
+cross-attention mask:
+Smis = {(i, j) | Mi,j = 0}
+(4)
+The penalty loss averages uniformly over all layers
+and forbidden positions:
+Lpen = −
+1
+Ldec |Smis|
+Ldec
+X
+l=1
+X
+(i,j)∈Smis
+log
+ 1−¯W (l)
+i,j +ϵ
+
+(5)
+where ϵ is a small constant for numerical stability.
+The total training objective combines the standard
+cross-entropy loss Lce with the latency penalty:
+Ltotal = Lce + λ Lpen
+(6)
+where λ controls the penalty strength. By discour-
+aging attention from spreading to irrelevant future
+tokens, Lpen trains the model to commit earlier
+and more confidently, directly improving quality at
+aggressive latency budgets.
+3.4
+Dynamic Weak-Attention Emission Policy
+for Simultaneous Inference
+During inference, the source stream x arrives token
+by token. At each encoder step s, the model has
+observed x≤s, and the decoder decides whether to
+emit the next target token or wait for additional
+source context.
+In SiMT, adaptive policies de-
+tect strong attention to future tokens as the sig-
+nal to keep reading, because cross-lingual reorder-
+ing creates genuine long-range dependencies. Syn-
+chronous text refinement is fundamentally different:
+the transformation is monotonic and left-to-right,
+so the reliable signal is weak attention to the newest
+source token, indicating that sufficient evidence has
+already been accumulated from the observed pre-
+fix. This criterion matches the attention behavior
+encouraged by our training objectives.
+Emission criterion.
+Let l ∈{1, . . . , Ldec} de-
+note a chosen probe layer of the decoder, and
+let W (l) ∈[0, 1]H×s denote the cross-attention
+weights of the current target token yi over x≤s at
+layer l, where H is the number of attention heads.
+We define the head-averaged attention vector
+w(s) =
+1
+H
+H
+X
+h=1
+W (l)
+h,: ∈Rs
+(7)
+so that w(s)
+j
+is the average attention placed by yi on
+source token xj. We emit yi as soon as the attention
+weight on the most recently arrived token xs falls
+below a floor threshold τemit:
+w(s)
+s
+< τemit
+(8)
+Intuitively, a small w(s)
+s
+signals that the decoder is
+no longer anticipating information from the current
+frontier. It has already grounded its prediction in
+tokens further left in the observed prefix and can
+safely commit. At the final encoder step (s = S),
+any remaining tokens are emitted greedily until
+EOS.
+Inference loop.
+Algorithm 1 summarizes the
+streaming inference procedure.
+This policy re-
+quires no separate policy network and no alignment
+supervision at inference time.
+
+
+Algorithm 1 Emission Policy.
+Require: source x1, . . . , xS; threshold τemit; probe layer l
+1: ˆy ←[<pad>]
+2: for s = 1, . . . , S do
+3:
+encode xs and refresh cross-attention KV
+4:
+while true do
+5:
+(ynext, w(s)) ←Dec(ˆy−1)
+▷x-attn at l
+6:
+if ynext = <eos> then return ˆy
+7:
+end if
+8:
+if w(s)
+s
+< τemit or s = S then
+9:
+ˆy ←[ˆy; ynext]
+▷commit
+10:
+else
+11:
+break
+▷wait for next source token
+12:
+end if
+13:
+end while
+14: end for
+4
+Experiments
+4.1
+Dataset
+We build our corpus from the binhvq2 news
+corpus (Binh, 2023) (∼6B words), generating
+5M/50K/50K train/dev/test pairs. Each pair maps a
+noisy source to its refined target, covering punctua-
+tion, capitalization, semiotic normalization (num-
+bers, dates, currencies, fractions, addresses), OOV
+phonetic expressions, grammar errors, and ortho-
+graphic corruptions. The clean pairs are generated
+deterministically: written news sentences serve
+as targets, and hand-written, rule-based normal-
+ization grammars in the style of production sys-
+tems (Ebden and Sproat, 2015) map each written
+phrase to its spoken form, while punctuation and
+casing are removed. The pipeline therefore records
+phrase-level source-target alignments by con-
+struction rather than predicting them: each source
+phrase (e.g., a spoken number expression) is stored
+together with its target phrase (e.g., the written
+numeral). This correspondence forms the basis
+of our Adaptive Phrase-Aligned Mixup Training
+(Section 3.1).
+Further details are given in Ap-
+pendix A.3.
+The remaining corruptions are synthetic. We ap-
+ply stochastic online augmentation to the source
+text using three operators: (1) character-level
+corruptions, involving random per-character dele-
+tions, duplications, and diacritic removal (e.g., ố
+→ó, ề→e); (2) word-level perturbations, merg-
+ing adjacent tokens (e.g., “đô la” →“đôla”) to-
+gether with dictionary-based whole-word substi-
+tutions from a curated correction-pair list; and
+(3) grammar-aware substitutions from a curated
+Vietnamese confusion-pair dictionary, applied in a
+position-aware manner to mimic common spelling
+confusions (e.g., d↔gi, s↔x). These augmenta-
+tions simulate ASR misspellings (Le et al., 2025b),
+typing errors (Gan et al., 2024), and other common
+grammatical errors in Vietnamese.
+4.2
+Experimental Setup
+Model.
+We fine-tune VietAI/envit5-base1, a
+275M-parameter T5-base model pretrained on Viet-
+namese text, as the backbone. Model configuration
+details are provided in Appendix A.4 (Table 4).
+Training.
+We train in two phases: (1) Phase 1
+(Hyperparameter Search):
+we tune the per-
+batch masking probability ρ and the forced latency
+penalty weight λ on a randomly sampled subset
+of 500K training pairs, with all remaining settings
+fixed; and (2) Phase 2 (Final Training): we fix
+the best configuration from Phase 1 (ρ = 0.3 and
+λ = 0.5) and train on the full 5M-pair corpus.
+Both phases share the same recipe: 20 epochs,
+per-device batch size 96, gradient accumulation
+4, on 4× NVIDIA H200 NVL GPUs with mixed
+precision. We use the AdamW optimizer with a
+peak learning rate of 1 × 10−4, a linear warm-up
+over the first 5% of training steps followed by co-
+sine decay, and gradient clipping at a max norm
+of 5.0. The stochastic lookahead margin set is
+M = {0, 1, 2, 3, 4, 5}.
+Evaluation.
+During inference, our model em-
+ploys greedy decoding with the emission policy in
+Section 3.4 using the best probe layer l = 12. Fol-
+lowing prior work (Sunkara et al., 2021), we evalu-
+ate refinement quality using WER and I-WER,
+where WER measures the overall transcription
+error rate and I-WER specifically quantifies er-
+rors related to text refinement quality. Latency is
+measured using Average Lagging (AL) (Ma et al.,
+2019), which quantifies the token-level delay be-
+hind the incoming source stream.
+Baselines.
+We compare our method against six
+baselines: (1) Offline T5, (2) Multipath Wait-
+k, (3) AlignAtt, (4) ITST, (5) Wait-info, and (6)
+MoE Wait-k. Implementation details are provided
+in Appendix A.5.
+5
+Results
+5.1
+Phase 1: Hyperparameter Search
+Effect of the mixup probability ρ.
+Figure 2a
+shows the effect of varying the per-batch mask-
+ing probability ρ used in adaptive phrase-aligned
+1https://huggingface.co/VietAI/envit5-base
+
+
+Figure 2: WER versus Average Lagging under different hyperparameter settings: (a) varying cross-attention mask
+probabilities ρ, and (b) varying penalty weights λ, with ρ fixed to the optimal value (0.3) from the left panel.
+mixup training (Section 3.1). When ρ = 0, corre-
+sponding to a streaming encoder without decoder
+streaming-constrained batches, the model effec-
+tively behaves as an offline T5 under a streaming
+policy. It performs competitively at high AL but de-
+grades rapidly under tighter latency constraints, as
+it is never trained to generate outputs before observ-
+ing a sufficiently large source context. Increasing ρ
+consistently improves the WER-AL trade-off by ex-
+posing the model to stronger streaming supervision.
+However, excessively large values overemphasize
+streaming constraints and reduce accuracy in high-
+AL settings. We find that ρ = 0.3 provides the best
+balance, achieving strong performance across the
+entire operating range.
+Effect of the latency penalty weight λ.
+Fig-
+ure 2b sweeps the Forced Latency Penalty weight λ
+(Section 3.3) on top of the best mixup configuration
+(ρ = 0.3). When λ = 0, the model relies solely on
+adaptive phrase-aligned supervision and tends to
+delay generation, resulting in weaker performance
+under tight latency constraints. Introducing a la-
+tency penalty consistently improves the WER-AL
+trade-off by encouraging earlier emission decisions.
+We select λ = 0.5, which achieves the best balance
+by shifting the curve toward lower latency while
+preserving accuracy at higher AL. In contrast, ex-
+cessively large values overemphasize early genera-
+tion, leading to marginal gains at low latency and
+slight degradation in high-AL settings.
+5.2
+Phase 2: Final Training
+Comparison against streaming baselines.
+Fig-
+ures 3a and 3b indicate that our policy outperforms
+every baseline across all settings: at any given AL,
+it attains the lowest WER, and it is the only method
+whose curve approaches the offline reference at
+moderate-to-high AL. Crucially, the gap widens in
+the low-AL regime that matters most for real-time
+deployment. Wait-k-family approaches degrade
+sharply in the low-AL regime, since their fixed wait-
+ing policy cannot adapt to varying source-target
+alignments, whereas our dynamic emission policy
+remains close to the offline upper bound until the
+latency budget is pushed to the most aggressive end
+of the range. Full results and detailed analysis are
+provided in Appendix A.7 (Table 5), alongside a
+fine-grained τemit sweep and deployment guide in
+Appendix A.8 (Table 6).
+The same trend is observed when using I-WER,
+which evaluates only tokens requiring refinement
+and therefore isolates normalization quality from
+simple copying behavior. As shown in Figure 3b,
+our method achieves an even larger advantage over
+all baselines. This improvement is particularly pro-
+nounced at low AL, where positional wait-k poli-
+cies often emit outputs before sufficient source con-
+text is available, leading to errors on incomplete
+phrases and semiotic expressions. Since I-WER
+heavily penalizes such mistakes, the results indi-
+cate that our gains come primarily from improved
+handling of challenging transformations rather than
+from the easier copy portions of the input.
+Probe layer l analysis.
+The cross-attention probe
+layer l (Section 3.4) is a hyperparameter of our in-
+ference policy. Figure 3c varies l ∈{8, . . . , 12}
+across the upper decoder layers (Ldec = 12). Per-
+formance improves monotonically with layer depth:
+Layers 8–10 exhibit progressively higher WER in
+the low-latency regime (AL < 5), whereas the top
+two layers (l ∈{11, 12}) achieve virtually identi-
+cal Pareto frontiers with a slight edge for Layer 12
+
+
+Figure 3: WER (a) and I-WER (b) versus Average Lagging across streaming methods on the full benchmark, with
+(c) showing performance across different decoder probe layers l.
+Figure 4: Per-token decode latency (ms) vs. sequence
+length (tokens) for cached (blue) and uncached (red)
+modes on a single H100 GPU. The encoder and decoder
+lengths are set to be equal.
+at aggressive latency budgets. We therefore set
+l = 12 (the final decoder layer) for all primary re-
+sults, noting that either of the top two layers yields
+optimal performance.
+5.3
+Inference Efficiency
+As shown in Table 1, decoder KV caching pro-
+vides the primary efficiency gain. Enabling de-
+coder caching alone (row 3) increases through-
+put from 2.19 to 3.26 samples/s, achieving a
+1.49× speedup over the baseline.
+Supplemen-
+tary encoder KV caching (row 4) further boosts
+throughput to 3.46 samples/s (1.58× cumulative
+speedup), demonstrating that combining both
+caches yields the optimal configuration. Beyond
+caching, batched execution is critical for effi-
+cient GPU utilization. Without batching (row 5),
+throughput drops precipitously to 0.22 samples/s,
+a 15.7× slowdown compared to the fully cached,
+batched engine. KV cache reuse alone thus cannot
+guarantee high throughput unless the workload is
+parallelized across concurrent streams.
+Figure 4 further illustrates the effect of KV
+Enc
+Dec
+Batch
+Tput (samples/s) ↑
+Speedup
+✗
+✗
+✓
+2.19
+1.00×
+✓
+✗
+✓
+2.37
+1.08×
+✗
+✓
+✓
+3.26
+1.49×
+✓
+✓
+✓
+3.46
+1.58×
+✓
+✓
+✗
+0.22
+0.10×
+Table 1: Inference throughput on a single H100 GPU
+(batch 16, 128 input tokens/sample, 3 runs with 1 warm-
+up). Speedup is relative to row 1 (batched, no cache).
+caching on incremental decoding latency.
+The
+caching approach maintains a nearly constant per-
+token latency of approximately 13–14 ms regard-
+less of cache length, whereas the uncached full for-
+ward pass increases from roughly 22 ms to 30 ms
+as the sequence grows. KV reuse thus removes the
+prefix re-encoding bottleneck and stabilizes decod-
+ing latency during long streaming sessions.
+5.4
+Generalization and Evaluation on Real
+ASR Transcripts
+Table 2 summarizes our generalization experi-
+ments across alternative model backbones, a hybrid
+streaming baseline, and English text normalization.
+We further evaluate robustness on real Vietnamese
+ASR transcripts. Protocol details for all four exper-
+iments are given in Appendix A.6.
+Backbone architectures.
+To verify that our gains
+are not tied to a single pretrained model, we retrain
+the full framework on BARTpho-syllable (Tran
+et al., 2022), a denoising encoder-decoder with
+132M parameters (2× smaller than EnViT5) and
+a smaller pretraining corpus.
+As shown in Ta-
+ble 2, BARTpho yields higher absolute WER due
+to its reduced capacity, yet it follows the same
+latency-quality profile as EnViT5: WER decreases
+smoothly as AL grows and approaches its own
+
+
+Backbone (Vi)
+Hybrid (Vi)†
+En
+AL
+BARTpho EnViT5 PhoBERT EnViT5
+T5
++ WFST
+3
+8.44
+6.00
+11.09
+5.48
+10.68
+4
+7.42
+5.39
+9.64
+4.90
+8.96
+5
+7.24
+5.20
+9.24
+4.74
+8.14
+6
+6.83
+5.08
+8.63
+4.71
+7.54
+7
+6.75
+4.98
+8.54
+4.63
+7.23
+Offline
+5.25
+4.48
+6.71
+4.09
+6.48
+Table 2: WER (%) at discrete AL steps. All columns ex-
+cept PhoBERT + WFST are trained with our framework.
+Continuous AL values are rounded to the nearest chunk
+size of the hybrid baseline (e.g., 2.89 →3). †Both sys-
+tems are trained without ASR-error augmentation.
+offline counterpart (6.75% at AL = 7 vs. 5.25%
+offline). This indicates that phrase-aligned mixup
+training, the latency penalty, and the weak-attention
+emission policy generalize across backbone archi-
+tectures and pretraining objectives without modifi-
+cation.
+Comparison
+with
+a
+hybrid
+streaming
+pipeline.
+We further compare against a hy-
+brid tagger-transducer baseline that couples a
+PhoBERT (Nguyen and Nguyen, 2020) span
+tagger with WFST verbalization rules (Ho et al.,
+2025). The hybrid system emits once per fixed-size
+chunk, so its latency is a chunk size in tokens
+rather than an AL. To place both systems on
+one axis, we round our model’s continuous AL
+to the nearest chunk size (e.g., AL = 2.89 to a
+chunk size of 3); the latency match is therefore
+approximate. Because deterministic WFST rules
+cannot reliably model the context-dependent and
+unpredictable nature of ASR recognition errors, we
+remove the training-time ASR-error augmentation
+for both systems in this comparison, which, as
+expected, slightly lowers the WER of our model
+(e.g., 6.00% →5.48% at AL = 3). As shown in
+Table 2, our model roughly halves the WER of the
+hybrid pipeline at every latency step (5.48% vs.
+11.09% at AL = 3; 4.63% vs. 8.54% at AL = 7).
+Notably, our streaming model at AL = 3 already
+outperforms the offline hybrid system (6.71%),
+suggesting that, on this benchmark, chunk-based
+tagging with handcrafted transducers does not
+match the generative capacity of an end-to-end
+seq2seq refiner.
+Cross-lingual generalization.
+To assess cross-
+lingual transfer, we apply the same recipe to a
+pretrained T5 model (Raffel et al., 2020) on the
+English text normalization dataset of Sproat and
+Jaitly (2017). As shown in Table 2, without any
+language-specific modification, the model exhibits
+the same behavior observed in Vietnamese: WER
+drops from 10.68% at AL = 3 to 7.23% at AL = 7,
+within 0.75 points of the offline reference (6.48%).
+Real ASR transcripts.
+Finally, we evaluate re-
+finement under realistic recognition noise on the
+multi-dialect ViMD corpus (Dinh et al., 2024),
+using hypotheses produced by ChunkFormer-
+CTC (Le et al., 2025a). These transcripts con-
+tain diverse capitalization and punctuation omis-
+sions, CTC-induced errors, and loanword anoma-
+lies. With τemit = 0.02, yielding an AL of 3.7 on
+this dataset, our model reduces the WER of the raw
+ASR output from 22.37% to 19.67% (2.70 percent-
+age points absolute, or 12.1% relative), indicating
+that the refiner, trained only on rule-generated and
+synthetically corrupted text, remains beneficial on
+genuine ASR output.
+Representative qualitative failure cases across
+error categories are analyzed in Appendix A.9 (Ta-
+ble 7).
+6
+Conclusion
+We present an end-to-end sequence-to-sequence
+framework for synchronous, real-time text stream
+refinement. By combining adaptive phrase-aligned
+mixup training with stochastic cross-attention
+masking, a forced latency penalty loss, and a
+dynamic weak-attention emission policy, our ap-
+proach eliminates misalignment hallucinations
+while enforcing monotonic generation.
+Across
+Vietnamese benchmarks, our model outperforms
+simultaneous generation baselines and a hybrid
+tagger-WFST pipeline across all latency budgets,
+generalizes across backbone architectures and to
+English text normalization, reduces errors on real
+ASR transcripts, and achieves high throughput
+under fully cached, batched execution.
+Future
+work will extend evaluation to additional languages
+and recognizers and integrate the refiner into live
+streaming applications.
+Limitations
+Synthetic Supervision and Real-World Noise.
+Our training pipeline relies on rule-based text nor-
+malization grammars and synthetic noise operators
+to construct phrase-level source-target alignments.
+
+
+While our evaluation on ViMD demonstrates posi-
+tive transfer to real ASR transcripts, synthetic cor-
+ruptions cannot capture the full spectrum of acous-
+tic confusions, disfluencies, domain-specific out-
+of-vocabulary terms, and naturally occurring typo-
+graphical or grammatical errors encountered in live
+speech recognition and incremental text input.
+Monotonicity Assumption.
+Our dynamic weak-
+attention emission policy assumes a largely mono-
+tonic, left-to-right correspondence between source
+and target streams. While well suited for text re-
+finement and inverse text normalization, this as-
+sumption may not generalize directly to sequence
+transduction tasks involving substantial long-range
+word reordering (e.g., simultaneous machine trans-
+lation between syntactically divergent languages).
+Text-Only Cascade and Model Footprint.
+Be-
+cause the refiner operates on discrete ASR tokens
+without access to acoustic representations or lattice
+uncertainty, severe upstream recognition errors that
+alter phonetic plausibility cannot always be recov-
+ered from text alone. Additionally, our primary
+experiments evaluate a 275M-parameter encoder-
+decoder backbone on an H100 GPU. Further model
+compression or quantization will be required for
+deployment on resource-constrained edge devices.
+Language Scope.
+Our primary evaluation fo-
+cuses on Vietnamese (an isolating, tonal language
+with monosyllabic word structure and rich diacriti-
+cal orthography), alongside a preliminary English
+transfer experiment (Section 5.4). This focus is in-
+tentional: Vietnamese exhibits a particularly dense
+and challenging error profile for synchronous re-
+finement, combining ASR-induced subword cor-
+ruptions, diacritic drops, and semiotic normaliza-
+tion across a high-ambiguity tonal system, making
+it a strong stress test for our framework. While
+the core components (phrase-aligned masking, the
+latency penalty, and the weak-attention emission
+criterion) are architecture-agnostic and not tied to
+language-specific properties, validating the frame-
+work across additional typologically diverse lan-
+guages (e.g., morphologically rich or character-
+segmented languages such as Arabic or Chinese)
+remains an important direction for future work.
+References
+Alexandra Antonova, Evelina Bakhturina, and Boris
+Ginsburg. 2022. Thutmose Tagger: Single-pass neu-
+ral model for Inverse Text Normalization. In Inter-
+speech 2022, pages 550–554.
+Naveen
+Arivazhagan,
+Colin
+Cherry,
+Wolfgang
+Macherey, Chung-Cheng Chiu, Semih Yavuz, Ruom-
+ing Pang, Wei Li, and Colin Raffel. 2019. Monotonic
+infinite lookback attention for simultaneous machine
+translation.
+In Proceedings of the 57th Annual
+Meeting of the Association for Computational
+Linguistics, pages 1313–1323.
+Vuong Quoc Binh. 2023. binhvq2/news-corpus: Large-
+scale vietnamese news corpus. Accessed: 2026-01-
+01.
+Nguyen Van Dinh, Thanh Chi Dang, Luan Thanh
+Nguyen, and Kiet Van Nguyen. 2024. Multi-dialect
+Vietnamese: Task, dataset, baseline models and chal-
+lenges. In Proceedings of the 2024 Conference on
+Empirical Methods in Natural Language Processing,
+pages 7476–7498.
+Dinh-Truong Do, Ha Thanh Nguyen, Thang Ngoc Bui,
+and Hieu Dinh Vo. 2021. Vsec: Transformer-based
+model for vietnamese spelling correction. In Pacific
+Rim International Conference on Artificial Intelli-
+gence, pages 259–272. Springer.
+Peter Ebden and Richard Sproat. 2015. The kestrel
+tts text normalization system. Natural Language
+Engineering, 21(3):333–353.
+Maha Elbayad, Laurent Besacier, and Jakob Verbeek.
+2020. Efficient Wait-k Models for Simultaneous Ma-
+chine Translation. In Interspeech 2020, pages 1461–
+1465.
+Esther Gan, Yiran Zhao, Liying Cheng, Mao Yancan,
+Anirudh Goyal, Kenji Kawaguchi, Min-Yen Kan, and
+Michael Shieh. 2024. Reasoning robustness of LLMs
+to adversarial typographical errors. In Proceedings
+of the 2024 Conference on Empirical Methods in
+Natural Language Processing, pages 10449–10459.
+Yashesh Gaur, Nick Kibre, Jian Xue, Kangyuan Shu,
+Yuhui Wang, Issac Alphanso, Jinyu Li, and Yi-
+fan Gong. 2023.
+Streaming, fast and accurate
+on-device inverse text normalization for automatic
+speech recognition. In 2022 IEEE Spoken Language
+Technology Workshop (SLT), pages 237–244. IEEE.
+Alex Graves. 2012.
+Sequence transduction with
+recurrent
+neural
+networks.
+arXiv
+preprint
+arXiv:1211.3711.
+Luong Ho, Khanh Le, Vinh Pham, Bao Nguyen, Tan
+Tran, and Duc Chau. 2025. Dynamic Context-Aware
+Streaming Pretrained Language Model For Inverse
+Text Normalization.
+In Interspeech 2025, pages
+4433–4437.
+Kiet Anh Hoang, Khanh Le, Bao Nguyen, Linh Pham,
+Dung Vo, Thai Tran, Mai Nguyen, Tri Nguyen, and
+Vu Le. 2026. Towards Efficient Simultaneous Inverse
+Text Normalization with Pretrained Text-to-Text Lan-
+guage Model and Read-Tag-Write Policy. In Inter-
+speech 2026 [Long Track], pages 660–668.
+
+
+Khanh Le and Duc Chau. 2024. Improving Streaming
+Speech Recognition With Time-Shifted Contextual
+Attention And Dynamic Right Context Masking. In
+Interspeech 2024, pages 4478–4482.
+Khanh Le, Tuan Vu Ho, Dung Tran, and Duc Thanh
+Chau. 2025a.
+Chunkformer: Masked chunking
+conformer for long-form speech transcription. In
+ICASSP 2025-2025 IEEE International Confer-
+ence on Acoustics, Speech and Signal Processing
+(ICASSP), pages 1–5. IEEE.
+Khanh Le, Tuan Vu Ho, Dung Tran, and Duc Thanh
+Chau. 2025b. SegAug: CTC-Aligned Segmented
+Augmentation For Robust RNN-Transducer Based
+Speech Recognition. In ICASSP 2025, pages 1–5,
+Hyderabad, India. IEEE.
+Mingbo Ma, Liang Huang, Hao Xiong, Renjie Zheng,
+Kaibo Liu, Baigong Zheng, Chuanqiang Zhang,
+Zhongjun He, Hairong Liu, Xing Li, Hua Wu, and
+Haifeng Wang. 2019. STACL: Simultaneous trans-
+lation with implicit anticipation and controllable la-
+tency using prefix-to-prefix framework. In Proceed-
+ings of the 57th Annual Meeting of the Association for
+Computational Linguistics, pages 3025–3036, Flo-
+rence, Italy. Association for Computational Linguis-
+tics.
+Dat Quoc Nguyen and Anh Tuan Nguyen. 2020.
+PhoBERT: Pre-trained language models for Viet-
+namese. In Findings of the Association for Computa-
+tional Linguistics: EMNLP 2020, pages 1037–1042.
+Ha Thanh Nguyen, Tran Binh Dang, and Le Minh
+Nguyen. 2019.
+Deep learning approach for viet-
+namese consonant misspell correction. In Interna-
+tional Conference of the Pacific Association for Com-
+putational Linguistics, pages 497–504. Springer.
+Thai Binh Nguyen, Quang Minh Nguyen, Thi Thu Hien
+Nguyen, Quoc Truong Do, and Chi Mai Luong. 2020.
+Improving Vietnamese Named Entity Recognition
+from Speech Using Word Capitalization and Punctu-
+ation Recovery Models. In Interspeech 2020, pages
+4263–4267.
+Thai-Binh Nguyen, Le Duc Minh Nhat, Quang Minh
+Nguyen, Quoc Truong Do, Chi Mai Luong, and
+Alexander Waibel. 2023. Adapitn: A fast, reliable,
+and dynamic adaptive inverse text normalization. In
+ICASSP 2023, pages 1–5. IEEE.
+Sara Papi, Marco Turchi, and Matteo Negri. 2023.
+AlignAtt: Using Attention-based Audio-Translation
+Alignments as a Guide for Simultaneous Speech
+Translation. In Interspeech 2023, pages 3974–3978.
+Colin Raffel, Noam Shazeer, Adam Roberts, Katherine
+Lee, Sharan Narang, Michael Matena, Yanqi Zhou,
+Wei Li, and Peter J Liu. 2020. Exploring the lim-
+its of transfer learning with a unified text-to-text
+transformer. Journal of machine learning research,
+21(140):1–67.
+Matthew Raffel, Drew Penney, and Lizhong Chen. 2023.
+Shiftable context: Addressing training-inference con-
+text mismatch in simultaneous speech translation.
+In International Conference on Machine Learning,
+pages 28519–28530. PMLR.
+Richard Sproat and Navdeep Jaitly. 2017. An RNN
+Model of Text Normalization. In Interspeech 2017,
+pages 754–758.
+Monica Sunkara, Chaitanya Shivade, Sravan Bodap-
+ati, and Katrin Kirchhoff. 2021. Neural inverse text
+normalization. In ICASSP 2021, pages 7573–7577.
+IEEE.
+Zhiyuan Tang, Dong Wang, Zhikai Zhou, Yong Liu,
+Shen Huang, and Shidong Shang. 2026. Chain of
+correction for full-text speech recognition with large
+language models. In ICASSP 2026, pages 19227–
+19231. IEEE.
+Nguyen Luong Tran, Duong Le, and Dat Quoc Nguyen.
+2022. BARTpho: Pre-trained Sequence-to-Sequence
+Models for Vietnamese. In Interspeech 2022, pages
+1751–1755.
+Ehsan Variani, Ke Wu, Michael D Riley, David Rybach,
+Matt Shannon, and Cyril Allauzen. 2022. Global
+normalization for streaming speech recognition in a
+modular framework. Advances in Neural Informa-
+tion Processing Systems, 35:4257–4269.
+Thi Vu, Linh The Nguyen, and Dat Quoc Nguyen. 2026.
+Vietnamese automatic speech recognition: A revisit.
+In Findings of the Association for Computational
+Linguistics: EACL 2026, pages 6557–6568, Rabat,
+Morocco. Association for Computational Linguistics.
+Minghan Wang, Thuy Vu, Yuxia Wang, Ehsan Shareghi,
+and Gholamreza Haffari. 2025.
+Conversational
+simulmt: Efficient simultaneous translation with
+large language models. In IWSLT 2025, pages 93–
+105.
+Kenta Yamamoto, Ippei Suzuki, Akihisa Shitara, and
+Yoichi Ochiai. 2021. See-through captions: real-
+time captioning on transparent display for deaf and
+hard-of-hearing people. In Proceedings of the 23rd
+International ACM SIGACCESS Conference on Com-
+puters and Accessibility, pages 1–4.
+Shaolei Zhang and Yang Feng. 2021. Universal simul-
+taneous machine translation with mixture-of-experts
+wait-k policy. In Proceedings of the 2021 Confer-
+ence on Empirical Methods in Natural Language Pro-
+cessing, pages 7306–7317, Online and Punta Cana,
+Dominican Republic. Association for Computational
+Linguistics.
+Shaolei Zhang and Yang Feng. 2022.
+Information-
+transport-based policy for simultaneous translation.
+In Proceedings of the 2022 Conference on Empirical
+Methods in Natural Language Processing, pages 992–
+1013, Abu Dhabi, United Arab Emirates. Association
+for Computational Linguistics.
+
+
+Shaolei Zhang and Yang Feng. 2023. Hidden markov
+transformer for simultaneous machine translation. In
+The Eleventh International Conference on Learning
+Representations.
+Shaolei Zhang, Shoutao Guo, and Yang Feng. 2022.
+Wait-info policy: Balancing source and target at in-
+formation level for simultaneous machine translation.
+In Findings of the Association for Computational
+Linguistics: EMNLP 2022, pages 2249–2263.
+Yang Zhang, Evelina Bakhturina, and Boris Ginsburg.
+2021. NeMo (Inverse) Text Normalization: From
+Development to Production. In Interspeech 2021,
+pages 4857–4859.
+A
+Appendix
+A.1
+Error Typology
+To qualitatively illustrate the compounding corrup-
+tions present in real-time text streams and the re-
+finement capabilities of our proposed framework,
+we provide a detailed breakdown of the error tax-
+onomy.
+As discussed in Section 2, traditional
+pipelines often address these corruptions in isola-
+tion, relying on cascaded modules for punctuation,
+spelling correction, and ITN.
+In contrast, our generative model is trained via
+our stochastic online augmentation pipeline to re-
+solve these errors simultaneously within a single
+forward pass. Table 3 summarizes the primary error
+categories our model addresses, accompanied by
+representative Vietnamese examples. We highlight
+the specific stream corruptions alongside their re-
+fined corrections to illustrate the model’s precise
+localization and structural rewrites.
+A.2
+Details of Cached Batched Inference
+Encoder caching.
+A naive incremental encoder
+reprocesses the full prefix x≤s at every step, incur-
+ring O(s2) self-attention cost for a prefix of length
+s. With a KV cache Cenc
+s
+= {(K(l)
+≤s, V(l)
+≤s)}Lenc
+l=1, the
+encoder processes only the new token xs at each
+step and retrieves past keys and values from the
+cache:
+hs, Cenc
+s
+= Enc
+ xs, Cenc
+s−1
+
+,
+(9)
+reducing the per-step encoder cost to O(s) and
+the total encoding cost over a source sequence of
+length S from O(S3) to O(S2).
+Decoder caching.
+Let ˆy<i = (y1, . . . , yi−1) be
+the committed prefix at inner step i.
+Without
+caching, computing the next token requires a full
+forward pass over the prefix:
+yi, w(s) = Dec(ˆy<i, h≤s) ,
+(10)
+where h≤s are the encoder hidden states up to the
+current step s, incurring a cost of O(i2 + i · s) per
+step. With per-sample decoder KV caches Cdec
+i
+=
+{(Ksa,(l)
+≤i−1, Vsa,(l)
+≤i−1, Kca,(l)
+≤s , Vca,(l)
+≤s
+)}Ldec
+l=1, only the
+single new token yi−1 is forwarded per step:
+yi, w(s), Cdec
+i
+= Dec
+ yi−1, Cdec
+i−1, Cenc
+s
+
+, (11)
+reducing the per-step cost to O(i + s), i.e., from
+quadratic to linear in prefix length. Here, w(s) de-
+notes the head-averaged cross-attention weights of
+the current decoder query at the chosen probe layer
+l, as defined in Equation 7. Because the encoder
+is causal, the hidden state hj at position j ≤s de-
+pends only on x≤j and is never revised when new
+tokens arrive. Consequently, the cross-attention
+keys and values projected from past encoder posi-
+tions are permanent:
+Kca,(l)
+j
+= W ca,(l)
+K
+hj,
+Vca,(l)
+j
+= W ca,(l)
+V
+hj,
+∀j ≤s,
+(12)
+where W ca,(l)
+K
+and W ca,(l)
+V
+are the cross-attention
+key and value projection matrices of decoder layer
+l. Only the newly revealed hs needs to be projected
+and appended to Cdec at each encoder step, making
+cross-attention cache refresh only O(1).
+Padding masks for batched inference.
+Since
+sequences in a batch have different lengths, KV
+caches are allocated to the maximum cache size in
+the batch, and positions beyond the true sequence
+length are masked out. For decoder self-attention
+at inner step i (where cache slot k stores the k-th
+decoder input yk−1), the additive mask is
+Msa
+i,k =
+(
+0
+k ≤i
+−∞
+k > i ,
+(13)
+preventing the query at position i from attending to
+future or unwritten cache slots. For cross-attention,
+a complementary mask masks out encoder posi-
+tions beyond the current read head s:
+Mca
+j =
+(
+0
+j ≤s
+−∞
+j > s .
+(14)
+Since T5 uses relative position bias, it avoids the
+padding-shift issues associated with absolute posi-
+tional encodings, as attention depends only on the
+relative offset between query and key positions.
+
+
+Error Category
+Unrefined Source Stream (Input)
+Refined Target (Output)
+ITN: Semiotic Spans
+(Spoken dates,
+times,
+and
+numbers)
+hôm nay là ngày hai mươi lăm tháng năm
+năm hai nghìn không trăm hai mươi sáu
+Hôm nay là ngày 25/05/2026.
+ITN: Phonetic Spans
+(Spoken acronyms and URLs)
+xem truyền hình trực tuyến trên vê tê vê chấm
+vi en
+Xem truyền hình trực tuyến trên vtv.vn.
+Formatting Restoration
+(Capitalization and punctua-
+tion)
+chiều hôm qua chủtịch tập đoàn vinamilk
+vừa phát biểu tại hà nội
+Chiều hôm qua, chủtịch tập đoàn Vinamilk
+vừa phát biểu tại Hà Nội.
+ASR Artifacts
+(CTC
+merges
+and
+mis-
+spellings)
+chúng tôi sẽđitới hội nghịvào ngàymai
+Chúng tôi sẽđi tới hội nghịvào ngày mai.
+Typographical Noise
+(Keyboard errors, omitted dia-
+critics)
+cong ty dang phat trien phan mem moiw
+Công ty đang phát triển phần mềm mới.
+Regional Dialect Confusion
+(e.g., s/x, ch/tr, r/d)
+tôi đã xắp sếp xong tài liệu dồi
+Tôi đã sắp xếp xong tài liệu rồi.
+Compounding Corruptions
+(Multiple simultaneous errors)
+chieu nay anh se họp o toa nhà bitexco nha
+Chiều nay anh sẽhọp ởtòa nhà Bitexco nha.
+Table 3: Typology of streaming errors resolved by our model. The framework concurrently handles structural
+formatting loss, ASR boundary artifacts, complex phonetic and semiotic spans, and typographical noise within an
+incremental generation process. Target corrections and their corresponding source errors are highlighted for clarity.
+A.3
+Dataset Construction and Alignment
+Deterministic components.
+Each example is
+stored as two parallel lists of phrases (a spoken-
+form source list and a written-form target list of
+equal length), together with one tag per position in-
+dicating whether it is a plain word, a semiotic span,
+or a phonetic span. Position n of the source list cor-
+responds to position n of the target list. These lists
+are produced by the rule-based generation pipeline
+described in Section 4.1: the written phrase is the
+original news text, and its spoken counterpart is
+the output of the normalization rules, so the phrase
+correspondence is a byproduct of generation and
+involves no statistical aligner or heuristic matching.
+Punctuation and casing removal is likewise deter-
+ministic. The token-level boundary a(i) in Equa-
+tion 1 is then obtained by tokenizing the phrase lists
+and taking the last subword of the aligned source
+phrase.
+Validity and coverage.
+Because alignments are
+recorded during generation, they are exact with
+respect to the rules: every target phrase is paired
+with the source phrase from which it was generated.
+This guarantee is relative to the rule set. A written
+phrase that the rules verbalize differently from how
+a speaker would say it yields a pair that is correctly
+aligned but not necessarily natural, and phenom-
+ena outside the rule set are not represented. We
+also conducted a separate human audit of selected
+generated pairs.
+Synthetic components.
+All remaining corrup-
+tions are synthetic and are sampled online at train-
+ing time with the probabilities in Table 4: character-
+level deletion, duplication, and diacritic removal,
+adjacent-word merging, whole-word substitutions
+from a correction-pair list, and confusion-pair sub-
+stitutions (e.g., ch↔tr, s↔x, d↔gi). Word merg-
+ing and character corruption are applied only to
+positions tagged as plain words. When two adja-
+cent source words are merged, their target phrases
+are concatenated into a single aligned unit, pre-
+serving the phrase correspondence. Cross-attention
+masks are then constructed from the augmented
+phrase lists.
+A.4
+Model Configuration
+Table 4 reports the full training configuration used
+for our final model on the 5M-pair refinement cor-
+pus.
+A.5
+Baseline Implementation Details
+All streaming baselines are trained on the same
+5M-pair refinement corpus and evaluated with the
+same WER / I-WER / AL protocol described in
+Section 4.2.
+
+
+Backbone & Tokenization
+Optimization
+Backbone
+VietAI/envit5-base Optimizer
+AdamW (β1=0.9, β2=0.999)
+Parameters
+275M
+Peak learning rate
+1×10−4
+Encoder / decoder layers
+12 / 12
+LR schedule
+linear warm-up + cosine decay
+Hidden / FFN size
+768 / 3,072
+Warm-up ratio
+5%
+Attention heads
+12
+Gradient clipping
+5.0
+Tokenizer (vocabulary)
+SentencePiece (50,048) Weight decay / label smoothing
+0.0 / 0.0
+Max source / target len.
+256 / 256
+Latency penalty weight λ
+0.5
+Mixup & Augmentation
+Schedule & Hardware
+Masking prob. ρ
+0.3
+Epochs
+20
+Lookahead margins M
+{0, . . . , 5}
+Per-device batch size
+96
+Mask type
+phrase-aligned
+Evaluation batch size
+64
+Grammar augment / replace prob.
+0.25 / 0.25
+Gradient accumulation steps
+4
+Spelling augment / merge prob.
+0.25 / 0.25
+Effective batch size
+1,536
+Spelling corruption prob.
+0.25
+Hardware
+4× NVIDIA H200 NVL
+Character corruption rate
+0.25
+Precision
+bfloat16 mixed
+Table 4: Training configuration of our final model. Values correspond to Phase 2 of the training schedule described
+in Section 4.2.
+Fair comparison setup.
+To isolate the contri-
+bution of each streaming policy from differences
+in capacity, vocabulary, or compute budget, we
+standardize every baseline to the same backbone
+configuration and optimization envelope as our
+method. Concretely, every baseline uses (i) the
+VietAI/envit5-base backbone or, when training
+from scratch is required by the official recipe, a
+Transformer matched to that configuration (12 en-
+coder and 12 decoder layers, hidden dimension 768,
+FFN dimension 3072, 12 attention heads, shared
+source/target embeddings, 275M parameters); (ii)
+the same 50,048 joint SentencePiece vocabulary
+as our final model; (iii) the same linear warm-up
+schedule of 5% of total updates before the method-
+specific learning-rate decay; and (iv) the same ef-
+fective batch size of 1,536 samples on 4× NVIDIA
+H200 NVL GPUs, trained for 20 epochs. Each
+baseline still uses its authors’ official codebase for
+everything else, and the per-method paragraphs
+below only document what is genuinely method-
+specific: the training criterion, the wait/emit policy
+at inference, and, where applicable, the schedule
+used to expose the model to multiple latencies dur-
+ing training.
+Multipath Wait-k (Elbayad et al., 2020).
+We
+fine-tune envit5-base with the multipath wait-k
+recipe from fairseq2. At each training step, the
+lag k is sampled uniformly from [1, |x|], without
+imposing any upper bound, and an upper-triangular
+cross-attention mask is constructed accordingly, so
+2https://github.com/facebookresearch/fairseq/
+tree/main/examples/simultaneous_translation
+that a single model can be evaluated at any wait-
+k at inference. All optimization hyperparameters
+match the offline T5 recipe in Section 4.2. Only
+the cross-attention mask differs.
+AlignAtt (Papi et al., 2023).
+AlignAtt only mod-
+ifies the inference-time read-write policy, not train-
+ing.
+We therefore reuse the Multipath Wait-k
+checkpoint above and replace the wait-k sched-
+ule with the AlignAtt rule. At each decoding step,
+we read the cross-attention weights of the current
+decoder query and emit only if the most-attended
+source position lies at least f tokens away from the
+streaming frontier. Otherwise, we issue a READ.
+The token threshold f is swept to trace the WER-
+AL curve.
+ITST (Zhang and Feng, 2022).
+We use the au-
+thors’ official implementation3 of the text-to-text
+recipe. Training optimizes a label-smoothed cross-
+entropy objective augmented with an information-
+transport regularizer, so that the generation loss and
+the read-write policy are learned jointly in a single
+end-to-end stage. We train with Adam (β1=0.9,
+β2=0.98), an inverse-square-root schedule, peak
+LR 5×10−4, dropout 0.3, and label smoothing 0.1.
+At inference, the read-write decision is controlled
+by the information-transport threshold δ, which we
+sweep to obtain the latency curve.
+Wait-info (Zhang et al., 2022).
+We use the au-
+thors’ official implementation4.
+The wait-info
+training criterion samples k uniformly per batch
+3https://github.com/ictnlp/ITST
+4https://github.com/ictnlp/Wait-info
+
+
+and additionally disables the wait-k mask during
+the warm-up phase to stabilize the information-
+quantification head.
+We train with Adam, an
+inverse-square-root schedule, peak LR 3×10−4,
+gradient clipping at 1.0, dropout 0.3, and label
+smoothing 0.1. At inference, the information bud-
+get K controls the latency.
+MoE Wait-k (Zhang and Feng, 2021).
+We
+use the authors’ official MoE Wait-k implemen-
+tation5.
+The expert lagging set is fixed to
+K = {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23} (one
+lag per attention head), and we keep the authors’ de-
+fault multipath sampler, which draws k uniformly
+from [1, |x|] at every step without imposing any
+upper bound. Training follows the recommended
+two-stage recipe: (i) an equal-weight pre-training
+stage in which all experts contribute uniformly, and
+(ii) a joint fine-tuning stage, warm-started from
+the stage-1 checkpoint, in which the expert param-
+eters and the gating network are learned jointly.
+At inference, the test-time wait-k value selects the
+corresponding expert (or a soft mixture) without
+retraining.
+A.6
+Protocols for the Additional Experiments
+This subsection details the protocols for the ex-
+periments in Section 5.4. Unless stated otherwise,
+training follows the recipe of the main model (Ta-
+ble 4), WER is computed as in Section 4.2, and the
+streaming operating points are obtained by sweep-
+ing τemit.
+Latency definition.
+For our models, latency is
+Average Lagging in source tokens. The hybrid
+PhoBERT + WFST baseline (Ho et al., 2025) pro-
+cesses the stream in fixed-size chunks, so its latency
+is the chunk size. In Table 2, each row pairs a chunk
+size of the hybrid system with the operating point
+of our model whose AL is closest to that integer
+value (e.g., AL = 2.89 is reported in the row for 3),
+obtained via a finer-grained τemit search than the
+fixed grid in Table 6 (which accounts for slight nu-
+merical differences between corresponding rows in
+Tables 2 and 6). The two latency measures are thus
+comparable but not identical, and “Offline” denotes
+full-sentence decoding for both systems.
+Second backbone.
+BARTpho-syllable (Tran
+et al., 2022) (132M parameters)6 is trained with
+5https://github.com/ictnlp/MoE-Waitk
+6https://huggingface.co/vinai/
+bartpho-syllable-base
+the same phrase-aligned mixup, latency penalty,
+and emission policy as EnviT5 on the same corpus.
+Hybrid comparison.
+Because the deterministic
+WFST verbalizer of the hybrid baseline is not de-
+signed to recover ASR-style misspellings, both the
+hybrid system and our model are trained and eval-
+uated without the ASR-error augmentation in this
+comparison. This explains why the EnviT5 num-
+bers in the hybrid columns of Table 2 differ from
+those in the backbone columns.
+English.
+An English pretrained T5 (Raffel et al.,
+2020)7 is trained with the same framework on the
+English text normalization data of Sproat and Jaitly
+(2017). This benchmark covers normalization only
+and does not include the Vietnamese-specific aug-
+mentations.
+Real ASR transcripts.
+We transcribe the ViMD
+corpus (Dinh et al., 2024) with ChunkFormer-
+CTC (Le et al., 2025a) and feed the hypotheses
+to the main EnviT5 model without adaptation, us-
+ing τemit = 0.02, which yields AL = 3.7 on this
+dataset. Section 5.4 reports the WER of the raw
+hypotheses (22.37%) and of the refined output
+(19.67%).
+A.7
+Comparison Results
+Table 5 provides the comprehensive numerical re-
+sults corresponding to the latency-quality trade-off.
+Degradation of Fixed-Schedule Policies.
+The
+numerical breakdown highlights the structural vul-
+nerabilities of fixed-schedule approaches, specifi-
+cally Multipath Wait-k and MoE Wait-k. Although
+these models achieve reasonable accuracy at re-
+laxed latency budgets, their error rates degrade
+catastrophically as the AL constraint tightens. For
+instance, at an aggressive AL of approximately 1.4
+tokens, Multipath Wait-k and MoE Wait-k yield
+severe WERs of 40.33% and 36.65%, respectively.
+Because fixed-offset policies enforce a rigid emis-
+sion schedule, they cannot accommodate the tok-
+enization asymmetry inherent in refinement tasks.
+This forces the decoder to predict tokens before the
+full phonetic evidence has arrived, directly induc-
+ing hallucinations and severe misalignments in the
+low-AL regime.
+Limitations of SiMT Baselines.
+Adaptive base-
+lines derived from simultaneous machine transla-
+tion (ITST, Wait-info, and AlignAtt) dynamically
+7https://huggingface.co/google-t5/t5-base
+
+
+Ours
+AlignAtt
+Multipath Wait-k
+ITST
+Wait-info
+MoE Wait-k
+#
+AL
+WER
+AL
+WER
+AL
+WER
+AL
+WER
+AL
+WER
+AL
+WER
+1
+1.36
+11.07
+2.93
+14.58
+1.44
+40.33
+2.49
+45.16
+2.05
+39.80
+1.37
+36.65
+2
+1.85
+9.27
+3.38
+11.72
+2.55
+33.29
+2.88
+38.49
+3.29
+30.80
+2.58
+33.34
+3
+2.26
+7.90
+3.96
+9.25
+3.55
+28.49
+3.15
+34.37
+4.20
+23.51
+3.76
+30.01
+4
+2.64
+6.84
+4.92
+7.82
+4.55
+23.80
+3.33
+31.30
+5.21
+18.52
+4.81
+27.54
+5
+2.82
+6.44
+5.53
+7.38
+5.55
+20.21
+3.45
+28.46
+6.23
+15.13
+5.84
+25.18
+6
+3.00
+6.12
+6.98
+7.19
+6.55
+17.30
+3.58
+26.54
+7.24
+12.51
+6.82
+22.85
+7
+3.19
+5.84
+7.66
+7.10
+7.54
+15.07
+3.66
+24.76
+8.26
+10.70
+7.84
+21.04
+8
+3.41
+5.62
+8.49
+7.15
+8.52
+13.08
+3.85
+21.57
+9.28
+9.26
+8.81
+19.47
+9
+3.67
+5.46
+9.47
+7.22
+9.50
+11.69
+4.05
+19.81
+10.31
+8.48
+9.73
+17.69
+10
+4.03
+5.32
+10.64
+7.54
+10.46
+10.65
+4.27
+18.00
+11.31
+7.71
+10.69
+16.29
+11
+4.57
+5.20
+12.06
+8.01
+11.41
+9.76
+4.63
+16.73
+12.29
+7.04
+11.61
+15.03
+12
+5.57
+5.08
+13.56
+8.55
+13.02
+8.96
+5.99
+14.87
+13.25
+6.70
+12.49
+13.95
+13
+6.73
+5.01
+15.56
+9.01
+15.12
+8.03
+7.41
+13.60
+15.65
+5.83
+13.89
+12.75
+14
+8.13
+4.96
+–
+–
+–
+–
+9.24
+12.30
+–
+–
+15.44
+11.54
+15
+9.24
+4.92
+–
+–
+–
+–
+11.37
+11.06
+–
+–
+–
+–
+16
+10.86
+4.87
+–
+–
+–
+–
+13.92
+10.07
+–
+–
+–
+–
+17
+13.51
+4.79
+–
+–
+–
+–
+15.92
+9.03
+–
+–
+–
+–
+18
+16.14
+4.69
+–
+–
+–
+–
+–
+–
+–
+–
+–
+–
+Table 5: WER (%) vs. Average Lagging (AL) for all methods. Each method column shows paired (AL, WER) data
+points sorted by AL ascending.
+adjust their emission boundaries but still fall signif-
+icantly short of our proposed method. These poli-
+cies are explicitly optimized to detect cross-lingual
+reordering by anticipating future context. When
+applied to monotonic intralingual refinement, these
+anticipatory mechanisms result in overly conserva-
+tive reading policies. For example, ITST restricts
+its operational range entirely, failing to drop below
+a 9.03% WER even at its maximum AL of 15.92.
+While Wait-info eventually converges to a competi-
+tive WER of 5.83%, it requires an impractical AL
+of 15.65 and suffers a massive degradation to a
+39.80% WER at a low AL of 2.05.
+Robustness of the Dynamic Weak-Attention
+Emission Policy.
+In contrast, our proposed frame-
+work demonstrates superior robustness and domi-
+nates the baselines across all latency regimes. At
+moderate-to-high AL budgets, our model achieves
+a WER of 4.69% at an AL of 16.14, nearly match-
+ing the offline upper bound of 4.48%. More crit-
+ically, in the low-AL regime required for live de-
+ployment, our model preserves highly competitive
+quality, maintaining a WER of 6.84% even when
+pushed to an AL of 2.64. By triggering emission
+only when cross-attention to the newest frontier to-
+ken decays, our policy naturally waits for complex
+multi-word source phrases to complete before emit-
+ting the target token. These results confirm that
+our combined training and inference mechanisms
+successfully teach the decoder to control adaptive
+latency safely without relying on external policy
+τemit
+AL (↓)
+WER (↓)
+0.002
+13.51
+4.79
+0.003
+10.86
+4.87
+0.004
+9.24
+4.92
+0.005
+8.13
+4.96
+0.007
+6.73
+5.01
+0.010
+5.57
+5.08
+0.015
+4.57
+5.20
+0.020
+4.03
+5.32
+0.025
+3.67
+5.46
+0.030
+3.41
+5.62
+0.035
+3.19
+5.84
+0.040
+3.00
+6.12
+0.045
+2.82
+6.44
+0.050
+2.64
+6.84
+0.060
+2.26
+7.90
+0.070
+1.85
+9.27
+0.080
+1.36
+11.07
+0.090
+0.80
+13.26
+0.100
+0.19
+15.97
+Table 6: Sweep of the emission threshold τemit on the
+held-out test set, with the cross-attention probe layer
+fixed to l=12. AL is reported in source tokens, and
+WER is the overall word error rate (↓).
+networks.
+A.8
+Analysis of τemit in the Emission Policy
+Our dynamic emission policy (Section 3.4) READs
+an additional source token whenever the cross-
+attention probe at decoder layer l assigns mass of
+at least τemit to the most recently arrived source to-
+kens, and WRITEs otherwise. The threshold τemit
+is therefore the only inference-time knob that trades
+quality for latency: a small τemit makes the model
+
+
+Category
+Reference Target
+Model Prediction
+Punctuation
+Hàng ngày[,] bà Thanh không giao tiếp với ai xung
+quanh mà sống khép kín.
+Hàng ngày[] bà Thanh không giao tiếp với ai xung
+quanh mà sống khép kín.
+Bịmụn nhọt[,] suýt mất chân vì đắp lá và gan cóc.
+Bịmụn nhọt[] suýt mất chân vì đắp lá và gan cóc.
+Capitalization
+Biểu tình rầm rộtại Bulgaria đòi Thủtướng từchức. Biểu tình rầm rộtại Bulgaria đòi thủtướng từchức.
+Trường Đại học Thông tin liên lạc 118 học viên sĩ
+quan tốt nghiệp.
+Trường đại học Thông tin liên lạc 118 học viên sĩ
+quan tốt nghiệp.
+Numeric value
+Không quốc gia Đông Nam Á nào sởhữu loại trực
+thăng lại có cơ cấu 045 cánh quạt đồng trục như vậy.
+Không quốc gia Đông Nam Á nào sởhữu loại trực
+thăng lại có cơ cấu không 45 cánh quạt đồng trục như
+vậy.
+Cho vay thì rất nhiều lần không nhớhết, nhưng gom
+lại 04 giấy nợthành 73,19 lượng vàng.
+Cho vay thì rất nhiều lần không nhớhết nhưng gom
+lại không 4 giấy nợthành 73,19 lượng vàng.
+Numeric format
+Bộphim dài 180 tập và chính thức phát sóng tại Việt
+Nam vào đầu 2:24:14.
+Bộphim dài 180 tập và chính thức phát sóng tại Việt
+Nam vào đầu 2h24 14.
+Ánh được giải cứu một giờsau đó nhờsựtinh nhạy
+của các công an địa phương nhanh tay đoạt con dao
+trong tay bà Thảo.
+Ánh được giải cứu 1h sau đó nhờsựtinh nhạy của
+các công an địa phương nhanh tay đoạt con dao trong
+tay bà Thảo.
+Acronyms &
+Foreign Names
+Có lẽđó là hai ngày quay khổsởnhất trong sựnghiệp
+của tôi Ian Beattie chia sẻ.
+Có lẽđó là hai ngày quay khổsởnhất trong sựnghiệp
+của tôi, Yan Biti chia sẻ.
+Tình báo Trung Quốc đã đặt hàng Gennady rhinos,
+công dân Nga gốc Ukraine đánh cắp thông tin mật về
+NITKA dưới dạng tài liệu, hình vẽ, ảnh sốghi trong
+đĩa USB với giá 880 vòng USD.
+Tình báo Trung Quốc đã đặt hàng Gennady renault
+công dân Nga gốc Ukraine đánh cắp thông tin mật về
+NISCA dưới dạng tài liệu hình vẽ, ảnh sốghi trong
+đĩa USB với giá 880 vòng USD.
+Diacritic
+Chúng tôi sẽcùng nhau nỗlực đểvượt qua những gì
+đang xảy ra.
+Chúng tôi sẽcùng nhau nỗlực đểvượt qua những gì
+đang xẩy ra.
+Ngoài ra, quá trình lão hóa diễn ra nhanh là do ảnh
+hưởng bởi tác động thời gian, môi trường và chếđộ
+dinh dưỡng, sựthiếu hụt collagen sẽgây ra tình trạng
+da khô sần, chảy xệ, thiếu tính đàn hồi và xuất hiện
+ngày càng nhiều nếp nhăn.
+Ngoài ra, quá trình lão hóa diễn ra nhanh là do ảnh
+hưởng bởi tác động thời gian, môi trường và chếđộ
+dinh dưỡng, sựthiếu hụt collagen sẽgây ra tình trang
+da khô sần, chảy xệ, thiếu tính đàn hồi và xuất hiện
+ngày càng nhiều nếp nhăn.
+Table 7: Representative failure cases (two per category) at τemit = 0.02. Blue bold marks the reference span,
+whereas red marks the predicted span.
+wait until it is highly confident that no additional
+source context is required (high AL, low WER),
+whereas a large τemit tolerates a noisier frontier and
+emits earlier (low AL, higher WER).
+Table 6 reports the full sweep on the held-out
+test set with the probe layer fixed to l=12 (top of
+the decoder). The mapping τemit 7→(AL, WER)
+is smooth and monotone: AL decreases mono-
+tonically from 13.51 down to 0.19 tokens as τemit
+grows from 0.002 to 0.100, while WER increases
+monotonically from 4.79% to 15.97%. This con-
+firms that a single trained checkpoint can be de-
+ployed across the entire AL operating range simply
+by tuning τemit, with no retraining required.
+The curve exhibits a clear knee around τemit ∈
+[0.015, 0.030], where AL drops from roughly 4.6
+to 3.4 tokens at a cost of only 0.42 WER points.
+For deployments targeting a tight latency budget
+(AL ≈2 to 3 tokens), τemit ∈[0.04, 0.06] is rec-
+ommended. For quality-sensitive settings with a
+relaxed budget (AL ≥5), values in [0.005, 0.010]
+recover most of the offline accuracy.
+Beyond
+τemit ≈0.06, WER degrades superlinearly because
+the policy begins emitting before the streaming
+frontier has delivered sufficient evidence. At the
+most aggressive setting (τemit=0.100, AL ≈0.2),
+WER more than triples relative to the high-AL an-
+chor, reflecting catastrophic misnormalization of
+semiotic phrases when the model is forced to com-
+mit before any frontier evidence has arrived. These
+results justify treating τemit as a deployment-time
+latency dial rather than a hyperparameter that must
+
+
+be co-tuned during training.
+A.9
+Qualitative Error Analysis
+Table 7 presents two representative failure cases per
+error category on the held-out Vietnamese bench-
+mark at τemit = 0.02.
+The examples reveal clear, category-specific pat-
+terns. Punctuation failures primarily involve omit-
+ted clause-boundary commas after short introduc-
+tory phrases (e.g., Hàng ngày), where prosodic
+pauses are optional in Vietnamese prose and lack
+strong lexical cues under limited lookahead. Capi-
+talization errors reflect under-capitalization of offi-
+cial titles (e.g., Thủtướng, “Prime Minister”) and
+institutional designations (e.g., Đại học, “Univer-
+sity”), where Vietnamese journalistic conventions
+vary across outlets. Numeric value errors occur
+when the model segments a leading zero as the
+standalone word không (“zero/none”), splitting 045
+into không 45. This stems from leading-zero seg-
+mentation ambiguity when cardinal counts are pre-
+ceded by spoken không. Numeric format disagree-
+ments (e.g., 2:24:14 vs. 2h24 14, or một giờ
+vs. 1h) largely reflect stylistic variation between
+formal and abbreviated timestamp conventions
+rather than semantic misnormalization. Acronym
+and foreign-name errors arise when the model
+must reconstruct unseen loanwords or spelled-out
+acronyms from phonetic approximations (e.g., Ian
+Beattie →Yan Biti and NITKA →NISCA), where
+local context cannot uniquely disambiguate out-of-
+vocabulary orthography. Finally, diacritic failures
+consist of isolated vowel-diacritic or tone-mark sub-
+stitutions between valid Vietnamese syllables (e.g.,
+xảy →xẩy, trạng →trang) when local context
+leaves both forms plausible.

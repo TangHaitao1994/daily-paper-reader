@@ -1,0 +1,789 @@
+Depth-Wise Reasoning Trajectory Alignment
+for Extending Large Language Models to Speech
+Weidong Chen1, Jiankun Zhao1, Yuanyuan Wang1, Dongrui Han1, Rongjie Huang1,
+Helen Meng1, Xixin Wu1
+1 The Chinese University of Hong Kong, Hong Kong SAR, China
+{wdchen,jkzhao,yywang,drhan,rjhuang,hmmeng,wuxx}@se.cuhk.edu.hk
+Abstract
+Leveraging large language models (LLMs) as backbones
+and extending them to speech is a common way to develop
+speech language models (SLMs), yet effectively transferring the
+capabilities of LLMs to SLMs remains challenging. To address
+this issue, we first define the layer-wise evolution of hidden rep-
+resentations as the depth-wise reasoning trajectory, which char-
+acterizes how models transform and understand inputs in the
+hidden space. We then propose to align such trajectories be-
+tween LLMs and SLMs to reduce the modality gap. Specifi-
+cally, we construct equivalent textual and speech inputs and ob-
+tain text-conditioned reasoning trajectories from LLMs, which
+are then used to supervise the learning of speech-conditioned
+reasoning trajectories in SLMs, encouraging SLMs to process
+speech in a manner analogous to how LLMs process text. Ex-
+periments on multiple benchmarks show that our method effec-
+tively extends LLMs to the speech modality while alleviating
+the degradation of text capabilities.
+Index Terms: speech language models, reasoning trajectory
+alignment, modality gap
+1. Introduction
+A common approach to constructing speech language mod-
+els (SLMs) is to leverage well-trained large language models
+(LLMs) as backbones and adapt them to speech inputs through
+fine-tuning [1, 2, 3, 4]. In practice, this is typically achieved by
+introducing a speech encoder and an adapter to extract continu-
+ous speech representations and map them into the hidden space
+of the LLM [1, 3], or by discretizing speech signals into speech
+tokens that are incorporated into the LLM vocabulary [5, 6, 7].
+While these approaches enable LLMs to process speech signals,
+how to effectively transfer the powerful text understanding and
+reasoning capabilities of LLMs to the speech modality remains
+a fundamental and challenging problem.
+Most existing approaches train SLMs by aligning their fi-
+nal predictions via cross-entropy (CE) loss. Nevertheless, cor-
+rect predictions do not guarantee correct reasoning processes.
+SLMs may exploit shortcuts or generate correct outputs through
+flawed reasoning [8, 9, 10]. More critically, such output-level
+supervision does not directly interact with the internal reasoning
+of LLMs, leaving the powerful reasoning capability of the back-
+bone LLMs largely unexploited. Therefore, an effective exten-
+sion from LLMs to SLMs should aim to align not only their
+final predictions but also their internal reasoning processes.
+Conventional reasoning is typically expressed as a se-
+quence of intermediate tokens along the temporal dimension
+[11, 12, 13]. However, such temporal reasoning traces are not
+readily available in standard SLM training. Instead, we consider
+the layer-wise evolution of hidden representations, which re-
+flects how a model progressively interprets and refines the input
+across successive layers in the hidden space [14, 15], as a new
+form of reasoning along the depth dimension of the model. Be-
+cause these hidden representations naturally exist in both LLMs
+and SLMs, they offer a practical and potential way to transfer
+the internal reasoning capabilities from LLMs to SLMs.
+In this paper, we first introduce the concept of depth-wise
+reasoning trajectory, which is used to describe the internal rea-
+soning in the hidden space. Subsequently, we propose a tra-
+jectory alignment loss to align the depth-wise reasoning tra-
+jectories of the frozen LLMs and the trainable SLMs during
+speech modality extension. Specifically, we construct different
+text descriptions for the speech inputs according to the type of
+tasks and feed the descriptions into the backbone LLMs to ob-
+tain text-conditioned depth-wise reasoning trajectories. These
+trajectories are then used as internal supervision to guide the
+learning of speech-conditioned depth-wise reasoning trajecto-
+ries in SLMs. The proposed trajectory alignment loss is inte-
+grated with the conventional CE loss, jointly constraining SLMs
+to produce both correct final predictions and reliable internal
+reasoning, thereby improving performance on both speech and
+text tasks. The main contributions of this paper are as follows:
+• We formulate depth-wise reasoning trajectories based on the
+layer-wise evolution of hidden representations and leverage
+the trajectories for extending LLMs to the speech modality.
+• We propose a trajectory alignment loss to align the trajecto-
+ries of the backbone LLMs and SLMs, facilitating the direct
+transfer of internal reasoning behaviors from LLMs to SLMs.
+• Experiments on multiple benchmarks verify that the pro-
+posed method effectively extends LLMs to the speech modal-
+ity while mitigating text capability degradation. Our code
+will be made publicly available after anonymous review.
+2. Methodology
+The proposed depth-wise reasoning trajectory alignment frame-
+work for extending an LLM to the speech modality, as shown
+in Fig. 1, comprises two main stages: input preparation for the
+LLM and SLM, and SLM fine-tuning with trajectory alignment
+loss. Specifically, for each speech input, we construct its task-
+dependent textual description. The well-trained LLM takes the
+task-specific prompt and textual description as inputs to gener-
+ate the target text, while the SLM receives the corresponding
+task-specific prompt and speech representations. The SLM is
+initialized from the LLM. The LLM, serving as the provider
+of reference reasoning trajectories, remains frozen throughout
+SLM training. In the following subsections, we first formally
+define the depth-wise reasoning trajectory, then describe the
+construction of textual descriptions for different tasks, and fi-
+nally present the proposed trajectory alignment loss in detail.
+arXiv:2612.01443v1  [cs.SD]  1 Dec 2026
+
+
+(b) Training SLM via Trajectory Alignment Loss
+SpeechRep 𝐹(𝑥)
+SER
+ASR
+SQA
+SQQA
+Textual Description 
+Construction
+Speech 𝑥
+Target 𝑦
+He could wait 
+no longer.
+Recognize the speech and 
+give me the transcription. 
+Prompt 𝑃
+Feature 
+Extractor
+Description 𝐷(𝑥)
+The spoken content of 
+this audio is "He could 
+wait no longer ".
+LoRA Fine-tuning
+Frozen Module
+⊕Concatenation
+Training Data
+(a) Input Preparation and Construction
+Description
+Target
+Prompt
+⊕
+⊕
+Target
+Prompt
+SpeechRep
+⊕
+⊕
+𝐿!"
+LM Head
+Transformer Layers
+𝐿#$
+%
+𝐿#$
+&
+𝐿#$
+'
+LLM
+SLM
+Initialize
+Figure 1: Framework overview. In (a), an ASR sample is used to demonstrate the data preparation and construction process. In (b),
+SLM is initialized from LLM and trained with the proposed trajectory alignment loss. Only three layers are plotted in LLM and SLM
+for simplicity. SpeechRep is the abbreviation of speech representation. LLM is frozen during the SLM training. Best viewed in color.
+Table 1: Templates of prompts and textual descriptions. The metadata within the brace is provided by the datasets. x denotes the
+input speech and y denotes the target text. In practice, we have multiple templates for each task to enhance the model robustness.
+Task
+Prompt P
+Textual Description D(x)
+SER
+Please describe the emotion of the speaker in this speech.
+The emotion expressed in this audio is {y}.
+ASR
+Recognize the speech and give me the transcription.
+The spoken content of this audio is {y}.
+SQA
+Based on the speech content, provide a text-based answer
+to the question. The question is: {textual question}
+{transcript of x}
+SQQA
+Please answer the question in the speech.
+{transcript of x}
+2.1. Depth-wise reasoning trajectory
+In LLMs, the prediction of a target token arises through a se-
+quence of representation transformations across successive lay-
+ers. We view the hidden representations associated with the
+target tokens at each layer as an implicit reasoning process that
+culminates in the final prediction. These layer-wise represen-
+tations encode progressively refined abstractions of the preced-
+ing input context. In particular, lower layers tend to capture
+more local and surface-level patterns, whereas higher layers
+increasingly emphasize semantic and task-relevant information
+[14, 16, 17]. Consequently, the evolution of hidden states across
+layers reflects how the model incrementally aggregates and fil-
+ters information to form a coherent interpretation of the input.
+We refer to this depth-wise progression as the depth-wise rea-
+soning trajectory, which provides a hidden-space view of the
+model’s internal reasoning and comprehension process.
+Given a well-trained LLM fθllm parameterized by θllm,
+which typically consists of an embedding layer E, an N-layer
+Transformer [18] module, and a prediction head. Let x denote
+the speech input and y denote the target text output. For a given
+task, we construct a task-instruction-aware textual prompt P
+and a task-dependent textual description D(x) of the speech
+input x, as detailed in Section 2.2. Formally, the hidden repre-
+sentation at each layer of the LLM is defined as follows:
+hi
+P ⊕hi
+D(x) ⊕hi
+y = f i
+θllm(E(P) ⊕E(D(x)) ⊕E(y)) (1)
+where ⊕denotes the concatenation operation, hi represents the
+hidden representation produced by the i-th Transformer layer
+of the LLM, and i ∈[1, N]. The subscript of h indicates the
+component to which the hidden representation belongs. Subse-
+quently, the hi
+y corresponding to the target y, which characterize
+how the LLM implicitly interprets the input D(x) and derives y,
+are collected to form the text-conditioned depth-wise reasoning
+trajectory Γx→y
+llm . Formally, the trajectory is given by:
+Γx→y
+llm
+= [h1
+y, h2
+y, · · · , hN
+y ]
+(2)
+2.2. Textual description construction
+To encourage the SLM to emulate the manner in which its back-
+bone LLM processes and reasons over textual inputs when han-
+dling speech signals, we establish a correspondence between
+speech and text by converting each speech input x into an equiv-
+alent textual description D(x). This textual description is then
+fed into the backbone LLM, allowing it to process the speech in-
+formation in the text domain and to produce the corresponding
+text-conditioned depth-wise reasoning trajectory Γx→y
+llm .
+The construction of textual descriptions D(x) and task
+prompts P for different tasks is summarized in Table 1. A key
+principle in constructing D(x) is to ensure that the backbone
+LLM can reliably infer the correct target output y from D(x).
+Otherwise, the resulting reasoning trajectory would be mislead-
+ing and unsuitable as a supervision signal. In this work, we
+consider four speech understanding tasks for training the SLM:
+speech emotion recognition (SER), automatic speech recogni-
+tion (ASR), speech question answering (SQA), and spoken-
+query-based question answering (SQQA). For the SER and
+ASR tasks, we directly expose the target label or transcription
+y within the textual description D(x). For the SQA task, the
+speech input x consists of a spoken utterance, and each sample
+is accompanied by a textual question that queries the content of
+the speech. Accordingly, we use the transcription of the spoken
+utterance as the textual description D(x). For the SQQA task,
+
+
+Description
+Target
+Prompt
+LLM
+𝑖-th Layer
+Target
+Prompt
+SpeechRep
+SLM
+𝐿!"
+#
+= 1
+3 (𝐷𝑖𝑠𝑡$
+# + 𝐷𝑖𝑠𝑡%
+# + 𝐷𝑖𝑠𝑡&
+#)
+Figure 2: Calculation of the proposed trajectory alignment loss
+on the i-th layer. Target has only three tokens for simplicity.
+the speech input x itself represents a spoken question, and the
+SLM is required to generate an answer to this spoken question.
+Therefore, we use the transcription of the spoken question, i.e.,
+the corresponding textual question, as the D(x).
+Through the above task-specific construction strategies, the
+textual description D(x) provides semantically sufficient infor-
+mation for the backbone LLM to infer the correct target out-
+put y. This enables us to extract meaningful trajectories Γx→y
+llm ,
+which serve as effective supervision for training the SLM.
+2.3. Trajectory alignment loss
+Let fθslm denote an SLM initialized from the backbone LLM
+fθllm, i.e., θslm = θllm at the beginning of training. Following
+the standard training paradigm for SLMs [3], we first employ a
+feature extractor F to obtain continuous speech representations
+F(x). Together with the task prompt P and the target y, these
+inputs are fed into the SLM to produce the speech-conditioned
+depth-wise reasoning trajectory Γx→y
+slm . Formally, the calcula-
+tion flow is as follows:
+ˆhi
+P ⊕ˆhi
+F (x) ⊕ˆhi
+y = f i
+θslm(E(P) ⊕F(x) ⊕E(y))
+(3)
+Γx→y
+slm = [ˆh1
+y, ˆh2
+y, · · · , ˆhN
+y ]
+(4)
+where ˆhi represents the hidden representation produced by the
+i-th Transformer layer of the SLM.
+The proposed trajectory alignment loss LT A, which aims
+to align the speech-conditioned trajectory Γx→y
+slm with the text-
+conditioned trajectory Γx→y
+llm , is formulated as:
+LT A = 1
+N
+N
+X
+i=1
+Li
+T A = 1
+N
+N
+X
+i=1
+ 
+1
+m
+m
+X
+j=1
+Disti
+j
+!
+(5)
+where Li
+T A denotes the alignment loss at the i-th layer, m is the
+number of tokens in the target sequence y, and Disti
+j computes
+the distance between the j-th token in ˆhi
+y and the corresponding
+j-th token in hi
+y. Note that although F(x) and D(x) may differ
+in length, ˆhi
+y and hi
+y always have the same length because they
+correspond to the same target sequence y. This property enables
+fine-grained token-wise alignment between the two trajectories.
+The loss computation procedure is also illustrated in Figure. 2.
+3. Experiments
+3.1. Implementation details
+Model details. We employ backbone LLMs of different scales
+and from different model families to validate the effectiveness
+of the proposed method, including Llama-3.2-1B-Instruct (de-
+noted as Llama-1B), Llama-3.2-3B-Instruct (Llama-3B) [19],
+and Qwen2.5-3B-Instruct (Qwen-3B) [20]. The Whisper-large-
+v3 [21] model is adopted as the feature extractor F to obtain
+continuous speech representations from raw audio signals. The
+proposed SLM is initialized from a well-trained LLM and opti-
+mized using both the proposed trajectory alignment loss LT A
+and the conventional cross-entropy loss LCE. For compari-
+son, the baseline SLM is initialized from the same LLM but is
+trained using only the cross-entropy loss LCE. All other train-
+ing configurations are kept identical to ensure a fair comparison.
+Training details. We adopt Low-Rank Adaptation (LoRA) [22]
+to fine-tune the SLM, with the LoRA rank set to 8, the scaling
+factor α set to 32, and the dropout rate set to 0.1. Both the
+feature extractor and the backbone LLM are frozen throughout
+training, and only the LoRA parameters are updated. The max-
+imum context length is set to 512 tokens. We use a batch size of
+8 for 3B models and 12 for 1B models. All models are trained
+for a maximum of 100k iterations, with the first 1k iterations
+serving as warm-up. AdamW [23] optimizer with a learning
+rate of 2 × 10−4 and a weight decay of 0.01 is employed. The
+learning rate is decayed based on a cosine annealing schedule
+[24]. All experiments are conducted using bfloat16 precision on
+4 NVIDIA H100 NVL 94G GPUs.
+3.2. Datasets and evaluation metrics
+Training data. We train the SLM on four understanding tasks,
+including speech emotion recognition (SER), automatic speech
+recognition (ASR), speech question answering (SQA), and
+spoken-query-based question answering (SQQA). For ASR, we
+randomly select about 1.8k hours of data from the English sub-
+set of Emilia [25]. For SER, we use Sessions 1–4 of IEMO-
+CAP [26], retaining only samples labeled as Happiness, Sad-
+ness, Anger, Neutral, and Excitement. For SQA, we adopt the
+dataset provided by SALMONN [1], in which both questions
+and answers are automatically generated based on LibriSpeech
+[27] transcripts using ChatGPT. For SQQA, we use the Web
+Questions dataset [28], where spoken queries are synthesized
+from textual questions using a text-to-speech (TTS) engine1.
+The total duration of the training data is about 2.8k hours.
+Testing data. For ASR, we evaluate our model and the baseline
+models on the test-clean test set of LibriSpeech [27]. For SER,
+we use Session 5 of IEMOCAP [26] as the test set. For SQA, we
+randomly select 400 data pairs from the SQA dataset provided
+by SALMONN [1] to construct a held-out test set that does not
+overlap with the SQA training data. For SQQA, we use the test
+sets of Web Questions [28] and LLaMA-Questions2 [29]. All
+models are evaluated in a zero-shot setting. All speech samples
+are resampled to 16k Hz. Samples longer than 20s are removed.
+Evaluation metrics. For ASR, performance is measured using
+the word error rate (WER). For SER, we adopt classification
+accuracy (ACC) as the evaluation metric, where the model is
+required to correctly predict the corresponding emotion label.
+For both SQA and SQQA, ACC is also used to assess response
+correctness. The generated response for QA task is considered
+correct as long as it contains the ground-truth answer.
+1https://huggingface.co/datasets/fixie-ai/
+spoken-web-questions
+2https://huggingface.co/datasets/fixie-ai/
+llama-questions
+
+
+Table 2: Performance comparison between the baseline SLM trained with LCE and the proposed SLM trained with LCE +LT A across
+different speech understanding tasks. ∅denotes the well-trained LLM without any updates. S indicates that the speech signal is used as
+input, while T indicates that the transcript of the speech signal is used as input. ∆T denotes the performance degradation of the SLM
+on text inputs compared with the backbone LLM. LQ and WQ refer respectively to the LLaMA-Questions and Web Questions datasets.
+Backbone
+Loss
+ASR ↓
+SER ↑
+SQA ↑
+SQQA (LQ) ↑
+SQQA (WQ) ↑
+S
+S
+T
+∆T
+S
+T
+∆T
+S
+T
+∆T
+S
+T
+∆T
+Llama-1B
+∅
+-
+-
+37.4
+-
+-
+22.5
+-
+-
+57.7
+-
+-
+34.0
+-
+LCE
+3.85
+67.1
+36.9
+−0.5
+30.5
+11.5
+−11.0
+14.3
+26.0
+−31.7
+20.7
+18.2
+−15.8
+LCE + LT A
+3.30
+70.3
+45.6
++8.2
+33.0
+17.3
+−5.2
+20.7
+40.7
+−17.0
+26.0
+26.3
+−7.7
+Llama-3B
+∅
+-
+-
+46.8
+-
+-
+25.5
+-
+-
+68.3
+-
+-
+44.7
+-
+LCE
+3.78
+63.8
+44.6
+−2.2
+29.8
+17.5
+−8.0
+28.0
+50.0
+−18.3
+18.8
+21.6
+−23.1
+LCE + LT A
+3.18
+65.1
+47.7
++0.9
+32.5
+27.5
++2.0
+34.1
+56.7
+−11.6
+28.0
+29.3
+−15.4
+Qwen-3B
+∅
+-
+-
+45.9
+-
+-
+30.3
+-
+-
+67.7
+-
+-
+41.0
+-
+LCE
+3.86
+52.0
+38.9
+−7.0
+30.3
+15.8
+−14.5
+39.7
+41.7
+−26.0
+20.0
+23.7
+−17.3
+LCE + LT A
+3.50
+61.5
+46.9
++1.0
+33.0
+25.5
+−4.8
+41.2
+50.0
+−17.7
+21.7
+31.9
+−9.1
+3.3. Experimental results and analysis
+3.3.1. Does trajectory alignment facilitate SLM learning?
+The performance of SLMs trained with different losses is sum-
+marized in Table 2.
+Compared with the conventional SLM
+trained solely with the cross-entropy loss LCE, the SLM trained
+with an additional trajectory alignment loss LT A consistently
+achieves superior performance across all benchmarks. Specif-
+ically, incorporating LT A leads to an absolute WER reduction
+of 0.36%∼0.60% on ASR task, an absolute ACC improvement
+of 1.3%∼9.5% on SER task, an absolute ACC improvement of
+2.5%∼2.7% on SQA task, and an absolute ACC improvement
+of 1.5%∼6.4% (1.7%∼9.2%) on SQQA task using LLaMA-
+Questions dataset (Web Questions dataset). These observations
+indicate that, regardless of the choice of backbone LLM, the
+proposed reasoning trajectory alignment method effectively fa-
+cilitates the extension of LLMs to the speech modality. It en-
+ables SLMs to more faithfully inherit the capabilities of LLMs,
+thereby improving their ability to understand speech signals and
+to accurately capture the semantic content, emotional cues, and
+underlying knowledge embedded in speech.
+3.3.2. Does trajectory alignment alleviate text degradation?
+Since SLM is initialized from pretrained LLM, SLM inherently
+preserves the capability to process text. To investigate how dif-
+ferent SLM training strategies affect the original text capability,
+we evaluate the fine-tuned SLM using text as input and compare
+its performance with that of the backbone LLM. The results are
+presented in Table 2. Compared with the backbone LLM, the
+conventional training strategy leads to an absolute degradation
+in SER accuracy of 0.5%∼7.0%, whereas incorporating LT A
+instead results in an absolute improvement of 0.9%∼8.2%. For
+the SQA and SQQA tasks, although the text-input SLM gen-
+erally underperforms the backbone LLM, incorporating the tra-
+jectory alignment loss LT A substantially mitigates the degra-
+dation in textual performance. In the worst case, the conven-
+tionally trained Llama-1B-based SLM suffers a performance
+drop of 31.7% on the SQQA LLaMA-Questions, whereas the
+proposed SLM reduces this degradation to 17.0%. Moreover,
+the proposed Llama-3B-based SLM even surpasses its back-
+bone LLM on the SQA task when evaluated with textual inputs,
+achieving an absolute improvement of 2.0%. These results sug-
+gest that the proposed trajectory alignment method enables the
+SLM to achieve improved speech understanding performance
+while reducing catastrophic forgetting of textual knowledge.
+Table 3: Ablation study on different training settings. Llama-1B
+is employed as the backbone LLM. LQ and WQ refer respec-
+tively to the LLaMA-Questions and Web Questions datasets.
+Model
+ASR ↓
+SER ↑
+SQA ↑
+SQQA ↑
+(LQ)
+SQQA ↑
+(WQ)
+V1
+3.40
+68.1
+32.3
+19.7
+22.0
+V2
+3.44
+65.1
+30.5
+18.3
+22.9
+V3
+3.42
+66.3
+31.3
+18.3
+23.2
+V4
+3.30
+70.3
+33.0
+20.7
+26.0
+3.3.3. Ablation study
+We conduct an ablation study to investigate how trajectory
+alignment loss LT A should be applied, focusing on the align-
+ment granularity and the choice of aligned layers. Specifically,
+we aggregate the representations at each layer of the trajectories
+Γx→y
+slm and Γx→y
+llm into one token per layer, and conduct coarse-
+grained alignment accordingly (V1). We also consider two vari-
+ants that align only partial trajectories: aligning the trajectories
+formed by the first half of the layers (V2) and aligning those
+formed by the second half of the layers (V3). For comparison,
+the full model (V4) applies the LT A to all layers and performs
+fine-grained, token-wise alignment. The experimental results
+are reported in Table 3. Comparing V1 and V4, we observe that
+finer-grained supervision provides richer and more informative
+guidance, leading to better performance. Comparing V2, V3,
+and V4 further indicates that applying trajectory alignment loss
+across all layers yields the largest performance gains.
+4. Conclusion
+In this paper, we investigate how to effectively extend LLMs
+to the speech modality by explicitly aligning their internal rea-
+soning processes. We introduce the concept of depth-wise rea-
+soning trajectories to characterize the layer-wise evolution of
+hidden representations associated with target tokens, and pro-
+pose a trajectory alignment loss to bridge the reasoning behav-
+iors of LLMs and SLMs during fine-tuning. By constructing
+task-dependent textual descriptions of speech inputs, the back-
+bone LLM provides text-conditioned reasoning trajectories that
+serve as supervision for their speech-conditioned counterparts
+in SLMs. Experimental results on five benchmarks demonstrate
+the superiority of the proposed trajectory alignment method.
+
+
+5. References
+[1] C. Tang, W. Yu, G. Sun, X. Chen, T. Tan, W. Li, L. Lu, Z. MA,
+and C. Zhang, “SALMONN: Towards generic hearing abilities for
+large language models,” in The Twelfth International Conference
+on Learning Representations, 2024.
+[2] Y. Wang, D. Yang, Y. Shao, H. Chen, J. Zhao, Z. Wu, H. Meng,
+and X. Wu, “Dualspeechlm: Towards unified speech understand-
+ing and generation via dual speech token modeling with large lan-
+guage models,” arXiv preprint arXiv:2508.08961, 2025.
+[3] Y. Chu, J. Xu, Q. Yang, H. Wei, X. Wei, Z. Guo, Y. Leng, Y. Lv,
+J. He, J. Lin et al., “Qwen2-audio technical report,” arXiv preprint
+arXiv:2407.10759, 2024.
+[4] Q. Fang, S. Guo, Y. Zhou, Z. Ma, S. Zhang, and Y. Feng,
+“LLaMA-omni: Seamless speech interaction with large language
+models,” in The Thirteenth International Conference on Learning
+Representations, 2025.
+[5] T. A. Nguyen, B. Muller, B. Yu, M. R. Costa-Jussa, M. Elbayad,
+S. Popuri, C. Ropers, P.-A. Duquenne, R. Algayres, R. Mavlyu-
+tov et al., “Spirit-lm: Interleaved spoken and written language
+model,” Transactions of the Association for Computational Lin-
+guistics, vol. 13, pp. 30–52, 2025.
+[6] Z. Ye, P. Sun, J. Lei, H. Lin, X. Tan, Z. Dai, Q. Kong, J. Chen,
+J. Pan, Q. Liu et al., “Codec does matter: Exploring the semantic
+shortcoming of codec for audio language model,” in Proceedings
+of the AAAI Conference on Artificial Intelligence, vol. 39, 2025,
+pp. 25 697–25 705.
+[7] W. Chen, H. M. Meng, and X. Wu, “Gogo:
+Group-wise
+granularity-ordered codec for stable and efficient speech gener-
+ation,” in The Fourteenth International Conference on Learning
+Representations, 2026.
+[8] Y. Wang, C. Li, G. Chen, J. Liang, and T. Wang, “Reasoning or re-
+trieval? a study of answer attribution on large reasoning models,”
+arXiv preprint arXiv:2509.24156, 2025.
+[9] F. Barez, T.-Y. Wu, I. Arcuschin, M. Lan, V. Wang, N. Siegel,
+N. Collignon, C. Neo, I. Lee, A. Paren et al., “Chain-of-thought
+is not explainability,” Preprint, alphaXiv, 2025.
+[10] Y. Chen, J. Benton, A. Radhakrishnan, J. Uesato, C. Denison,
+J. Schulman, A. Somani, P. Hase, M. Wagner, F. Roger et al.,
+“Reasoning models don’t always say what they think,” arXiv
+preprint arXiv:2505.05410, 2025.
+[11] J. Wei, X. Wang, D. Schuurmans, M. Bosma, F. Xia, E. Chi, Q. V.
+Le, D. Zhou et al., “Chain-of-thought prompting elicits reasoning
+in large language models,” Advances in neural information pro-
+cessing systems, vol. 35, pp. 24 824–24 837, 2022.
+[12] D. Wang, S. Liu, T. Zhang, Y. Chen, J. Li, and H. M. Meng,
+“Emotionthinker: Prosody-aware reinforcement learning for ex-
+plainable speech emotion reasoning,” in The Fourteenth Interna-
+tional Conference on Learning Representations, 2026.
+[13] D. Guo, D. Yang, H. Zhang, J. Song, P. Wang, Q. Zhu, R. Xu,
+R. Zhang, S. Ma, X. Bi et al., “Deepseek-r1: Incentivizing reason-
+ing capability in llms via reinforcement learning,” arXiv preprint
+arXiv:2501.12948, 2025.
+[14] A. Pasad, J.-C. Chou, and K. Livescu, “Layer-wise analysis of
+a self-supervised speech representation model,” in IEEE Auto-
+matic Speech Recognition and Understanding Workshop, 2021,
+pp. 914–921.
+[15] J. Shah, Y. K. Singla, C. Chen, and R. R. Shah, “What all
+do audio transformer models hear? probing acoustic represen-
+tations for language delivery and its structure,” arXiv preprint
+arXiv:2101.00387, 2021.
+[16] T. Huang, Z. Zhen, and J. Liu, “Semantic relatedness emerges
+in deep convolutional neural networks designed for object recog-
+nition,” Frontiers in computational neuroscience, vol. 15, p.
+625804, 2021.
+[17] G. Jawahar, B. Sagot, and D. Seddah, “What does BERT learn
+about the structure of language?” in Proceedings of the 57th An-
+nual Meeting of the Association for Computational Linguistics,
+2019, pp. 3651–3657.
+[18] A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N.
+Gomez, Ł. Kaiser, and I. Polosukhin, “Attention is all you need,”
+Advances in neural information processing systems, vol. 30, 2017.
+[19] H. Touvron, T. Lavril, G. Izacard, X. Martinet, M.-A. Lachaux,
+T. Lacroix, B. Rozi`ere, N. Goyal, E. Hambro, F. Azhar et al.,
+“Llama: Open and efficient foundation language models,” arXiv
+preprint arXiv:2302.13971, 2023.
+[20] A. Yang, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu, C. Li,
+D. Liu, F. Huang, H. Wei, H. Lin, J. Yang, J. Tu, J. Zhang, J. Yang,
+J. Yang, J. Zhou, J. Lin, K. Dang, K. Lu, K. Bao, K. Yang, L. Yu,
+M. Li, M. Xue, P. Zhang, Q. Zhu, R. Men, R. Lin, T. Li, T. Tang,
+T. Xia, X. Ren, X. Ren, Y. Fan, Y. Su, Y. Zhang, Y. Wan, Y. Liu,
+Z. Cui, Z. Zhang, and Z. Qiu, “Qwen2.5 technical report,” arXiv
+preprint arXiv:2412.15115, 2024.
+[21] A. Radford, J. W. Kim, T. Xu, G. Brockman, C. McLeavey, and
+I. Sutskever, “Robust speech recognition via large-scale weak
+supervision,” in International conference on machine learning,
+2023, pp. 28 492–28 518.
+[22] E. J. Hu, yelong shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang,
+L. Wang, and W. Chen, “LoRA: Low-rank adaptation of large lan-
+guage models,” in International Conference on Learning Repre-
+sentations, 2022.
+[23] I. Loshchilov and F. Hutter, “Decoupled weight decay regulariza-
+tion,” arXiv preprint arXiv:1711.05101, 2017.
+[24] I. Loshchilov and F. Hutter, “SGDR: Stochastic gradient descent
+with warm restarts,” in International Conference on Learning
+Representations, 2017.
+[25] H. He, Z. Shang, C. Wang, X. Li, Y. Gu, H. Hua, L. Liu, C. Yang,
+J. Li, P. Shi et al., “Emilia: An extensive, multilingual, and diverse
+speech dataset for large-scale speech generation,” in IEEE Spoken
+Language Technology Workshop, 2024, pp. 885–890.
+[26] C. Busso, M. Bulut, C.-C. Lee, A. Kazemzadeh, E. Mower,
+S. Kim, J. N. Chang, S. Lee, and S. S. Narayanan, “IEMOCAP:
+Interactive emotional dyadic motion capture database,” Language
+Resources and Evaluation, vol. 42, no. 4, pp. 335–359, 2008.
+[27] V. Panayotov, G. Chen, D. Povey, and S. Khudanpur, “Lib-
+rispeech: an asr corpus based on public domain audio books,”
+in IEEE international conference on acoustics, speech and signal
+processing, 2015, pp. 5206–5210.
+[28] J. Berant, A. Chou, R. Frostig, and P. Liang, “Semantic parsing on
+Freebase from question-answer pairs,” in Proceedings of the 2013
+Conference on Empirical Methods in Natural Language Process-
+ing. Association for Computational Linguistics, 2013, pp. 1533–
+1544.
+[29] E. Nachmani, A. Levkovitch, R. Hirsch, J. Salazar, C. Asawaro-
+engchai, S. Mariooryad, E. Rivlin, R. Skerry-Ryan, and M. T. Ra-
+manovich, “Spoken question answering and speech continuation
+using spectrogram-powered LLM,” in The Twelfth International
+Conference on Learning Representations, 2024.

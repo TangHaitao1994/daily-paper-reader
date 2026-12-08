@@ -1,0 +1,1275 @@
+Detecting deletion, insertion, and substitution errors with
+lattice-based multiple tokenisation confidence estimation
+Jeremy H. M. Wong and Muhammad Huzaifah
+Institute for Infocomm Research (I2R), A⋆STAR, Singapore
+Abstract—In speech recognition, a recent framework for confidence
+estimation computes the probability of each word, when given the
+surrounding words. Unlike prior frameworks, this expresses a diversity
+of time alignments and implicit competing hypotheses, and is computa-
+tionally stable. This paper proposes to extend this framework to predict
+the word error type, in addition to the confidence, thereby providing
+more informative feedback. The probabilities of deletion, insertion, and
+substitution errors can be computed efficiently from the same numerator
+lattice that is already used to compute the confidence. This paper also
+proposes to express the multiple ways that each word can be tokenised
+by the same tokeniser, which can accommodate for formatting variations
+in the text hypothesis. The multiple tokenisations are expressed as a
+compact lexicon graph. Experiments using a multilingual connectionist
+temporal classification model for confidence estimation show that the
+proposed extensions perform comparably against existing confusion
+network approaches, while improving computational stability.
+Index Terms—Error type, tokenisation, confidence estimation, lattice,
+speech recognition
+I. INTRODUCTION
+Confidence estimation in Automatic Speech Recognition (ASR) is
+the task of computing the probability that each hypothesised word
+is correct. It is similar to the task of error detection. The estimated
+confidence scores inform the system or user about the reliability of
+each hypothesised word. This can then be used to decide whether
+each hypothesised word should be shown to the user, or perhaps
+to decide whether to seek user clarification and human intervention.
+Confidence scores are also useful for out-of-vocabulary detection [1],
+[2] and spoken language assessment [3]. In addition to the confidence,
+it can be informative to also estimate more detailed information of
+the probability of whether the hypothesised word is likely to be an
+insertion or substitution error, or whether deletions may have occurred
+between hypothesised words. This is useful when ranking spoken
+recordings in an information retrieval system [4]. It can also be
+used to flag out the types of errors that human transcribers make,
+by treating the human transcription as the hypothesis.
+There are two classes of approaches to estimate confidence scores.
+The first is to extract the confidence directly from the decoded lattice,
+N-best list, or ASR model softmax output [5]–[13]. This represents
+the ASR model’s own belief that the hypothesis is correct. However,
+ASR models are often not explicitly trained to express well-calibrated
+confidence scores. The second class is to explicitly train a separate
+model, referred to as a Confidence Estimation Module (CEM), to
+compute the confidence scores [14]–[19]. The CEM may use the
+hypothesised words as inputs, along with features extracted from the
+ASR outputs, which can include initial confidence estimates from the
+first class of approaches. It can also predict error types [18]. However,
+it may be expensive to source diverse data to train the CEM. The
+CEM may then not generalise well to out-of-domain data, which is
+often the scenario where confidence estimation is especially useful.
+This paper focuses on the first class of approaches, which do not
+require additional training for confidence estimation, thus reducing
+susceptibility to poor generalisation.
+Many heuristic approaches have been proposed to compute con-
+fidence scores from a decoded lattice [5], [6]. These typically first
+find the most probable time alignment path of the states that comprise
+the hypothesised word sequence. The term state is used to refer to
+either a token or blank. Then, the per-frame token probabilities are
+aggregated into a confidence score for each word. These are referred
+to as aggregate approaches. However, this only considers one possible
+time alignment and may not express the anfractuous competing
+hypotheses. It is possible to aggregate these probabilities over the
+range of start and end times of each word [7]–[9] and to consider
+all paths through each state [10]. Work in [11] extends upon this by
+converting a lattice or N-best list into a Confusion Network (CN),
+expressing competing hypotheses. A CN is a series of confusion sets
+that each represent competing words at its word position, along with
+their probabilities. The confidence for the hypothesised word can then
+be read off from each confusion set. It is also easy to read off the
+insertion, deletion, and substitution probabilities from the CN [12].
+The confidence score quality may be influenced by the diversity of
+the competing hypotheses that are expressed, but this is limited by
+the computational time and memory of the lattice generation beam
+search. This becomes especially problematic in current Connectionist
+Temporal Classification (CTC) [20] models that often have an output
+vocabulary that spans up to tens of thousands of tokens. Extensive
+pruning may be needed, which may then yield a sparsity that ad-
+versely impacts the confidence quality. A recent alternative approach
+in [13] proposed to re-interpret the confidence as the probability of a
+word, when given the surrounding context of past and future hypoth-
+esised words, referred to in this paper as the contextual approach.
+This is more computationally manageable, as the confidence can be
+computed by considering only the hypothesised word sequence and
+its various time alignments, referred to as a numerator lattice [21],
+instead of the plethora of competing hypotheses. This can be applied
+to ASR models that are Markovian, such as CTC.
+This paper proposes to extend the contextual approach to com-
+pute not only confidence scores, but also probabilities of insertion,
+deletion, and substitution errors. These can be expressed from the
+framework of the re-interpreted confidence and computed efficiently
+from the same numerator lattice. This paper also builds upon prior
+work by presenting a comprehensive empirical comparison of the
+quality of the estimated confidence scores and error type prediction,
+between the CN and contextual approaches.
+Estimating confidence using the aggregate and contextual ap-
+proaches often involves computing a numerator lattice that represents
+multiple possible time alignments of the state sequences that express
+the hypothesised word sequence. Besides the time alignments, another
+potential source of variability is that, within a single tokeniser, there
+are multiple possible ways to decompose the hypothesised words
+into tokens. This paper investigates expressing these multiple to-
+kenisations within the numerator lattice. This more comprehensively
+expresses uncertainty in the multiple ways that each word can be to-
+kenised. More importantly, it provides a mechanism to accommodate
+arXiv:2612.00912v1  [cs.CL]  1 Dec 2026
+
+
+TABLE I: Lattice-based confidence estimation capabilities
+Has capability to compute
+Approach
+confidence
+deletion, insertion, substitution
+error correction
+aggregate
+yes
+no
+no
+contextual
+yes
+new
+no
+CN
+yes
+yes
+yes
+for variations in text formatting, which may be practically useful
+when the hypothesised word sequence is supplied by a system or
+humans that may not follow the specific format conventions favoured
+by the confidence estimating model.
+II. LATTICE CONFIDENCE
+ASR models can often hypothesise multiple competing word
+sequences, expressed as an N-best list or lattice. It is possible to
+estimate the model’s confidence of a word sequence directly from
+this lattice. Unlike using a CEM, this approach does not require
+additional data and computational resources to train a separate CEM,
+which reduces the risk of poor generalisation beyond the CEM’s
+training data. Three lattice-based confidence estimation approaches
+are considered in this paper. Although this paper uses CTC, some
+of these approaches may be extensible to hybrid [22] and transducer
+[23] models. These approaches allow the word sequence to be from
+either the same confidence-estimating ASR model or from any other
+source, such as when validating the quality of human transcribers.
+Table I compares the capabilities of the three confidence estimation
+approaches. The aggregate approach is able to compute confidence
+scores, representing the probability that each hypothesised word is
+correct. After the proposals in this paper, both the contextual and CN
+approaches are able to additionally compute probabilities of deletion,
+insertion, and substitution errors. The CN approach is also capable
+of hypothesising alternative words, empowering error correction.
+A. Aggregate forced-alignment
+One heuristic confidence approach is as follows. First, find the 1-
+best sequence of states per frame, including blanks, which can repre-
+sent the hypothesised word sequence, from either the decoding lattice
+or forced alignment. If this comes from a forced alignment, then it
+can be computed as the most probable path. Then, aggregate the non-
+blank token probabilities for each word into confidence scores. This
+paper considers aggregating as either a mean or maximum,
+ck =
+P
+t:τt∈wk,τt̸=ϵPCTC(τt|O)
+P
+t:τt∈wk,τt̸=ϵ1
+or
+ck = max
+t:τt∈wk,τt̸=ϵ
+PCTC(τt|O), (1)
+where ck is the confidence of the word at position k, t is the frame
+index, τt is the state at frame t according to the forced alignment,
+wk is the kth hypothesised word, ϵ is the blank symbol, O are the
+input features, and PCTC(τt|O) is computed at the output softmax. An
+alternative may be to instead compute the aggregate as a product. This
+is more mathematically grounded, as the total probability of a word
+can be computed as the joint probability of the tokens that form the
+word. However, this has the potential to bias the confidence in favour
+of words comprising shorter token sequences. Blank probabilities are
+avoided, as they may be less informative about the discrimination
+between words, than non-blank probabilities.
+B. Confusion network
+The aggregate approach only uses the 1-best state sequence, so it
+is only weakly influenced by competing word sequences and time
+alignments, through the CTC softmax sum-to-one constraint. It also
+does not facilitate error type prediction. The CN approach over-
+comes some of these limitations. This computes confidence scores
+as follows. First, beam search computes a lattice of competing word
+sequences, thereby explicitly considering the influence of competing
+hypotheses and potentially the diversity of time alignments. Then,
+the lattice is converted into a CN, using algorithms such as [11],
+[24], [25]. A CN is a series of confusion sets that each contain the
+possible words or null transition at each word position, along with
+their probabilities. A minimum edit distance alignment between the
+CN and the hypothesis is computed. Each confusion set is either
+aligned with a hypothesised word or resides between consecutive
+hypothesised words. The confidence score of each hypothesised word
+is then read off its aligned confusion set as the confusion set’s
+probability of that word if it exists within the set, and zero otherwise,
+ck = P ( ewk = wk|O) ,
+(2)
+where ewk is a random variable representing a possible word within
+the confusion set that is aligned with the kth hypothesised word, wk.
+In (2), the confidence is interpreted as the model’s probability of
+word wk. The probability of an insertion error at that word position
+is the probability of a null transition, ∅, within that aligned confusion
+set, and zero if a null transition does not exist,
+ik = P ( ewk = ∅|O) .
+(3)
+The probability of a substitution error is the sum of the probabilities
+of all other words within that confusion set,
+sk =
+X
+w̸∈{wk,∅}
+P ( ewk = w|O) .
+(4)
+The confidence, insertion, and substitution probabilities sum to one,
+ck+ik+sk = 1. There may be one or more confusion sets aligned to
+reside between consecutive hypothesised words. The probability that
+no deletion errors have occurred between two hypothesised words is
+the product of the probabilities of null transitions of the confusion
+sets between these words. The probability of one or more deletion
+errors after the kth hypothesised word is then one minus this,
+dk = 1 −
+Y
+k′∈Kk
+P ( ewk′ = ∅|O) ,
+(5)
+where Kk is the set of confusion sets that are aligned between the
+hypothesised words at positions k and k + 1.
+Often, extensive pruning needs to be applied to the beam search,
+to remain within the available computational memory budget. This
+yields sparsity, which may omit many of the competing words and
+state time alignments. Such sparsity may adversely impact the quality
+of the estimated confidence scores. In practice, it can also be diffi-
+cult to tune the pruning hyper-parameters to achieve computational
+stability over a wide variety of application scenarios.
+Although not investigated in this paper, the CN approach not only
+empowers error detection through confidence estimation, but can also
+be used for error correction. Within each confusion set, if the most
+probable word or null is not the same as the hypothesised word or
+null, then this alternative can be proposed as the correction.
+C. Contextualise on surrounding words
+A key advantage of the contextual approach is that it avoids the
+need for careful tuning of pruning and sparsity of the CN approach,
+while still expressing competing word sequences unlike the aggregate
+approach. The contextual approach uses only the numerator lattice,
+without explicitly expressing competing word sequences, while still
+
+
+implicitly considering the probabilities of these unexpressed com-
+peting word sequences. The contextual approach also computes the
+confidence over the diversity of state time alignments.
+A user may expect a confidence score to be interpreted as the
+probability that the hypothesised word is correct. However, computing
+a confidence that exactly matches with such an interpretation is not
+trivial. In the CN approach, the confidence in (2) is interpreted as the
+probability that the model believes that the word at position k should
+be the hypothesised word, wk, independently of other hypothesised
+words along the sequence. The contextual approach, following the
+formulation in [13], changes the interpretation of the confidence score
+to the probability that the word at position k should be wk, when
+now given the surrounding hypothesised words,
+ck = P ( ewk = wk|w1:k−1 · · · wk+1:K, O)
+(6)
+=
+P (w1:K|O)
+P (w1:k−1 · · · wk+1:K|O),
+(7)
+where K is the length of the hypothesised word sequence. Here,
+w1:k−1 · · · wk+1:K is used to represent all possible word sequences
+that begin with w1:k−1 and end with wk+1:K, including sequences
+with nothing in between, wk in between, and any other sequence of
+one or more words in between.
+From the numerator lattice, forward and backward probabilities
+can be computed under a log semiring. The forward probability,
+αt(τ), is the probability of traversing through all possible prefix state
+sequences that can represent the initial portion of the hypothesised
+words and then being at state τ at frame t. The backward probability,
+βt(τ), is the probability of traversing in reverse through all possible
+suffix state sequences that can represent the final portion of the
+hypothesised words and then being at state τ at frame t.
+The numerator in (7) is the probability of the hypothesised
+word sequence, which can be computed as the total probability of
+the numerator lattice. This can be computed as P(w1:K|O) =
+P
+τ∈b
+E(wK,K) αT (τ), which is the sum over the final frame, T,
+forward probabilities, over the set of possible last states in the final
+word. Here, bE(w, k) is the set of the possible last states of word w at
+position k, including trailing blanks. The word position is explicitly
+expressed in this set to accommodate for the possibility of repeated
+identical words in the hypothesised word sequence. The set notation
+in this section is chosen to already express the possibility of multiple
+ways to tokenise each word, which is the proposal that is described
+in section IV. If only a single tokenisation is considered, as in prior
+work [13], then bE(wK, K) only contains a single token and blank.
+From [13], the denominator in (7) is computed as follows. First,
+correct the forward probability to compute the probability of arriving
+at each state, only from previous states that represent different tokens,
+α⋆
+t (τ) =
+αt (τ) −αt−1 (τ) PCTC (eτt = τ|O)
+, if t > 1
+αt (τ)
+, if t = 1 .
+(8)
+This correction means that frame t must be the first frame along
+the state sequence that arrives at state τ. Analogously, compute the
+probability of arriving in reverse at each state, only from next states
+that represent different tokens,
+β⋆
+t (τ) =
+βt (τ) −βt+1 (τ) PCTC (eτt = τ|O)
+, if t < T
+βt (τ)
+, if t = T .
+(9)
+This correction aims toward (10), with α⋆
+t (w) and β⋆
+t (w) representing
+the probabilities of entering the last and first tokens of each word
+exactly at frame t in the forward and backward directions respectively.
+The corrected forward and backward probabilities are accumulated
+over the last tokens of each word for forward and first tokens of each
+word for backward,
+α⋆
+t (wk) =
+X
+τ∈E(wk,k)
+α⋆
+t (τ)
+and
+β⋆
+t (wk) =
+X
+τ∈S(wk,k)
+β⋆
+t (τ) , (10)
+where E(w, k) and S(w, k) are the sets of all possible last and first
+tokens of word w respectively, not including blank. The denominator
+in (7) is then computed as
+P (w1:k−1 · · · wk+1:K|O)
+(11)
+=
+
+
+
+PT
+t=1 β⋆
+t (wk+1)
+, if k = 1
+PT −1
+t=1 β⋆
+t+1 (wk+1) Pt
+t′=1 α⋆
+t′ (wk−1)
+, if 1 < k < K
+PT
+t=1 α⋆
+t (wk−1)
+, if k = K
+.
+The term Pt
+t′=1 α⋆
+t′(wk) is interpreted as the probability of ob-
+serving words w1:k, followed by any other words or null, within
+frames 1 to t. For any t′ < t, α⋆
+t′(wk) is implicitly multiplied by
+1 for each frame between t′ and t, before being multiplied with
+β⋆
+t+1(wk+1), which expresses all possible in-between paths. This is
+one way that the contextual approach implicitly expresses competing
+hypotheses while computing the confidence. Note that an accurate
+implementation for standard CTC requires omission of paths that
+do not have a blank state that separates consecutive identical words
+between wk−1 and wk+1 in the denominator of (7).
+Future work may consider addressing the following issues. First,
+using the numerator lattice of only the hypothesised word sequence
+omits paths where the second word starts from the first frame and
+the second-last word ends at the last frame, from the denominator in
+(7), thus overestimating the confidences for these two word positions.
+Second, if the hypothesis has a deleted word, then the surrounding
+two words will often have low confidences, because the denominator
+in (7) becomes large around the deleted word position.
+III. PREDICT DELETION, INSERTION, AND SUBSTITUTION ERROR
+Prior work introducing the contextual approach [13] only considers
+estimating confidence scores. This paper proposes to extend the
+contextual approach to also predict the probabilities of deletion,
+insertion, and substitution errors. The probability of one or more
+deletion errors after word position k is proposed to be interpreted as
+dk = 1 −P ( ewk′ = ∅|w1:k · · · wk+1:K, O)
+(12)
+= 1 −
+P (w1:K|O)
+P (w1:k · · · wk+1:K|O),
+(13)
+where ewk′ is a random variable representing possible words that can
+exist between word positions k and k + 1. The numerator in (13) is
+the same as that in (7). The denominator is the probability of all word
+sequences that begin with w1:k and end with wk+1:K, including the
+hypothesised word sequence that has a null transition between w1:k
+and wk+1:K. This can be computed similarly to (11), with k −1
+replaced with k. A limitation with this is the inability to predict
+the number of deletion errors between two consecutive hypothesised
+words. Only the probability of at least one or more deletions between
+words can be computed. As opposed to this, it is possible to predict
+the number of deletion errors with the CN approach.
+Extrapolating from (6), the probability of an insertion error is
+proposed to be interpreted as
+ik = P ( ewk = ∅|w1:k−1 · · · wk+1:K, O)
+(14)
+=
+P (w1:k−1wk+1:K|O)
+P (w1:k−1 · · · wk+1:K|O).
+(15)
+This expresses the probability that a null transition occurs between
+words wk−1 and wk+1, given the surrounding words, meaning
+
+
+that wk should instead be null. The denominator of (15) is the
+same as that of (7). A naive and inefficient computation of the
+numerator is to re-generate the numerator lattice with each word
+position omitted in its turn, and then compute the total probability
+of each re-generated numerator lattice. It is possible to compute
+the numerator for all values of k from the single numerator lattice
+of the original hypothesised word sequence, analogously to (11).
+The difference is that P(w1:k−1 · · · wk+1:K|O) includes paths that
+traverse all possible words and null in between wk−1 and wk+1,
+while P(w1:k−1wk+1:K|O) only includes paths that proceed directly
+from wk−1 to wk+1 without any non-null words in between. The
+forward and backward probabilities can be accumulated over the
+last states of each word, now with trailing blanks for forward, and
+similarly over first tokens of each word for backward. This yields
+a forward probability of traversing through all possible prefix state
+sequences that can represent the initial portion of the hypothesised
+word sequence and then residing within the last states of word wk at
+frame t, bαt(wk) = P
+τ∈b
+E(wk,k) αt(τ). The accumulated backward
+probability traverses through all possible suffix state sequences that
+can represent the latter portion of the hypothesised word sequence
+and then resides within the first tokens of word wk at frame t,
+bβt(wk) = P
+τ∈S(wk,k) βt(τ). Note that unlike (10), the uncorrected
+α and β are used here. The numerator in (15) is then computed as
+P (w1:k−1wk+1:K|O)
+(16)
+=
+
+
+
+PT
+t=1 bβt (wk+1) Qt−1
+t′=1 PCTC (eτt′ = ϵ|O)
+, if k = 1
+PT −1
+t=1 bβt+1 (wk+1) bαt (wk−1)
+, if 1 < k < K
+bαT (wk−1)
+, if k = K
+.
+The product bβt+1 (wk+1) bαt (wk−1) only permits paths without any
+words between wk−1 and wk+1, bβt(wk+1) Qt−1
+t′=1 PCTC(eτt′ = ϵ|O)
+only allows blanks before wk+1, and bαT already includes trailing
+blanks. The confidence, insertion, and substitution probabilities sum
+to one. Thus, the substitution probability is proposed to be
+sk = P ( ewk̸ ∈{wk, ∅}|w1:k−1 · · · wk+1:K, O)
+(17)
+= 1 −ck −ik.
+(18)
+IV. MULTIPLE TOKENISATIONS FROM ONE TOKENISER
+Both the aggregate and contextual approaches often use a numera-
+tor lattice that expresses only a single tokenisation of the hypothesised
+word sequence. Such a numerator lattice expresses a diversity of time
+alignments, but does not express a diversity of tokenisations. From
+a single tokeniser, multiple different tokenisations of the same word
+are possible. For example, a SentencePiece [26] tokeniser usually
+includes graphemes within its set of tokens. Therefore, the word
+hello can be validly tokenised as at least [ hello], [ h, e, l, l, o],
+and [ , h, e, l, l, o]. This diversity of tokenisations is even more
+useful when considering how text may be formatted for display.
+For example, the word expressed in display format as 50, when
+considering both display and spoken form, may be expressed as
+the token sequences of [ 5, 0], [ , 5, 0], [ fifty], [ five,
+zero],
+[ five,
+oh], [ f, i, f, t, y], and so on, all from the same tokeniser.
+Also, hyphenated words such as out-perform can be expressed as
+out perform or outperform. In certain applications, the hypothesised
+word sequence may not have been generated by the same CTC model
+that is used for confidence estimation. These may even come from
+human annotators. If only a single tokenisation is considered, then
+mismatches between the formatting conventions in the hypothesised
+word sequence and those that the CTC model expects may penalise
+the confidence scores. It may thus be useful to accommodate different
+text formatting conventions, by considering multiple tokenisations.
+(a) Single tokenisation
+(b) Multiple tokenisations
+Fig. 1: L FST maps between token sequences and words
+The numerator lattice for CTC can be generated through beam
+search along a HLG graph. G is a finite state acceptor that represents
+the hypothesised word sequence. L is a Finite State Transducer (FST)
+expressing a mapping between words and token sequences, analogous
+to the role of the tokeniser. H is an FST representing a mapping
+between tokens and CTC states, which is the set of tokens and blank.
+These three are composed together to form HLG. An example of an
+L FST that uses only a single tokenisation is shown in Fig. 1a. Fig.
+1b shows an example of the same word with multiple tokenisations.
+This paper proposes that such an extended L FST, which expresses
+multiple tokenisations from the same tokeniser, can be composed
+within the HLG, and then used to compute the numerator lattice. This
+numerator lattice now expresses a diversity of tokenisations and text
+formattings, in addition to the previous diversity of time alignments.
+This can be applied to both the aggregate and contextual approaches.
+In the contextual approach, the sets bE, E, and S can be modified to
+include multiple first and last tokens for each word. In the aggregate
+approach, the 1-best path from this lattice expresses not only the most
+probable time alignment, but also the most probable tokenisation.
+The extended L FST can be created as follows. A large N-best list
+of tokenisations of all forms of a word is computed from a single
+SentencePiece tokeniser, and deduplicated, representing a lexicon to
+map a word to possible token sequences. The N-best list is expressed
+as an FST, by joining the starts and ends of linear chains that each
+represent a tokenisation. Finally, the FST can be expressed compactly,
+by using determinisation to merge prefix paths and minimisation to
+merge suffix paths. This paper equally weighs all tokenisations.
+This multiple tokenisation extension is applicable to languages for
+which a SentencePiece tokeniser only expresses tokens as word or
+sub-word units, without tokens that cross word boundaries. This is
+often the case when the language uses a space as a word separator
+and has relatively consistent word separation rules, such as English
+and Indonesian. This is so that there can be a separate L FST for each
+word. Future work may consider extending this to a wider variety of
+languages that have more diverse mechanisms for tokenisation and
+word separation, such as Mandarin and Thai.
+V. EXPERIMENTS
+The experiments estimated confidence using a CTC model, referred
+to as CTC-conformer. This comprised a speech encoder initialised
+as MERaLiON-SpeechEncoder-2 [27], with 2 convolutional neural
+network layers, followed by 24 conformer layers. The embeddings
+from the conformer layers were combined through a weighted sum,
+and used as input into two bidirectional long short-term memory
+layers with 768 nodes per direction per layer, followed by a 32K-
+dimensional softmax output. Self-conditioning [28] was used on
+conformer layers 5, 11, and 17. The model was fine-tuned for CTC on
+140K hours of data, covering the languages of English, Indonesian,
+Malay, Mandarin, Tamil, Thai, and Vietnamese. This comprised many
+open-source datasets, such as LibriSpeech (LS) [29], GigaSpeech
+
+
+TABLE II: Compare confidence estimation when using either single tokenisation or all tokenisations
+Confidence
+LS test-other
+GS2 Indonesian
+AMI SDM
+Hypothesis from
+approach
+Tokenisations
+NCE
+AUC-ROC
+AUC-PR
+NCE
+AUC-ROC
+AUC-PR
+NCE
+AUC-ROC
+AUC-PR
+CTC-conformer
+aggregate
+1-best
+0.131
+0.921
+0.640
+0.211
+0.876
+0.534
+0.192
+0.879
+0.511
+all
+0.127
+0.921
+0.644
+0.208
+0.876
+0.540
+0.191
+0.879
+0.513
+contextual
+1-best
+0.092
+0.924
+0.633
+0.167
+0.863
+0.600
+-0.536
+0.811
+0.726
+all
+0.146
+0.924
+0.630
+0.175
+0.863
+0.610
+-0.535
+0.811
+0.728
+omniASR-LLM-7B
+aggregate
+1-best
+-0.538
+0.925
+0.721
+0.503
+0.944
+0.227
+0.511
+0.970
+0.296
+all
+-0.531
+0.924
+0.731
+0.504
+0.944
+0.228
+0.510
+0.970
+0.296
+contextual
+1-best
+-1.155
+0.928
+0.689
+0.223
+0.938
+0.252
+-0.771
+0.902
+0.373
+all
+-1.028
+0.928
+0.686
+0.246
+0.938
+0.250
+-0.759
+0.902
+0.373
+TABLE III: WER (%)↓performance of speech recognition models
+ASR model
+LS test-other
+GS2 Indonesian
+AMI SDM
+CTC-conformer
+6.60
+16.62
+32.64
+omniASR-LLM-7B
+3.89
+23.52
+78.39
+(GS) [30], [31], AIShell [32], and Common Voice [33], as well as
+many internal datasets. The model was fine-tuned for 7 epochs, and
+a final model was obtained as an equally-weighted average of the
+parameters of the best 10 checkpoints, as measured on the cross-
+validation set [34], [35]. A SentencePiece tokeniser with 32K tokens
+was also trained on the reference transcriptions of these data.
+Three test sets assess the confidence quality across languages and
+ASR performance ranges. LS test-other comprises 5.1 hours of read
+English from audiobooks. AMI Single Distant Microphone (SDM)
+[36] comprises 9 hours of spontaneous English in a multi-party meet-
+ing. The audio is recorded from a single far-field microphone, with
+noticeable reverberation. The utterances were already pre-segmented
+into single-speaker segments. The Indonesian test set from GS2 [31]
+comprises 10 hours of spontaneous speech from YouTube.
+Confidence quality was measured using Normalised Cross-Entropy
+(NCE) [37], and Area Under the Curve (AUC) of the Receiver
+Operating Characteristic (ROC) [17] and negative-class Precision-
+Recall (PR) [19], [38], [39]. NCE measures how well-calibrated the
+confidence is toward the interpretation as a probability that a word is
+correct. However, poor calibration can be simply fixed by rescaling
+with a monotonic function [8]. AUC-ROC and AUC-PR instead
+measure how well wrong words are ranked below correct words.
+Incorrect ranking cannot be fixed by monotonic rescaling. AUC-
+ROC considers all hypothesised words, while negative-class AUC-
+PR focuses on wrong words, which is often the minority class. The
+same three measures were computed in-between every consecutive
+pair of hypothesised words, to evaluate deletion error prediction.
+Here, multiple consecutive deletions were counted as one error, as
+the proposed contextual extension cannot discriminate between them.
+Each hypothesised word can either be Correct, a Substitution, or an
+Insertion (CSI). The CSI macro-F1 was used to evaluate these error
+type predictions. This was computed by first predicting the error type
+with the maximum CSI probability, and then measuring the macro-F1
+score. The unweighted averaging alleviates CSI class imbalance.
+The hypothesised word sequences were from two ASR models.
+First was the same CTC-conformer that was used for confidence
+estimation, decoded using the TorchAudio [40] GPU decoder with
+a beam of 4. Second was omniASR-LLM-7B [41] for the situation
+when the ASR and confidence estimation models differ. This prompts
+a large language model with a concatenation of text prompt embed-
+dings and speech encoder embeddings from the audio. It supports
+multiple languages including English and Indonesian. Greedy decod-
+ing was used, and the language identity was included in the prompt.
+The Word Error Rates (WER) of these two ASR models are shown
+TABLE IV: Method of aggregating forced alignment non-blank
+probabilities, on LS test-other with hypotheses from CTC-conformer
+Aggregation
+NCE↑
+AUC-ROC↑
+AUC-PR↑
+mean
+0.131
+0.921
+0.640
+max
+-0.045
+0.868
+0.719
+in Table III, suggesting that omniASR-LLM-7B performs well in
+controlled conditions, like read English. CTC-conformer generalises
+better to data that may have been less diversely represented in the
+training data, such as Indonesian and far-field speech.
+The first experiment establishes the baseline of the aggregate
+confidence estimation approach, by comparing between mean and
+max aggregation of the probabilities across the non-blank states of
+each word. LS test-other was used, and hypothesised word sequences
+were obtained from CTC-conformer. Using the same CTC-conformer,
+numerator lattices were generated from these hypotheses, and the
+most likely state sequence was used as the forced alignment. The
+confidence was then aggregated over the probabilities of non-blank
+tokens for each word along the forced alignment. Table IV shows
+that mean aggregation yields better NCE and AUC-ROC, suggesting
+better calibration, and also better discriminability between correct and
+wrong words when considering all hypothesised words. Max aggre-
+gation yields better AUC-PR, suggesting that it is better at flagging
+out wrong words. Subsequent experiments use mean aggregation.
+One of the proposals is to express multiple tokenisations of
+each word within the numerator lattice used in the aggregate and
+contextual approaches. Table II evaluates this proposal by comparing
+using either only one or all tokenisations in the numerator lattice.
+The hypothesised word sequences were obtained from either CTC-
+conformer or omniASR-LLM-7B. The results show comparable per-
+formance between using one or all tokenisations. However, using
+all tokenisations may better accommodate a wider diversity of text
+formatting conventions in the hypothesised word sequence, which
+may yield a more pleasant user experience in practice. Subsequent
+experiments use all tokenisations. The CTC model was trained to
+maximise the conditional likelihood of only a single tokenisation of
+the reference words. This may bias the output probability toward
+that tokenisation, even though other tokenisations may also be valid.
+Future work may consider training CTC to instead maximise the
+conditional likelihood of all valid tokenisations of the reference
+words [42], [43]. Such a model may yield larger improvements when
+confidence estimation also uses multiple tokenisations.
+Next, the CN baseline is established. Three decoder implemen-
+tations, of TorchAudio GPU, TorchAudio CPU, and K2 [44], were
+considered. For TorchAudio, the beam size directly controls the final
+N-best size. In K2, pruning parameters for lattice generation were
+chosen to avoid CUDA out-of-memory across all test sets. Strict
+pruning with search beam=10, output beam=8, min active states=4,
+and max active states=450 were used, although initial tests showed
+
+
+TABLE V: Compare confidence and error type prediction between the confidence estimation approaches
+Confidence
+deletion
+deletion
+deletion
+CSI
+Test set
+Hypothesis from
+approach
+NCE↑
+AUC-ROC↑
+AUC-PR↑
+NCE↑
+AUC-ROC↑
+AUC-PR↑
+macro-F1↑
+LS test-other
+CTC-conformer
+aggregate
+0.127
+0.921
+0.644
+-
+-
+-
+-
+contextual
+0.146
+0.924
+0.630
+-0.279
+0.654
+0.974
+0.480
+CN
+0.062
+0.895
+0.629
+-2.448
+0.619
+0.720
+0.548
+omniASR-LLM-7B
+aggregate
+-0.531
+0.924
+0.731
+-
+-
+-
+-
+contextual
+-1.028
+0.928
+0.686
+-0.992
+0.862
+0.863
+0.506
+CN
+-1.035
+0.898
+0.678
+-0.821
+0.769
+0.706
+0.493
+GS2 Indonesian
+CTC-conformer
+aggregate
+0.208
+0.876
+0.540
+-
+-
+-
+-
+contextual
+0.175
+0.863
+0.610
+-0.121
+0.787
+0.700
+0.477
+CN
+-0.320
+0.817
+0.636
+-1.227
+0.684
+0.737
+0.493
+omniASR-LLM-7B
+aggregate
+0.504
+0.944
+0.228
+-
+-
+-
+-
+contextual
+0.246
+0.938
+0.250
+-0.989
+0.749
+0.900
+0.688
+CN
+0.012
+0.922
+0.311
+-1.144
+0.708
+0.639
+0.596
+AMI SDM
+CTC-conformer
+aggregate
+0.191
+0.879
+0.513
+-
+-
+-
+-
+contextual
+-0.535
+0.811
+0.728
+-0.529
+0.833
+0.453
+0.446
+CN
+-0.811
+0.808
+0.650
+-2.449
+0.620
+0.804
+0.422
+omniASR-LLM-7B
+aggregate
+0.510
+0.970
+0.296
+-
+-
+-
+-
+contextual
+-0.759
+0.902
+0.373
+-10.333
+0.771
+0.913
+0.676
+CN
+0.120
+0.960
+0.347
+-1.332
+0.791
+0.602
+0.493
+average over test sets and ASR models
+aggregate
+0.168
+0.919
+0.492
+-
+-
+-
+-
+contextual
+-0.293
+0.894
+0.546
+-2.207
+0.776
+0.801
+0.545
+CN
+-0.329
+0.883
+0.542
+-1.570
+0.699
+0.702
+0.508
+TABLE VI: CN confidence estimation using different decoders and
+N-best sizes, on LS test-other with hypotheses from CTC-conformer
+Decoder
+N-best size
+NCE
+AUC-ROC
+AUC-PR
+TorchAudio GPU
+4
+-1.265
+0.759
+0.663
+6
+-0.984
+0.792
+0.653
+TorchAudio CPU
+4
+-1.227
+0.762
+0.664
+8
+-0.798
+0.811
+0.646
+16
+-0.482
+0.844
+0.639
+32
+-0.287
+0.863
+0.627
+K2
+4
+-1.095
+0.789
+0.698
+8
+-0.731
+0.827
+0.691
+16
+-0.443
+0.855
+0.679
+32
+-0.258
+0.871
+0.664
+64
+-0.129
+0.880
+0.654
+128
+-0.036
+0.888
+0.641
+256
+0.021
+0.890
+0.638
+512
+0.059
+0.894
+0.632
+1024
+0.062
+0.895
+0.629
+2048
+0.049
+0.894
+0.628
+4096
+0.037
+0.893
+0.625
+that such strictness degraded performance for LS test-other, whose
+short durations could have allowed more lenient pruning. Even with
+this tight beam, beam search had to occasionally fall back to even
+stricter pruning for several GS2 Indonesian and AMI SDM utterances
+to avoid out-of-memory errors. A large N-best list of paths was then
+sampled from the lattice. Initial tests suggested that scaling the lattice
+probabilities during N-best sampling did not improve the confidence
+quality. The sampled N-best list often contains many paths that
+represent the same word sequence. The N-best list was then filtered
+for unique word sequences up to the desired N-best size, by retaining
+the most probable paths. The probabilities from duplicate paths were
+not merged, to avoid biasing toward repeated word sequences. This
+excludes time alignment diversity from the confidence computation.
+The N-best list was then converted to a CN using the algorithm in
+[25]. In older Kaldi implementations [45], it is possible to convert
+the lattice directly to a CN. This however requires the lattice arcs
+or states to be marked with the word identities, which may require
+a finite lexicon. A SentencePiece tokeniser may not have a finite
+lexicon, and the beam search lattice structures may not be conducive
+for word marking. Therefore, N-best lists were used as intermediaries.
+Table VI compares decoders and N-best sizes, using LS test-
+other with hypotheses from CTC-conformer. The TorchAudio GPU
+decoder consistently crashed on H100 GPUs above a beam of 6.
+The TorchAudio CPU decoder was impractically slow for beams
+beyond 32. The results show that NCE improves as the N-best size is
+increased up to 1024, suggesting better calibration. The AUC-ROC
+also improves, indicating improved classification between correct and
+wrong words, over all hypothesised words. However, the AUC-PR
+degrades, suggesting poorer detection of wrong words. The remaining
+experiment used K2 with an N-best size of 1024.
+Having established the aggregate and CN baseline setups, and ex-
+perimenting with multiple tokenisations, the final experiment presents
+a comparison between the three confidence estimation approaches,
+and in particular their ability to predict deletion, insertion, and
+substitution errors. Hypotheses were obtained from both ASR models
+and all three test sets were used. The average performance across
+all of these was computed. Table V shows the results. For the
+confidence, the aggregate approach yields the best NCE and AUC-
+ROC on average. However, it cannot predict the error type. Contextual
+outperforms CN for NCE, AUC-ROC, and AUC-PR on average. For
+error type prediction, the contextual approach outperforms CN for all
+metrics except for deletion-NCE. The poorer CN confidence quality
+may be due to the strict pruning required for computational stability.
+Overall, the results show that the contextual approach performs
+comparably with prior approaches, across ASR models and WER
+ranges. The aggregate approach cannot predict error types, while it
+is difficult to tune the CN beam search pruning. Therefore, after
+the proposed extension to the contextual approach for the ability
+to predict deletion, insertion, and substitution errors, the contextual
+approach should be favoured for its computational stability.
+VI. CONCLUSION
+This paper has proposed to extend the contextual approach of
+lattice-based confidence estimation to predict deletion, insertion,
+and substitution errors, and express multiple tokenisations of each
+word. The results show that this performs comparably against other
+lattice-based approaches. The contextual approach may therefore be
+favoured for its error type prediction and computational stability.
+
+
+REFERENCES
+[1] L. Burget, P. Schwarz, P. Matˇejka, M. Hannemann, A. Rastrow, C. White,
+S. Khudanpur, H. Hermansky, and J. ˇCernock´y,
+“Combination of
+strongly and weakly constrained recognizers for reliable detection of
+OOVs,” in ICASSP, Las Vegas, USA, Mar 2008, pp. 4081–4084.
+[2] P. Motlicek, “Automatic out-of-language detection based on confidence
+measures derived from LVCSR word and phone lattices,” in Interspeech,
+Brighton, UK, Sep 2009, pp. 1215–1218.
+[3] W. Hu, Y. Qian, F. K. Soong, and Y. Wang, “Improved mispronunciation
+detection with deep neural network trained acoustic models and transfer
+learning based logistic regression classifiers,” Speech Communication,
+vol. 67, pp. 154–166, Mar 2015.
+[4] J. Mamou, D. Carmel, and R. Hoory, “Spoken document retrieval from
+call-center conversations,” in SIGIR, Seattle, USA, Aug 2006, pp. 51–58.
+[5] L. Chase, “Word and acoustic confidence annotation for large vocabulary
+speech recognition,” in Eurospeech, Rhodes, Greece, Sep 1997.
+[6] G. Bernardis and H. A. Bourlard, “Improving posterior based confidence
+measures in hybrid HMM/ANN speech recognition systems,” in ICSLP,
+Sydney, Australia, Nov 1998.
+[7] F. Wessel, K. Macherey, and R. Schl¨uter, “Using word probabilities as
+confidence measures,” in ICASSP, Seattle, USA, May 1998, pp. 225–
+228.
+[8] G. Evermann and P. C. Woodland,
+“Large vocabulary decoding and
+confidence estimation using word posterior probabilities,” in ICASSP,
+Istanbul, Turkey, Jun 2000, pp. 1655–1658.
+[9] F. Wessel, R. Schl¨uter, K. Macherey, and H. Ney, “Confidence measures
+for large vocabulary continuous speech recognition,” IEEE Trans. Speech
+Audio Process., vol. 9, no. 3, pp. 288–298, Mar 2001.
+[10] H. Ketabdar,
+“Improving posterior based confidence measures using
+enhanced local posteriors,” in EUSIPCO, Aalborg, Denmark, Aug 2010,
+pp. 2007–2011.
+[11] G. Evermann and P. C. Woodland,
+“Posterior probability decoding,
+confidence estimation and system combination,” in Speech Transcription
+Workshop, May 2000.
+[12] A. Ogawa, T. Hori, and A. Nakamura, “Error type classification and
+word accuracy estimation using alignment features from word confusion
+network,” in ICASSP, Kyoto, Japan, Mar 2012, pp. 4925–4928.
+[13] L. Rumberg, C. Gebauer, and J. Ostermann, “Aggregation-free uncer-
+tainty estimation for CTC-based automatic speech recognition,” IEEE
+Trans. Audio, Speech, Language Process., vol. 33, pp. 2497–2504, Jun
+2025.
+[14] M. Weintraub, F. Beaufays, Z. Rivlin, Y. Konig, and A. Stolcke, “Neural-
+network based measures of confidence for word recognition,” in ICASSP,
+Munich, Germany, Apr 1997, pp. 887–890.
+[15] P.-S. Huang, K. Kumar, C. Liu, Y. Gong, and L. Deng,
+“Predicting
+speech recognition confidence using deep learning with word identity
+and score features,”
+in ICASSP, Vancouver, Canada, May 2013, pp.
+7413–7417.
+[16] A. Ogawa and T. Hori,
+“ASR error detection and recognition rate
+estimation using deep bidirectional recurrent neural networks,”
+in
+ICASSP, Brisbane, Australia, Apr 2015, pp. 4370–4374.
+[17] A. Ragni, Q. Li, M. J. F. Gales, and Y. Wang, “Confidence estimation
+and deletion prediction using bidirectional recurrent neural networks,”
+in SLT, Athens, Greece, Dec 2018, pp. 204–211.
+[18] D. Qiu, Y. He, Q. Li, Y. Zhang, L. Cao, and I. McGraw,
+“Multi-
+task learning for end-to-end ASR word and utterance confidence with
+deletion prediction,” in Interspeech, Brno, Czechia, Aug 2021, pp. 4074–
+4078.
+[19] D. Qiu, Q. Li, Y. He, Y. Zhang, B. Li, L. Cao, R. Prabhavalkar, D. Bhatia,
+W. Li, K. Hu, T. N. Sainath, and I. McGraw,
+“Learning word-level
+confidence for subword end-to-end ASR,” in ICASSP, Toronto, Canada,
+Jun 2021, pp. 6393–6397.
+[20] A. Graves, S. Fern´andez, F. Gomez, and J. Schmidhuber, “Connection-
+ist temporal classification: labelling unsegmented sequence data with
+recurrent neural networks,” in ICML, Pittsburgh, USA, Jun 2006, pp.
+369–376.
+[21] V. Valtchev, J. J. Odell, P. C. Woodland, and S. J. Young, “MMIE training
+of large vocabulary recognition systems,” Speech Communication, vol.
+22, no. 4, pp. 303–314, Sep 1997.
+[22] H. A. Bourlard and N. Morgan, Connectionist speech recognition: a
+hybrid approach, Kluwer Academic Publishers, 1994.
+[23] A. Graves, “Sequence transduction with recurrent neural networks,” in
+ICML Representation Learning Workshop, Edinburgh, UK, Jul 2012.
+[24] L. Mangu, E. Brill, and A. Stolcke,
+“Finding consensus in speech
+recognition: word error minimization and other applications of confusion
+networks,” Computer Speech and Language, vol. 14, no. 4, pp. 373–400,
+Oct 2000.
+[25] H. Xu, D. Povey, L. Mangu, and J. Zhu,
+“Minimum Bayes risk
+decoding and system combination based on a recursion for edit distance,”
+Computer Speech and Language, vol. 25, no. 4, pp. 802–828, Oct 2011.
+[26] T. Kudo and J. Richardson, “SentencePiece: a simple and language inde-
+pendent subword tokenizer and detokenizer for neural text processing,”
+in EMNLP, Brussels, Belgium, Oct 2018, pp. 66–71.
+[27] MERaLiON
+Team,
+“MERaLiON-SpeechEncoder-2,”
+https://huggingface.co/MERaLiON/MERaLiON-SpeechEncoder-2.
+[28] J. Nozaki and T. Komatsu,
+“Relaxing the conditional independence
+assumption of CTC-based ASR by conditioning on intermediate predic-
+tions,” in Interspeech, Brno, Czechia, Aug 2021, pp. 3735–3739.
+[29] V. Panayotov, G. Chen, D. Povey, and S. Khudanpur, “LibriSpeech: an
+ASR corpus based on public domain audio books,” in ICASSP, Brisbane,
+Australia, Apr 2015, pp. 5206–5210.
+[30] G. Chen, S. Chai, G. Wang, J. Du, W.-Q. Zhang, C. Weng, D. Su,
+D. Povey, J. Trmal, J. Zhang, M. Jin, S. Khudanpur, S. Watanabe,
+S. Zhao, W. Zou, X. Li, X. Yao, Y. Wang, Z. You, and Z. Yan,
+“GigaSpeech: an evolving, multi-domain ASR corpus with 10,000 hours
+of transcribed audio,”
+in Interspeech, Brno, Czechia, Aug 2021, pp.
+3670–3674.
+[31] Y. Yang, Z. Song, J. Zhuo, M. Cui, J. Li, B. Yang, Y. Du, Z. Ma, X. Liu,
+Z. Wang, K. Li, S. Fan, K. Yu, W.-Q. Zhang, G. Chen, and X. Chen,
+“GigaSpeech 2: an evolving, large-scale and multi-domain ASR corpus
+for low-resource languages with automated crawling, transcription and
+refinement,” in ACL, Vienna, Austria, Jul 2025, pp. 2673–2686.
+[32] H. Bu, J. Du, X. Na, B. Wu, and H. Zheng, “AISHELL-1: an open-
+source Mandarin speech corpus and a speech recognition baseline,” in
+O-COCOSDA, Seoul, South Korea, Nov 2017, pp. 58–62.
+[33] R. Ardila, M. Branson, K. Davis, M. Henretty, M. Kohler, J. Meyer,
+R. Morais, L. Saunders, F. M. Tyers, and G. Weber, “Common Voice:
+a massively-multilingual speech corpus,” in LREC, Marseille, France,
+May 2020, pp. 4218–4222.
+[34] H. Chen, S. Lundberg, and S.-I. Lee,
+“Checkpoint ensembles: en-
+semble methods from a single training process,”
+arXiv preprint
+arXiv:1710.03282, Oct 2017.
+[35] J. Utans, “Weight averaging for neural networks and local resampling
+schemes,” in AAAI Workshop on Integrating Multiple Learned Models
+for Improving and Scaling Machine Learning Algorithms, Portland,
+USA, Aug 1996, pp. 133–138.
+[36] J. Carletta, S. Ashby, S. Bourban, M. Flynn, M. Guillemot, T. Hain,
+J. Kadlec, V. Karaiskos, W. Kraaij, M. Kronenthal, G. Lathoud, M. Lin-
+coln, A. Lisowska, I. McCowan, W. Post, D. Reidsma, and P. Wellner,
+“The AMI meeting corpus: a pre-announcement,” in MLMI, Edinburgh,
+UK, Jul 2005, pp. 28–39.
+[37] M.-H. Siu, H. Gish, and F. Richardson, “Improved estimation, evaluation
+and applications of confidence measures for speech recognition,”
+in
+Eurospeech, Rhodes, Greece, Sep 1997, pp. 831–834.
+[38] J. Davis and M. Goadrich, “The relationship between precision-recall
+and ROC curves,” in ICML, Pittsburgh, USA, Jun 2006, pp. 233–240.
+[39] Q. Li, P. M. Ness, A. Ragni, and M. J. F. Gales,
+“Bi-directional
+lattice recurrent neural networks for confidence estimation,” in ICASSP,
+Brighton, UK, May 2019, pp. 6755–6759.
+[40] J. Hwang, M. Hira, C. Chen, X. Zhang, Z. Ni, G. Sun, P. Ma, R. Huang,
+V. Pratap, Y. Zhang, A. Kumar, C.-Y. Yu, C. Zhu, C. Liu, J. Kahn,
+M. Ravanelli, P. Sun, S. Watanabe, Y. Shi, and Y. Tao, “TorchAudio
+2.1: advancing speech recognition, self-supervised learning, and audio
+processing components for PyTorch,”
+in ASRU, Taipei, Taiwan, Dec
+2023.
+[41] Omnilingual ASR team,
+“Omnilingual ASR: open-source multi-
+lingual speech recognition for 1600+ languages,”
+arXiv preprint
+arXiv:2511.09690, Nov 2025.
+[42] N. Moritz, T. Hori, and J. Le Roux, “Semi-supervised speech recognition
+via graph-based temporal classification,” in ICASSP, Toronto, Canada,
+Jun 2021, pp. 6548–6552.
+[43] H. Graf´e and H. Van hamme, “Graph connectionist temporal classifica-
+tion for phoneme recognition,” in ASRU, Honolulu, USA, Dec 2025.
+[44] “FSA/FST algorithms, differentiable, with PyTorch compatibility,”
+https://github.com/k2-fsa/k2.
+[45] D. Povey, A. Ghoshal, G. Boulianne, L. Burget, O. Glembek, N. Goel,
+M. Hannemann, P. Motl´ıˇcek, Y. Qian, P. Schwarz, J. Silovsk´y, G. Stem-
+
+
+mer, and K. Vesel´y, “The Kaldi speech recognition toolkit,” in ASRU,
+Waikoloa, USA, Dec 2011.

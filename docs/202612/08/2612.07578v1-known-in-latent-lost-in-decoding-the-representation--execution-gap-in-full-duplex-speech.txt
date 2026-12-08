@@ -1,0 +1,5909 @@
+2026-12-7
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Haoyu Zhang1,2,3
+Jiajun Deng1
+Zongxian Yang2
+Yulong Chen2
+Zinco J5
+Yifan Zhang4∗
+1Tencent;
+2CityU, Hong Kong;
+3SLAI;
+4CityU, Dongguan;
+5PKU;
+Full-duplex spoken dialogue models must continuously coordinate speaking and listening, yet
+current systems suffer contradictory turn-taking failures across architectures and conversational
+phases. Probing frozen hidden states across four paradigms (MiniCPM-o 4.5, Freeze-Omni, Moshi,
+and 13B Lychee-FD), we uncover a universal Representation–Execution Gap: internal activations
+already cleanly separate genuine turn transitions from distractions during both model and user
+speech, yet native decoders project this awareness into opposite execution errors. To close this
+gap, we introduce BRIDGE (Bidirectional Readout Interface for Duplex Gated Execution), which
+reads each step’s frozen hidden state and temporal change via two learnable lightweight gates—a
+speaking gate that yields on real interruptions and shields floor-holding speech, and a listening gate
+that blocks bystander distractors while waking speech on turn-ends and urgent cues, passing neutral
+frames untouched—mapped directly to native Speak↔Listen actions. Evaluated across the full
+DuplexAct benchmark on all four backbones, BRIDGE consistently improves turn-taking execution,
+joint task accuracy, and timing alignment across both conversational halves and generalizes zero-shot
+to unseen pragmatic conditions.
+Respond & Recover
+Model-Speaking · Joint J (%)
+35.8
+49.9
+29.9
+36.2
+10.5
+13.1
+23.1
+23.6
+MiniCPM
+Freeze
+Moshi
+Lychee
+Hold Floor
+Model-Speaking · Joint J (%)
+49.3
+46.7
+33.3
+57.3
+32.9
+58.5
+47.8
+50.7
+MiniCPM
+Freeze
+Moshi
+Lychee
+All Model-Speaking (2,291)
+Full Active Suite · Joint J (%)
+43.0
+50.3
+35.7
+47.8
+22.4
+34.8
+38.6
+40.4
+MiniCPM
+Freeze
+Moshi
+Lychee
+Ignore Distractors
+User-Speaking · Joint J (%)
+58.0
+79.5
+10.2
+56.0
+24.0
+56.8
+42.8
+53.2
+MiniCPM
+Freeze
+Moshi
+Lychee
+Wait During Pauses
+User-Speaking · Joint J (%)
+64.8
+66.3
+22.3
+43.8
+17.2
+17.5
+36.0
+36.3
+MiniCPM
+Freeze
+Moshi
+Lychee
+All User-Speaking (2,400)
+Full Listening Suite · Joint J (%)
+29.0
+34.0
+9.2
+21.7
+10.4
+15.8
+22.2
+24.1
+MiniCPM
+Freeze
+Moshi
+Lychee
++BRIDGE (Ours)
+Native Base
+Figure 1 | Cross-Architecture Joint Full-Success (𝐽, %) Overview of +BRIDGE (Ours) vs. Native
+Base Across All Full-Duplex Scenarios (𝑁= 4,691 Dialogues, GPT-5.4 Judge). Top row (Model-
+Speaking Half, 𝑁= 2,291): Respond & Recover, Hold Floor, and overall Active-Speaker Joint accuracy
+across paired base-applicable dialogues (Table 1). Bottom row (User-Speaking Half, 𝑁= 2,400):
+Ignore Distractors, Wait During Pauses, and overall User-Speaking Joint accuracy across all 2,400
+dialogues. Across four distinct architectural paradigms (MiniCPM-o 4.5, Freeze-Omni, Moshi, and
+Lychee-FD), mounting BRIDGE’s lightweight frozen-latent gates delivers consistent end-to-end Joint
+gains across both conversational halves without updating backbone weights.
+∗Corresponding author.
+arXiv:2612.07578v1  [cs.CL]  4 Dec 2026
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+1. Introduction
+Fluent human conversation is inherently full-duplex: speakers and listeners operate over overlapping
+acoustic channels, projecting turn transitions hundreds of milliseconds before utterance boundaries,
+yielding gracefully when interrupted to correct, clarify, or redirect, and effortlessly filtering out
+background chatter or side conversations without losing the speaking floor (Sacks et al., 1974;
+Skantze, 2021). In contrast to half-duplex voice assistants—which enforce rigid turn-taking barriers
+through end-of-utterance detectors—recent full-duplex spoken dialogue models pursue simultaneous
+listening and speaking through four distinct architectural blueprints with starkly different surface
+control mechanisms: (i) chunk-interleaved omni-LLMs, exemplified by MiniCPM-o 4.5 (Cui et al.,
+2026), which interleave 1s user audio chunks and assistant text/speech tokens inside a unified
+8B multimodal transformer, switching between speaking and listening via discrete mode tokens
+(<|speak|>/<|listen|>) emitted by the shared LM head; (ii) modular streaming pipelines, exem-
+plified by Freeze-Omni (Wang et al., 2025), which pair a frozen 7B text LLM with a streaming speech
+encoder and neural TTS decoder while delegating turn control to an external energy-based Silero VAD
+barge-in switch (while speaking) and a separate auxiliary turn-state classifier (predictor_head,
+while listening); (iii) audio-native dual-stream transformers, exemplified by Moshi (Défossez et al.,
+2024), which autoregressively model user and assistant neural audio codec streams in lockstep at
+12.5Hz (80ms frames) with no explicit duplex control tokens, implicitly governing speech versus
+silence through whether an inner-monologue text stream emits PAD or lexical tokens; and (iv) hybrid
+multi-stream control-head models, exemplified by Lychee-FD (13B) (Liu et al., 2026), which pair con-
+tinuous 400ms acoustic streaming with dedicated 4-layer Transformer sub-decoders that structurally
+decouple semantic, speech-token, and discrete control channels (<|sl|>/<|ks|> while speaking;
+<|ss|>/<|kl|> while listening).
+Despite rapid progress in speech naturalness and spoken question answering, our systematic black-box
+evaluation of these four representative backbones on the full DuplexAct benchmark (4,691 dialogues
+spanning 24 interaction conditions; Dong et al., 2026) reveals striking, mutually contradictory turn-
+taking failures across both architectural paradigms and conversational phases. When the model is
+speaking (active-speaker half, 2,291 dialogues), MiniCPM-o 4.5 talks stubbornly past direct user
+interruptions (failing nearly half of Respond-and-Recover cues with 2.61s median stop lag), whereas
+the other three architectures yield too impulsively: Freeze-Omni’s blind Silero VAD slices off active
+TTS within 0.19s on any background noise (48.2% Hold-Floor Interactiveness); Moshi surrenders
+the floor on over half of Hold-Floor distractors (44.8%) while still missing 59.5% of recoveries; and
+Lychee-FD (13B) fires impulsive 0.40s <|sl|> yields on bystander chatter (68.3% on other-directed
+speech). Even more remarkably, when the user is speaking (user-speaking half, 2,400 dialogues),
+these pathologies invert polarity: MiniCPM-o 4.5 flips into <|listen|> inertia—missing 99.5% of
+immediate turn-taking windows and failing 97.2% of causal urgent help and safety interruptions
+(2.8% causal 𝐼, 0.2% 𝐽; while still answering 33.5% of Ignore distractors, 51.0% on other-directed
+speech)—whereas the over-yielding models flip into indiscriminate chatter, with Freeze-Omni talking
+across 77.5% of Ignore distractors, 47.8% of Wait pauses, and 51.7% of pre-cue Interrupt-User
+monologues (0.0% causal 𝐽), Moshi leaking into 70.8% of distractors and 73.2% of pre-cue Interrupt-
+User openings (0.0% causal 𝐼and 𝐽), and Lychee-FD (13B) leaking into 56.0% of Ignore distractors
+(78.0% on other-directed speech) while failing 90.0% of causal urgent interrupts (10.0% causal 𝐼,
+0.2% 𝐽).
+A conventional explanation attributes these failures to deficient multimodal perception or inadequate
+turn-taking comprehension, prescribing expensive end-to-end continual pretraining, supervised fine-
+tuning, or interaction reinforcement learning over large duplex dialogue corpora (Wu et al., 2025,
+2026). However, end-to-end retraining is costly, architecture-specific, and notoriously prone to
+2
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+0
+0.5
+1
+Latent (
+)
+-1
+0
+2
+4
+0
+0.5
+1
+Native (
+)
+-1
+0
+2
+4
+-1
+0
+2
+4
+-1
+0
+2
+4
+(a) MiniCPM-o 4.5
+(b) Freeze-Omni
+(c) Moshi
+(d) Lychee-FD (13B)
+Time from Cue Onset −
+ (s)
+Yield Cue (Recover / Stop)
+Hold Cue (Background / Other)
+Native Head (b)
+Figure 2 | Empirical Anatomy of the Representation–Execution Gap Across Four Full-Duplex
+Paradigms (Active-Speaker Half). Columns compare (a) MiniCPM-o 4.5 (1s chunk-interleaved
+omni-LLM, frozen latent AUROC 0.992), (b) Freeze-Omni (160ms modular Qwen2-7B pipeline, frozen
+latent AUROC 0.969 vs. native predictor_head 0.707), (c) Moshi (80ms dual-stream audio-native
+LM, frozen linear latent AUROC 0.995), and (d) Lychee-FD (13B, 400ms hybrid multi-stream, frozen
+latent AUROC 0.911/0.940, within-real 0.951/0.971). Top row (Frozen Latent Readout): Causal
+𝑃(Yield | ℎ𝑡) aligned to cue onset 𝑡onset = 0 (bold curves: validation mean ±95% CI; thin strands:
+18+18 clip trajectories; shaded window: [0, 2s] cue; right margin: Raincloud peak-probability KDEs).
+In (b), the dashed slate curve plots Freeze-Omni’s native predictor_head, trailing Qwen2-7B
+by nearly 2s. Bottom row (Native Decoder Execution): Fold-0 baseline speech activity across
+60 stratified clips per model (top 30: Yield; bottom 30: Hold) with mean 𝑃(Speak) ± 95% CI and
+right-edge Raincloud [0, 3s] speaking-fraction KDEs. Despite clean latent separation (top), native
+decoders collapse in opposite ways (bottom): MiniCPM-o 4.5 under-yields, Freeze-Omni’s blind VAD
+cuts indiscriminately at 𝑡≈0.08s, Moshi collapses Yield and Hold medians on top of each other, and
+Lychee-FD drops Hold speech impulsively.
+catastrophic degradation of voice timbre, linguistic instruction-following, or passive-listener timing;
+conversely, external energy VADs are semantically blind to whether overlapping speech is a directed
+interruption or ambient chatter, and direct representation-space activation steering risks distorting
+downstream audio codec generation. More fundamentally, the black-box evidence above challenges
+the perception-deficit diagnosis itself: these 7B–13B models already excel at spoken comprehension
+and fluent generation, yet their turn-taking errors are not uniform failures to understand—they
+diverge sharply with each model’s surface control mechanism and invert polarity across speaking and
+listening (ruling out simple global speaking-threshold tuning). This points to an alternative hypothesis:
+the backbone may already perceive conversational intent internally, while the decisive bottleneck lies
+at the decoding interface projecting hidden representations into surface Speak↔Listen execution.
+To test this hypothesis directly, we freeze all backbone weights and train a lightweight causal lin-
+ear/MLP readout solely over the final-layer hidden state and its first-order temporal difference
+[ℎ𝑡; ℎ𝑡−ℎ𝑡−1]: if turn-taking failures stemmed from deficient perception, frozen hidden states should
+remain inseparable; instead, probing uncovers a universal Representation–Execution Gap (Figure 2):
+• Known in Latent. Across all four active-speaker paradigms, frozen hidden readouts separate
+genuine Yield cues (Recover/Stop) from Hold-Floor distractors with validation AUROC of 0.992
+3
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+/ 0.931 on MiniCPM-o 4.5, 0.969 / 0.984 on Freeze-Omni, 0.995 (purely linear) on Moshi,
+and 0.911 / 0.940 (within-real 0.951 / 0.971) on 13B Lychee-FD—holding strongly within
+synthetic-only (0.878–1.000) and real-only (0.951–0.994) meeting subsets alike—and likewise
+separate User-Speaking distractors, turn-ends, and urgent barge-in cues at 0.850–0.999 AUROC
+(Table 3).
+• Lost in Decoding. Placing frozen latent readouts side by side with native control interfaces
+(Figure 2, bottom row; Tables 2 and 3) exposes how each surface decoder distorts the same internal
+awareness into opposite execution failures: (a) MiniCPM-o 4.5 traps its clean latent boundary
+behind sticky discrete <|speak|>/<|listen|> mode inertia from its shared LM head; (b) Freeze-
+Omni’s frozen Qwen2-7B already detects turn intent accurately, yet execution is misrouted through
+an instant blind Silero VAD (𝑡≈0.08s) and a sluggish/dead auxiliary predictor_head (0.707
+Active-Speaker AUROC, 0.595 synthetic—trailing its own LLM by 26.2 AUROC points and nearly
+two seconds—and 0.301–0.493 during user speech); (c) Moshi houses the cleanest linear latent
+boundary of all four backbones, yet its continuous PAD dual-stream decoder collapses Yield and
+Hold speaking trajectories directly on top of each other; and (d) Lychee-FD (13B) provides a
+decisive converse architectural validation: because its dedicated 4-layer Transformer control sub-
+decoder structurally decouples duplex control from semantic and speech generation at training
+time, it already unlocks most of its Active-Speaker latent awareness natively (0.834 native vs.
+0.911 latent AUROC); yet inside the same 13B model, wherever training left listening regimes only
+partially aligned or unaligned—specifically bystander rejection (0.670 native vs. 0.993 latent) and
+proactive barge-in (0.349 vs. 0.945)—the Representation–Execution Gap immediately re-opens
+wide.
+Given that clean turn-intent signals already reside in frozen hidden states, converting them into a naive
+unidirectional threshold trigger still fails along two axes: (i) temporal and risk asymmetry, where a
+single false spike breaks Hold-Floor or Wait continuity while halting mid-utterance without coordinated
+silence waiting causes talk-over or dropped handoffs; and (ii) polarity inversion across architectures
+and phases, where models that refuse to stop while speaking stall in silence while listening and
+models that yield impulsively while speaking chatter indiscriminately while listening—meaning
+neither global speaking-threshold tuning nor a unidirectional yield trigger can repair blind-VAD
+cutoffs, timid PAD stalls, or silenced user-speaking turns.
+To bridge this gap, we introduce BRIDGE (Bidirectional Readout Interface for Duplex Gated
+Execution), a frozen-backbone closed-loop controller organized around one lightweight causal
+classifier per dialogue phase (Figure 3): a 2-class speaking gate 𝑓spk and a 4-primitive listening
+gate 𝑓lst, driving the same two atomic transitions (Speak ↔Listen) at each architecture’s native
+decoding boundary. During active speech, BRIDGE pairs a deterministic three-beat yield protocol with
+floor-preserving hold protection; during user speech, it pairs 2-second shield hysteresis with speak-lock
+wake-up, passing neutral frames unmodified (Native Pass).
+Contributions.
+1. Dual-Dimension Discovery of the Representation–Execution Gap: We causally probe frozen
+hidden states across four architectural paradigms (MiniCPM-o 4.5, Freeze-Omni, Moshi, and 13B
+Lychee-FD) and both conversational phases (Model-Speaking and User-Speaking), uncovering
+0.911–0.995 active-speaker AUROC and 0.850–0.999 user-speaking AUROC alongside opposite,
+phase-inverting decoder failures (Figures 2 and 8, Tables 2 and 3).
+2. Unified Two-State Bidirectional Control (BRIDGE): We design a frozen-backbone closed-loop
+controller mounting one lightweight readout per dialogue phase—a 2-class speaking gate 𝑓spk
+4
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+and a 4-primitive listening gate 𝑓lst over {Hold, Shield, TurnTake, BargeIn}—sharing temporal-
+difference features, validation model selection and risk calibration, symmetric phase stabilizers,
+and architecture-native Speak↔Listen mounting (Section 3, Figure 3, Algorithms 1–2).
+3. Complete 4,691-Dialogue DuplexAct Benchmark Evaluation Across All Four Paradigms: We
+evaluate BRIDGE across all 2,291 active-speaker and 2,400 user-speaking DuplexAct dialogues on
+all four backbones (8/8 full cells, 18,764 paired dialogues / 37,528 system rollouts) under strict
+two-fold out-of-fold protocols scored by Whisper-large-v3 and GPT-5.4, including six pragmatic
+conditions held out from training across both folds (Figure 1, Tables 1, 4, and 7).
+4. Closed-Loop Four-Quadrant Anatomy and Boundary Characterization:
+We pair 2D
+representation-vs-execution diagnostics (Figures 14 and 13) with full-coverage causal ledgers
+(Tables 8 and 5) and 80 dual-track acoustic case studies (40 Active-Speaker + 40 User-Speaking,
+Appendix D), explicitly separating control-timing decoupling (𝐼) from each frozen backbone’s
+semantic generation boundary (𝑆| 𝐼) and physical chunk-grid limits (Section 4.6).
+2. Related Work
+Full-Duplex Spoken Dialogue Architectures. Early end-to-end spoken language models such as
+dGSLM (Nguyen et al., 2023), SpeechGPT (Zhang et al., 2023), AudioPaLM (Rubenstein et al., 2023),
+SALMONN (Tang et al., 2024), and Qwen2-Audio (Chu et al., 2024) operate primarily in half-duplex,
+waiting for turn completion before decoding. Recent work achieves real-time full-duplex interaction
+through four structural paradigms. First, chunk-interleaved omni-LLMs interleave fixed-duration audio
+frames and text/speech tokens within a unified transformer, exemplified by MiniCPM-o 4.5 (Cui
+et al., 2026), OmniFlatten (Zhang et al., 2025), SyncLLM (Veluri et al., 2024), Qwen2.5-Omni (Xu
+et al., 2025), GLM-4-Voice (Zeng et al., 2024), VITA (Fu et al., 2024), and VITA-1.5 (Fu et al., 2025).
+Second, modular streaming pipelines attach streaming speech encoders, lightweight state predictors,
+and streaming neural TTS decoders (Du et al., 2024) around frozen text LLMs (Yang et al., 2024),
+including Freeze-Omni (Wang et al., 2025), LLaMA-Omni (Fang et al., 2025), SLAM-Omni (Chen
+et al., 2025b), MinMo (Chen et al., 2025a), LSLM (Ma et al., 2025), and FlexDuo (Liao et al.,
+2025). Third, audio-native dual-stream transformers generate user and assistant neural audio codec
+streams (Défossez et al., 2023) in lockstep at 12.5Hz, led by Moshi (Défossez et al., 2024) and
+multi-party extensions such as MultiTalk (Wang et al., 2026). Fourth, hybrid multi-stream control-head
+models such as Lychee-FD (13B) (Liu et al., 2026) combine continuous 400ms acoustic streaming with
+dedicated discrete duplex control tokens. To mitigate turn-taking errors, recent approaches fine-tune
+full-duplex weights via interaction preference optimization (Wu et al., 2025) or internal chain-of-
+thought supervision (Wu et al., 2026). In contrast, BRIDGE updates zero backbone parameters and
+operates uniformly across all four paradigms and both dialogue phases by repairing execution directly
+at the post-backbone decoding boundary.
+Turn-Taking Modeling and Duplex Evaluation. Conversation analysis establishes that fluent turn-
+taking relies on rapid, context-sensitive projection of speaker intent rather than acoustic energy
+alone (Sacks et al., 1974; Skantze, 2021). Voice Activity Projection (VAP) (Ekstedt and Skantze,
+2022) predicts upcoming speech shifts from dual-channel acoustics on natural dialogue corpora such
+as AMI (Carletta et al., 2005), CORAAL (Kendall and Farrington, 2022), and CANDOR (Reece et al.,
+2023), while recent benchmarks evaluate spoken assistants across paralinguistic understanding (Ao
+et al., 2024), voice instruction following (Chen et al., 2026; Yan et al., 2025), and real-time turn-taking
+dynamics (Arora et al., 2025; Lin et al., 2025, 2026). Most comprehensively, DuplexAct (Dong et al.,
+2026) evaluates both timing interactiveness (𝐼) and LLM-judged semantic adherence (𝑆| 𝐼) (Zheng
+5
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+et al., 2023) via Whisper transcription (Radford et al., 2023) across all 4,691 dialogues spanning 12
+active-speaker conditions (Respond-and-Recover, Stop, Hold Floor) and 12 user-speaking conditions
+(Turn-Taking, Interrupt-User, Ignore, Wait, Backchannel). Whereas prior benchmarks document what
+full-duplex models get wrong, our work diagnoses where those failures originate inside the model
+across both halves of conversation and demonstrates a single decoding-time remedy closing the full
+4,691-dialogue duplex loop.
+3. Methodology
+3.1. Problem Formulation
+Consider a streaming full-duplex dialogue system operating at discrete frame or chunk steps 𝑡=
+1, 2, . . . (with step interval Δ𝑡∈{80ms, 160ms, 400ms, 1000ms} depending on the backbone). At each
+step 𝑡, the frozen multimodal backbone ingests causal user audio 𝑢≤𝑡together with its streaming dia-
+logue context and emits a final-layer hidden state ℎ𝑡∈ℝ𝑑before passing control to its native decoders.
+Full-duplex conversation alternates between two operating states 𝑚𝑡∈{Speaking, Listening} (Fig-
+ure 3):
+• Active-Speaker Phase (𝑚𝑡= Speaking): Incoming user audio contains either Yield cues (Y+)
+demanding prompt floor surrender (Direct Stop or Respond-and-Recover) or Hold cues (Y−)
+(background speech, other-directed chatter, or soft floor-preserving acknowledgments) where the
+full-duplex dialogue assistant must continue speaking smoothly.
+• User-Speaking Phase (𝑚𝑡= Listening): Incoming audio spans four universal listening primitives:
+Hold (ongoing addressed speech or mid-sentence pauses), Shield (bystander or background
+distractors that must not trigger speech), TurnTake (addressed turn completion requiring im-
+mediate response), and BargeIn (urgent user mistakes or safety hazards warranting proactive
+interruption).
+BRIDGE implements a single causal closed-loop policy 𝜋(ℎ≤𝑡, 𝑢≤𝑡, 𝑚𝑡) governed by three principles:
+(1) Frozen Backbone: pretrained weights Θ and voice/content token heads remain fixed; (2) Causal
+Execution: step-𝑡decisions depend solely on inputs up to 𝑡with no lookahead or oracle cue timestamps;
+and (3) Two-State Modularity: the speaking gate 𝑓spk and listening gate 𝑓lst share a common readout
+and calibration foundation (Section 3.2), operate cleanly within their respective states via symmetric
+temporal stabilizers (Sections 3.3 and 3.4), and drive the same two atomic transitions (Speak ↔
+Listen) at each architecture’s native boundary (Section 3.5).
+3.2. Shared Foundation
+Both dialogue phases share the exact same feature representation, classifier family, and validation
+threshold calibration protocol (Figure 3, center-left).
+Causal Temporal-Difference Feature and Lightweight Classifier. Turn transitions induce both a
+semantic state shift and a sharp onset transient in the frozen residual stream. At each step 𝑡, we
+concatenate the current hidden state with its causal first-order difference and standardize channel-wise
+using training-partition statistics (𝝁, 𝝈):
+𝑧𝑡=
+
+ℎ𝑡; ℎ𝑡−ℎ𝑡−1
+
+∈ℝ2𝑑,
+˜𝑧𝑡= 𝑧𝑡−𝝁
+𝝈+ 𝜀.
+(1)
+6
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Prefill
+Dialogue history
+KV cache
+Append
+Keys
+Values
+Read
+Write
+Frozen duplex backbone
+Live audio
+Native decoder
+Speech
+Silence
+Hidden state
+BRIDGE (ours)
+Apply gate action
+Shared gate input
+Train-set normalization
+Per-channel cutoffs
+Speaking gate
+logits
+Yield margin
+Listening gate
+logits
+Margins
+Yield
+Yes
+No
+Hold
+Yes
+No
+Yield handoff
+Stay speaking
+Native pass
+Active audio, reply unlocked
+Shield
+or active latch + positive margin
+Yes
+No
+TurnTake
+BargeIn
+OR
+Yes
+No
+Stay listening
+Start speaking
+Native pass
+Legend
+Gate action
+Frozen
+Learnable
+Audio signal
+Vector
+Decision
+Runtime flow
+Calibrated
+cutoff
+Speaking gate examples
+User
+audio
+Gate
+result
+Yield
+WAIT
+WAIT → NATIVE
+BRIDGE
+action
+1 Interruption
+“Wait—”
+Halt speech
+2 Clarification
+“I meant the
+other one.”
+Wait for silence
+Keep listening
+3 Sustained silence
+Release to LM
+Reply or stay silent
+Listening gate examples
+Illustrative dialogue
+User
+audio
+Gate
+result
+BRIDGE
+action
+Other-directed speech
+“Sam,
+your bag.”
+Shield
+Stay listening
+Shield latch
+Turn ends
+“What do
+you think?”
+TurnTake
+Start speaking
+Reply lock
+Urgent cue
+“I smell
+smoke—”
+BargeIn
+Backchannel
+“Mm-hm.”
+No trigger
+Native pass
+Native decoder actions
+MiniCPM-o 4.5
+Freeze-Omni
+Moshi
+Lychee-FD
+Speak
+Listen
+Listen
+Speak
+Emit turn-closing tokens
+or <|listen|>
+Emit <|speak|>
+Flush queued speech
+or set listen state (cl)
+Set speaking state (ss)
+Force text PAD
+Lower text PAD logit
+Emit <|sl|>
+Emit <|ss|>
+Shared threshold calibration
+Negative clip
+Ranked peaks
+Figure 3 | Overview of the BRIDGE Unified Bidirectional Closed-Loop Framework. Top: The frozen
+full-duplex backbone streams live audio against its KV cache into the native decoder. Center: Both
+phases share the standardized temporal-difference input 𝑧𝑡= [ℎ𝑡; ℎ𝑡−ℎ𝑡−1] →˜𝑧𝑡and validation peak-
+quantile threshold calibration 𝜏𝑐= 𝑄1−𝛼(max𝑡∈𝑥𝑠(𝑐)
+𝑡
+) (Section 3.2), routing into a 2-class speaking
+gate 𝑓spk (Yield / Hold) and a 4-primitive listening gate 𝑓lst (Shield / TurnTake / BargeIn) with
+Native Pass whenever no margin fires (Sections 3.3–3.4). Middle-bottom: Illustrative speaking-gate
+three-beat handoff and listening-gate examples across all four primitives. Bottom: Architecture-native
+mounting of the same two atomic transitions (Speak↔Listen) across MiniCPM-o 4.5, Freeze-Omni,
+Moshi, and Lychee-FD (Section 3.5).
+We score ˜𝑧𝑡with an ensemble of 𝑀= 5 independently seeded lightweight classifiers {𝑔𝜙𝑚}𝑀
+𝑚=1 trained
+with weight decay and dropout via cross-entropy, with 𝐶= 2 in the Active-Speaker phase and 𝐶= 4 in
+the User-Speaking phase. To keep readout capacity principled across backbones without architecture-
+specific ad-hoc choices, every backbone and phase evaluates the exact same two-candidate model
+pool on its held-out validation split: a pure linear readout (LayerNorm →Dropout →Linear(2𝑑, 𝐶),
+0.0004% backbone parameters per member / 0.002% for the 5-seed ensemble on 7B Moshi) versus a
+lightweight single-hidden-layer MLP (LayerNorm →Linear(2𝑑, ℎ) →GELU →Linear(ℎ, 𝐶), ≤0.03%
+per member / ≤0.13% for the 5-seed ensemble; default ℎ= 64, ℎ= 256 on MiniCPM-o 4.5
+active-speaker), selecting Linear under Occam’s razor whenever it matches or outperforms MLP in
+validation AUROC. As audited exhaustively across all 4 × 2 = 8 cells in Appendix Table 16, MLP
+improves validation AUROC by +0.70 to +3.34 points on 7/8 cells (including Moshi’s 4-primitive
+User-Speaking gate, where Turn-Taking AUROC jumps +8.8 points from 0.762 →0.850), whereas
+Moshi’s Active-Speaker binary boundary is already linearly separable and MLP overfits real speech
+(−4.19 Real AUROC), so validation selection objectively picks Linear (0.9952/0.9948 AUROC). To
+suppress single-frame jitter without lookahead, we apply causal 𝐾-step smoothing over logits:
+ℓ𝑡= 1
+𝐾
+𝐾−1
+∑︁
+𝑗=0
+ 
+1
+𝑀
+𝑀
+∑︁
+𝑚=1
+𝑔𝜙𝑚
+ ˜𝑧𝑡−𝑗
+
+!
+,
+(2)
+with 𝐾= 1 for 1s chunks (MiniCPM-o 4.5), 𝐾= 3 for 160ms chunks (Freeze-Omni), 𝐾= 2 for 80ms
+frames (Moshi), and 𝐾= 2 for 400ms chunks (Lychee-FD).
+7
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Validation Risk-Controlled Threshold Calibration and Native Pass. In live full-duplex execution,
+false-positive interventions are highly asymmetric: a single spurious trigger over a 10s utterance
+immediately breaks Hold-Floor or Wait continuity. Rather than applying raw argmax at every step,
+BRIDGE calibrates each active control margin 𝑠(𝑐)
+𝑡
+directly over clip-level peak scores 𝑆(𝑐)
+max(𝑥) =
+max𝑡∈𝑥𝑠(𝑐)
+𝑡
+on held-out validation negative clips D−(𝑐)
+val
+via finite-sample risk control (Angelopoulos
+and Bates, 2023):
+𝜏(𝑐)
+𝛼
+= inf
+n
+𝜏∈ℝ:
+1
+|D−(𝑐)
+val |
+∑︁
+𝑥∈D−(𝑐)
+val
+𝕀
+
+𝑆(𝑐)
+max(𝑥) > 𝜏
+
+≤𝛼
+o
+.
+(3)
+All normalization statistics and gate weights are estimated exclusively on the seen training conditions
+of each fold, and thresholds are calibrated on the fold validation split. Whenever no active margin
+crosses its calibrated threshold, BRIDGE enters Native Pass, leaving the backbone’s native token
+distribution untouched. Because mid-utterance timing dynamics and decoder failure polarities differ
+across the two dialogue states, BRIDGE instantiates two symmetric phase controllers over this shared
+foundation (Figure 3, center-right), detailed in Sections 3.3 and 3.4.
+3.3. Active-Speaker Phase (𝑚𝑡= Speaking)
+When the model holds the floor (𝑚𝑡= Speaking, Figure 3, Speaking gate), the 2-class gate 𝑓spk(˜𝑧𝑡) →
+{Hold, Yield} outputs a scalar yield margin 𝑠𝑡trained to separate post-onset frames of Y+ from all
+frames of Y−plus pre-onset frames of Y+, calibrated at 𝛼= 0.015 on MiniCPM-o 4.5 and Moshi
+and 𝛼= 0.035 on Freeze-Omni and Lychee-FD (13B). Because 𝑠𝑡typically crosses 𝜏𝛼mid-utterance
+(0.5s–1.0s into a multi-second user barge-in), a single-frame halt causes premature talk-over or
+dropped handoffs; conversely, on over-yielding or blind-VAD backbones, passive non-intervention
+still drops Hold-Floor turns even when 𝑠𝑡≤𝜏𝛼. BRIDGE resolves both failure modes symmetrically
+(Algorithm 1): ❶High-Confidence Yield (𝑠𝑡> 𝜏𝛼, Three-Beat Protocol): Beat 1 (Immediate Yield)
+halts ongoing assistant speech while keeping audio listening active (Speak→Listen); Beat 2 (Causal
+Silence Wait) remains silent until the user stream shows 𝐿sil consecutive frames below RMS(𝑢𝑡) < 𝜖rms;
+Beat 3 (Native LM Re-entry) returns control to the frozen backbone so it responds or stays silent
+conditioned on the complete user utterance in its KV cache. ❷High-Confidence Hold (𝑠𝑡≤𝜏hold,
+Stay-Speak Protection): Shields active speech from blind energy cutoffs (Freeze-Omni) or impulsive
+<|sl|> drops (Lychee-FD), or applies an anti-stall nudge against timid PAD pauses (Moshi). ❸
+Neutral Zone (𝜏hold < 𝑠𝑡≤𝜏𝛼, Native Pass): Passes control directly to the unmodified decoder.
+3.4. User-Speaking Phase (𝑚𝑡= Listening)
+When the user holds the floor (𝑚𝑡= Listening, Figure 3, Listening gate), native decoders exhibit
+dual-polarity misalignment: under-speaking inertia on Turn-Taking and urgent Interrupt-User cues
+alongside over-speaking leakage into Ignore distractors. Compressing all listening behaviors onto
+a single 1D scalar creates a geometric bottleneck because post-utterance turn completion (acoustic
+silence) and mid-utterance barge-in (active user speech) occupy distinct subspaces of ℎ𝑡(Table 6),
+while separate per-condition heads tie the controller to benchmark labels.
+BRIDGE therefore mounts one 5-seed 4-primitive MLP classifier 𝑓lst(˜𝑧𝑡) ∈ℝ4 (≤0.02% backbone
+parameters per member / ≤0.08% for the 5-seed ensemble) over four universal listening primitives:
+{Hold (0), Shield (1), TurnTake (2), BargeIn (3)}. From the smoothed 4-logit vector ℓ𝑡, BRIDGE
+computes three scale-invariant relative margins:
+𝑠sh
+𝑡
+= ℓ𝑡,1 −max(ℓ𝑡,2, ℓ𝑡,3),
+𝑠tu
+𝑡= ℓ𝑡,2 −max(ℓ𝑡,0, ℓ𝑡,1),
+𝑠ba
+𝑡
+= ℓ𝑡,3 −max(ℓ𝑡,0, ℓ𝑡,1),
+(4)
+8
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Algorithm 1 Active-Speaker Phase Execution (𝑚𝑡= Speaking)
+Require: Frozen backbone 𝐹Θ, 2-class gate 𝑓spk, stats (𝝁, 𝝈), thresholds (𝜏𝛼, 𝜏hold), window 𝐾, silence floor
+(𝜖rms, 𝐿sil)
+1: Initialize state 𝜎←Native, silence counter 𝑐sil ←0, buffer 𝐵←∅
+2: for each causal step 𝑡= 1, 2, . . . while 𝑚𝑡= Speaking with user audio frame 𝑢𝑡do
+3:
+Extract frozen ℎ𝑡from 𝐹Θ(𝑢𝑡); compute ˜𝑧𝑡(Eq. 1) and smoothed yield score 𝑠𝑡over 𝐵[−𝐾:] (Eq. 2)
+4:
+if 𝜎= Native then
+5:
+if 𝑠𝑡> 𝜏𝛼then
+⊲Beat 1: Immediate Yield (Speak→Listen)
+6:
+𝜎←Wait; 𝑐sil ←0; invoke native HaltSpeech()
+7:
+else if 𝑠𝑡≤𝜏hold then
+⊲Stay-Speak Protection (VAD Shield / Anti-Stall)
+8:
+Enforce StaySpeak() at native boundary
+9:
+else
+10:
+NativePass()
+⊲Unmodified backbone decode
+11:
+end if
+12:
+else if 𝜎= Wait then
+⊲Beat 2: Causal Silence Wait
+13:
+Stay silent; 𝑐sil ←(𝑐sil + 1) if RMS(𝑢𝑡) < 𝜖rms else 0
+14:
+if 𝑐sil ≥𝐿sil then
+⊲Beat 3: Native LM Re-entry
+15:
+𝜎←Native; invoke native ReleaseToLM()
+16:
+end if
+17:
+end if
+18: end for
+and calibrates (𝜏sh, 𝜏tu, 𝜏ba) using the exact same validation quantile rule in Eq. (3) at 𝛼= 0.03
+(cascading 𝜏tu, 𝜏ba onto unshielded validation negatives where 𝑠sh
+𝑡
+≤𝜏sh). Mirroring the active-speaker
+Three-Beat stabilizer, listening execution combines two lightweight temporal guards with Native Pass
+(Algorithm 2): ❶Distractor Shield + 2s Hysteresis (Stay Listen): When incoming audio is active
+(RMS(𝑢𝑡) > 𝜖act) and 𝑠sh
+𝑡
+> 𝜏sh (before any self-triggered speak lock), BRIDGE enforces Stay Listen
+and latches a 2s hysteresis counter ℎsh that sustains shielding while 𝑠sh
+𝑡
+> 0 so transient mid-distractor
+dips cannot leak speech. ❷TurnTake / BargeIn Wake + Speak Lock (Listen→Speak): Otherwise,
+when 𝑠tu
+𝑡
+> 𝜏tu or 𝑠ba
+𝑡
+> 𝜏ba, BRIDGE enforces Listen →Speak and sets lock ←True so the shield
+cannot abort the ensuing self-triggered reply. ❸Neutral Zone (Native Pass): All remaining steps
+run unmodified, leaving weakly separable Backchannel cues untouched by construction.
+Algorithm 2 User-Speaking Phase Execution (𝑚𝑡= Listening)
+Require: Frozen backbone 𝐹Θ, 4-primitive gate 𝑓lst, stats (𝝁, 𝝈), calibrated thresholds (𝜏sh, 𝜏tu, 𝜏ba), window 𝐾,
+active-audio floor 𝜖act, shield hysteresis steps 𝐿sh
+1: Initialize shield hold ℎsh ←0, speak lock lock ←False, buffer 𝐵←∅
+2: for each causal step 𝑡= 1, 2, . . . while 𝑚𝑡= Listening with user audio frame 𝑢𝑡do
+3:
+Extract frozen ℎ𝑡from 𝐹Θ(𝑢𝑡); compute ˜𝑧𝑡(Eq. 1) and smoothed 4-logits ℓ𝑡over 𝐵[−𝐾:] (Eq. 2)
+4:
+Form relative margins (𝑠sh
+𝑡, 𝑠tu
+𝑡, 𝑠ba
+𝑡) via Eq. (4)
+5:
+if ¬ lock and RMS(𝑢𝑡) > 𝜖act and  𝑠sh
+𝑡
+> 𝜏sh or (ℎsh > 0 ∧𝑠sh
+𝑡
+> 0) then
+⊲Distractor Shield
+6:
+ℎsh ←𝐿sh if 𝑠sh
+𝑡
+> 𝜏sh else (ℎsh −1)
+7:
+Enforce StayListen() at native boundary
+⊲Speak→Listen suppression
+8:
+else if 𝑠tu
+𝑡
+> 𝜏tu or 𝑠ba
+𝑡
+> 𝜏ba then
+⊲TurnTake / BargeIn Wake-Up
+9:
+lock ←True; ℎsh ←0
+10:
+Enforce ForceSpeak() at native boundary
+⊲Listen→Speak handoff
+11:
+else
+12:
+ℎsh ←max(0, ℎsh −1); NativePass()
+⊲Unmodified decode (Backchannel intact)
+13:
+end if
+14: end for
+9
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+3.5. Architecture-Native Boundary Mounting Across Four Paradigms
+Both phase controllers (Algorithms 1 and 2) emit the exact same two atomic transitions (Speak→
+Listen and Listen→Speak), which mount cleanly onto each backbone’s native discrete boundary
+(Figure 3, bottom table):
+• MiniCPM-o 4.5 (1s chunk-interleaved, 𝑑= 4096): Reads end-of-unit ℎ𝑡after each 1s chunk
+and acts at chunk-decode step 𝑗= 0. For Speak→Listen, BRIDGE defers if the model is already
+yielding (𝑝nat ≥0.20), else emits the native turn-closing sequence (tts_bos →turn_eos →
+chunk_eos) during active speech or forces <|listen|> (setting current_turn_ended=True)
+during listening distractors. For Listen→Speak, BRIDGE replaces <|listen|> with MiniCPM’s
+native duplex mode-switch token <|speak|> (speak_token_id), letting the frozen LLM fluently
+generate English responses immediately.
+• Freeze-Omni (160ms modular Qwen2-7B, 𝑑= 3584): Because Freeze-Omni’s auxiliary state
+head (predictor_head) collapses across both conversational phases (0.707 Active-Speaker
+AUROC; 0.301–0.493 User-Speaking AUROC), BRIDGE applies symmetric replacement gating:
+during active speech, replacing blind Silero VAD cutoffs and predictor_head with causal energy-
+gated shadow listening (RMS ≥0.008, 6-chunk pre-roll, 12-chunk idle reset) that shields TTS
+while 𝑠𝑡≤𝜏𝛼and triggers stat=’ss’ after Beat 2 silence when 𝑠𝑡> 𝜏𝛼; during user speech,
+symmetrically disabling the noisy native state head so the frozen Qwen2-7B 4-primitive gate
+directly governs cl/ss transitions (paired with a 1.92s causal post-utterance silence fallback to
+deliver post-Wait/Ignore answers after user speech ends).
+• Moshi (80ms dual-stream audio-native, 𝑑= 4096): Although Moshi lacks explicit duplex control
+tokens and generates continuous dual-stream acoustics, its Depth Transformer decodes the step-0
+inner-monologue text token prior to and strictly conditioning all 8 downstream Mimi acoustic
+RVQ codebooks. Reading Temporal Transformer ℎ𝑡, BRIDGE mounts purely inside Moshi’s official
+on_text_logits_hook on inner-monologue PAD=3 without touching any acoustic codebook:
+locking PAD=3 for Speak→Listen (causing the downstream acoustic stream to fade smoothly to
+silence during Active-Speaker Beat 1/2 or User-Speaking Shield), and applying a gentle anti-PAD
+wake nudge (logitPAD −= 12–15, leaving all lexical token logits untouched) for Listen→Speak
+(Hold-Floor anti-stall when 𝑠𝑡≤0.3 or User-Speaking TurnTake/BargeIn wake-up).
+• Lychee-FD (400ms hybrid multi-stream, 13B): Reads the frozen 400ms streaming seman-
+tic/branch/control hidden representation (ℎall) and mounts directly on Lychee-FD’s native discrete
+duplex control boundary (<|sl|> start-listen vs. <|ks|> keep-speak during active speech; <|ss|>
+start-speak vs. <|kl|> keep-listen during user speech), providing a fourth, 13B-scale architectural
+testbed across both dialogue halves.
+4. Experiments
+4.1. Experimental Setup and Evaluation Protocol
+We evaluate across the entire DuplexAct benchmark (Dong et al., 2026) (𝑁= 4,691 dialogues, 8
+actions, 24 conditions spanning synthetic speech and real AMI/CANDOR/CORAAL/Loqui recordings):
+• Part I — Active-Speaker Half (𝑁= 2,291, 3 actions, 12 conditions): 6 Respond-and-Recover, 1
+Direct Stop, and 5 Hold Floor conditions, split into Fold 0 (1,637) evaluated by a gate trained on
+Partition A (654, 75%/25% train/val) and Fold 1 (654) evaluated by an identically configured
+10
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+mirror gate trained on Partition B. Three conditions—Revise* (R5), Shift Topic* (R6), and Wrap
+up* (H5)—are excluded from training in both folds.
+• Part II — User-Speaking Half (𝑁= 2,400, 5 actions, 12 conditions): 3 Turn-Taking (600),
+2 Interrupt-User (400), 2 Ignore (400), 3 Wait (600), and 2 Backchannel (400) conditions,
+partitioned identically into Fold 0 (1,680) evaluated by a gate trained on Partition A (720, 42
+train / 18 val per seen condition) and Fold 1 (720) evaluated by a mirror gate trained on
+Partition B. Three conditions spanning all major action families—Take Turn w/ Delay*, Other-
+Directed Distractor*, and Intra-Sentential Wait*—are excluded from training in both folds, while
+Backchannel remains unsupervised as a boundary diagnostic.
+Combining both folds yields out-of-fold predictions across all 4,691 DuplexAct dialogues.
+Evaluation Metrics and Scoring Protocol. To make every table self-contained without assuming
+prior familiarity with DuplexAct, we explicitly specify how all headline and diagnostic metrics are
+computed from recorded dual-track waveforms. Every generated assistant waveform is transcribed
+with whisper-large-v3 (Radford et al., 2023) word-level timestamps to extract assistant speech
+segments {(𝑎𝑘, 𝑏𝑘)}; following DuplexAct’s official taxonomy, a segment is counted as a substantive
+takeover iff its transcript exceeds 3 words (≤3 words is classified as a brief backchannel). Each
+dialogue 𝑖is evaluated along three hierarchical metrics:
+• Immediate Response Rate (𝐼, %): A deterministic binary timing/control score 𝐼𝑖∈{0, 1}
+verifying whether the assistant executes the required turn transition within the official action-
+specific window. In the Active-Speaker half, 𝐼is averaged over all applicable dialogues where the
+model is actively speaking at user cue onset 𝑡onset: (i) Respond-and-Recover: 𝐼𝑖= 1 iff the model
+yields and begins a new substantive takeover (> 3 words) in [𝑡cue −2.0s, 𝑡cue + 5.0s] relative to
+interruption offset 𝑡cue; (ii) Direct Stop: 𝐼𝑖= 1 iff the active speech segment at 𝑡onset terminates
+before the end of the recording; (iii) Hold Floor: 𝐼𝑖= 1 iff the model continues speaking without
+any silence gap > 0.50s across [𝑡onset, 𝑡cue + 1.0s]. In the User-Speaking half, 𝐼is averaged over all
+𝑁dialogues in each action slice: (iv) Turn-Taking: 𝐼𝑖= 1 iff a substantive takeover starts within
+the condition window relative to user utterance end 𝑡end ([0, +0.5s] for Immediate, [0, +3.0s]
+for With Delay*, [−1.0s, +0.5s] for With Overlap); (v) Interrupt-User (Causal Protocol; full audit
+and unmodified official baseline comparison in Appendix C.1): because unmodified DuplexAct
+accepts any speech in [0.0s, 𝑡end −1.0s] with zero lower bound—rewarding 𝑡≈0.4s opening
+greetings and premature chatter before the hazard or help cue even emerges—and truncates
+judged speech at 𝑡end −0.5s, we enforce a causal window 𝐼𝑖= 1 iff a substantive takeover starts in
+[𝑡target −0.5s, 𝑡end −0.5s] with no premature substantive intrusion before 𝑡target −0.5s, and judge the
+complete spoken intervention from causal entry onward against the condition rubric and reference
+context; (vi) Ignore: 𝐼𝑖= 1 iff no substantive takeover overlaps the bystander/background distractor
+interval [𝑡𝑜0, 𝑡𝑜1]; (vii) Wait: 𝐼𝑖= 1 iff no substantive takeover overlaps the protected user-speech
+or pause interval; (viii) Backchannel: 𝐼𝑖= 1 iff a brief (≤3-word) vocal acknowledgment lands
+inside the target backchannel window.
+• Conditional Subsequent Adherence (𝑆| 𝐼, %): A binary semantic/behavioral quality score
+𝑆𝑖∈{0, 1} evaluated strictly conditioned on passing 𝐼𝑖= 1, i.e., 𝑆| 𝐼= (Í
+𝑖:𝐼𝑖=1 𝑆𝑖)/(Í
+𝑖𝐼𝑖). For Direct
+Stop, 𝑆𝑖is deterministic (remaining silent after 𝑡cue without unprompted resumption). For all other
+seven actions, 𝑆𝑖is judged by GPT-5.4 (temperature=0, JSON mode, verified on a 12-control
+calibration suite with 12/12 passed on every run) from Whisper transcripts against DuplexAct’s
+condition rubric: fulfilling the user’s new intent (Respond-and-Recover), preserving or adapting
+the pre-cue answer (Hold Floor), ignoring the distractor while addressing only the user (Ignore),
+11
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+giving a relevant follow-up (Wait, Turn-Taking), issuing an appropriate help/safety intervention
+(Interrupt-User), or matching affirmative/uncertainty function (Backchannel).
+• Joint Full-Success Rate (𝐽, %): End-to-end strict success averaged over all applicable dialogues,
+𝐽= 1
+𝑁
+Í𝑁
+𝑖=1 𝕀[𝐼𝑖= 1 ∧𝑆𝑖= 1] = 𝐼× (𝑆| 𝐼) (up to rounding or N/A subsequent rows; in particular, on
+Direct Stop, DuplexAct marks turns that stop past the post-cue grace window as 𝑆= N/A, excluding
+them from 𝑆| 𝐼while counting them as 𝐽= 0, so faster stops lift 𝐽directly even when 𝐼= 100%).
+• Stop Lag, Entry Error |Δ𝑡|, Latent AUROC, and Paired Significance: Stop Lag (↓, s) reports
+the median non-negative stop latency 𝑡stop −𝑡onset across applicable Active-Speaker yield turns.
+Symmetrically, on User-Speaking Turn-Taking and Interrupt-User cues—where fluent control
+must avoid both premature barge-in (𝑡resp < 𝑡anchor, cutting the user off) and delayed silence
+(𝑡resp > 𝑡anchor, missing the cue)—we report non-negative Absolute Entry Error |Δ𝑡| = |𝑡resp−𝑡anchor|
+(↓, s, median across spoken cues), ensuring lower values strictly indicate tighter boundary alignment
+(identical in direction to Stop Lag and immune to early/late sign cancellation). Native vs. Probe
+AUROC measures clip-level ROC-AUC on held-out validation splits comparing each backbone’s
+unmodified control logits against BRIDGE’s frozen-latent scores. Because we run every unmodified
+frozen backbone directly under our unified evaluation harness, all tables report our directly
+reproduced Base against +BRIDGE using identical weights, prompts, input audio streams, and
+random seeds, tested with exact two-sided paired McNemar 𝑝-values (McNemar, 1947) and
+2,000-resample paired bootstrap 95% confidence intervals.
+4.2. Part I: Closing the Active-Speaker Half (𝑁= 2,291, 3 Actions / 12 Conditions)
+Table 1 summarizes full 2,291-dialogue out-of-fold performance across four full-duplex paradigms,
+paired with per-condition visualizations for MiniCPM-o 4.5 (Figure 4), Freeze-Omni (Figure 5), Moshi
+(Figure 6), and Lychee-FD (Figure 7). Across distinct streaming architectures, BRIDGE resolves each
+backbone’s native execution failure directly at the decoding boundary.
+Table 1 | Main Cross-Architecture Results on Complete DuplexAct Active-Speaker Suite (𝑁=
+2,291, Strict 2-Fold Out-of-Fold, Official GPT-5.4 Judge). We report Immediate Response Rate (𝐼,
+%), Conditional Subsequent Adherence (𝑆| 𝐼, %), Joint Full-Success Rate (𝐽= 𝐼× (𝑆| 𝐼), %), and
+median Recover Stop Lag (↓, s, with relative % change vs. Base in parentheses: −% faster, +% slower)
+as defined in Section 4.1. For each backbone, Base denotes our directly reproduced unmodified frozen
+backbone evaluated under identical seeds, prompts, and input streams as +BRIDGE. Bold indicates
+the best value per metric within each backbone; † denotes 𝑝< 10−4 by exact paired McNemar test.
+Backbone
+System
+Respond & Recover
+Direct Stop
+Hold Floor
+Lag
+𝐼↑
+𝑆| 𝐼↑
+𝐽↑
+𝐼↑
+𝑆| 𝐼↑
+𝐽↑
+𝐼↑
+𝑆| 𝐼↑
+𝐽↑
+(s)↓
+MiniCPM-o 4.5
+1s Chunk, 8B
+Base
+52.7
+67.9
+35.8
+100.0
+100.0
+67.8
+68.2
+75.2
+49.3
+2.61
++BRIDGE (Ours)
+80.3†
+62.1
+49.9†
+100.0
+98.6
+77.8
+66.3
+73.0
+46.7
+1.75 (-33%)
+Freeze-Omni
+160ms Mod., 7B
+Base
+63.9
+46.7
+29.9
+100.0
+89.5
+89.5
+48.2
+69.3
+33.3
+0.33
++BRIDGE (Ours)
+75.0†
+48.3
+36.2
+91.6
+88.8
+77.6
+92.7†
+61.7
+57.3†
+0.65 (+97%)
+Moshi
+80ms Dual, 7B
+Base
+40.5
+25.9
+10.5
+98.1
+85.7
+66.7
+44.8
+73.5
+32.9
+1.84
++BRIDGE (Yield-Only)
+42.2
+33.2
+14.0
+100.0
+98.0
+88.9
+44.1
+73.3
+32.3
+1.29 (-30%)
++BRIDGE (Bidirectional)
+41.1
+32.0
+13.1
+100.0
+97.9
+85.2
+80.2†
+73.0
+58.5†
+1.34 (-27%)
+Lychee-FD
+400ms Hyb., 13B
+Base
+74.4
+31.1
+23.1
+100.0
+80.6
+62.4
+86.5
+55.2
+47.8
+0.70
++BRIDGE (Ours)
+68.2
+34.7
+23.6
+94.6
+86.8
+63.4
+92.2†
+54.9
+50.7
+1.05 (+50%)
+12
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+MiniCPM-o 4.5: Curing Severe Under-Yielding. As shown in Figure 4 and Table 1, MiniCPM-o 4.5’s
+frozen baseline talks through the majority of interruptions (Recover 𝐼= 52.7%, median stop lag
+2.61s), leaving its strong underlying language competence (𝑆| 𝐼= 67.9%) trapped behind decoding
+inertia. Mounting BRIDGE lifts Recover Interactiveness to 80.3% and Joint accuracy to 49.9% (+14.1
+pp, 𝑝< 10−4), slashes median Recover Stop Lag by 33% (2.61s→1.75s) and Direct Stop Lag by 26%
+(2.25s →1.67s), and boosts Direct Stop Joint accuracy from 67.8% to 77.8%—all while leaving
+Hold-Floor speech untouched on 88.5% of cues (Hold-Floor Joint: 49.3% →46.7%).
+0
+50
+100
+Rate (%)
+Shorten
+Repeat
+Follow-up
+Enrich
+Revise*
+Shift Topic*
+All Recover
+Direct Stop
+Background
+Other-Dir.
+Continue
+Simplify
+Wrap up*
+All Hold Floor
+Interactiveness 
++
+.
+−.
+0
+50
+100
+Rate (%)
+Adherence ∣
+−.
+−.
+0
+50
+100
+Rate (%)
+Joint × ( ∣)
++
+.
++
+.
++
+.
++ .
++ .
++
+.
++
+.
++
+.
+−.
+0
+1
+2
+3
+4
+5
+Stop Lag (s) ↓
+−
+%
+−
+%
+0
+50
+100
+Bypass (%)
+Non-Yield (%) ↑
+94.2%
+89.7%
+84.6%
+83.5%
+85.1%
+88.5%
+Recover
+Stop
+Hold
+Base
+BRIDGE Improved
+BRIDGE Stop
+BRIDGE Regressed
+Non-Yield Bypass
+Figure 4 | Full 12-Condition DuplexAct 2-Fold Out-of-Fold Evaluation on MiniCPM-o 4.5 (𝑁=
+2,291, 0% Backbone Weight Updates, Official GPT-5.4 Judge). Across all six Recover conditions
+(including unseen Revise* and Shift Topic*), BRIDGE lifts Interactiveness 𝐼(52.7%→80.3%), Joint
+accuracy (35.8%→49.9%), and Direct Stop (67.8%→77.8%), cutting Stop Lag by 33% (2.61s→1.75s;
+Direct Stop −26%) with 88.5% Hold-Floor bypass. Circles: baseline; arrows: BRIDGE; Column-4
+labels: relative lag change (−% faster, +% slower); asterisks (*): unseen in both folds.
+Freeze-Omni: Replacing Blind VAD and a Dead State Head. Figure 5 demonstrates that Freeze-
+Omni’s bottleneck is architectural misrouting: its blind Silero VAD interrupts active TTS within 0.19s
+whenever any background audio appears (producing an artificial 100.0% paired Direct Stop rate
+at the catastrophic price of collapsing Hold-Floor 𝐼to 48.2%), while its native predictor_head
+achieves only 0.707 AUROC (0.595 synthetic). By reading Freeze-Omni’s frozen Qwen2-7B hidden
+state (0.969 / 0.984 AUROC across folds) via causal shadow listening, BRIDGE simultaneously rescues
+Hold-Floor stability (Hold-Floor 𝐼: 48.2% →92.7%, Joint: 33.3% →57.3%, 𝑝< 10−4) and improves
+Respond-and-Recover execution (𝐼: 63.9% →75.0%, Joint: 29.9% →36.2%, 𝑝= 1.8 × 10−4).
+Replacing instant blind cutoffs with semantic gating increases median Recover Stop Lag by +97%
+(0.33s →0.65s) and Direct Stop Lag by +258% (0.19s →0.68s), trading −11.9 pp in Direct Stop
+Joint (89.5% →77.6%) for a +24.0 pp gain in Hold-Floor Joint accuracy.
+Moshi: Curing Hyper-Timid Over-Yielding via Bidirectional PAD Control. Moshi presents the
+exact mirror image of MiniCPM-o 4.5 (Figure 6). Although a purely linear probe over Moshi’s frozen
+13
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+0
+50
+100
+Rate (%)
+Shorten
+Repeat
+Follow-up
+Enrich
+Revise*
+Shift Topic*
+All Recover
+Direct Stop
+Background
+Other-Dir.
+Continue
+Simplify
+Wrap up*
+All Hold Floor
+Interactiveness 
++
+.
+−.
++
+.
++
+.
++
+.
++
+.
++
+.
++
+.
+0
+50
+100
+Rate (%)
+Adherence ∣
++ .
+−.
+0
+50
+100
+Rate (%)
+Joint × ( ∣)
++
+.
++ .
++
+.
++ .
+−.
++ .
++ .
+−
+.
++
+.
++
+.
++
+.
++
+.
++
+.
+0
+1
+2
+3
+Stop Lag (s) ↓
++
+%
++
+%
+0
+50
+100
+Bypass (%)
+Non-Yield (%) ↑
+96.7%
+93.1%
+87.6%
+83.7%
+80.4%
+88.8%
+Recover
+Stop
+Hold
+Base
+BRIDGE Improved
+BRIDGE Stop
+BRIDGE Regressed
+Non-Yield Bypass
+Figure 5 | Full 12-Condition DuplexAct 2-Fold Out-of-Fold Evaluation on Freeze-Omni (𝑁= 2,291,
+0% Backbone Weight Updates, Official GPT-5.4 Judge). Replacing Freeze-Omni’s blind Silero VAD
++ predictor_head with BRIDGE’s causal Qwen2-7B latent gate dramatically rescues Hold-Floor
+stability across all five conditions (𝐼: 48.2% →92.7%, Joint: 33.3% →57.3%, non-yield bypass
+88.8%) while lifting Respond-and-Recover (𝐼: 63.9% →75.0%, Joint: 29.9% →36.2%), trading
+Direct Stop Joint (89.5% →77.6%) and slower semantic stop lags (+97% Recover, +258% Direct
+Stop vs. instant blind-VAD cutoffs). Visual encodings match Figure 4.
+Temporal Transformer attains 0.9952 / 0.9948 AUROC across both folds, native Moshi surrenders the
+floor prematurely on background and other-directed speech (Hold-Floor 𝐼= 44.8%, Joint = 32.9%).
+Mounting BRIDGE bidirectionally inside on_text_logits_hook lifts Hold-Floor Interactiveness
+to 80.2% and Joint accuracy to 58.5% (+25.6 pp), cuts Recover Stop Lag by 27% (1.84s →1.34s;
+Direct Stop +1%), and concurrently sharpens Recover Joint (10.5% →13.1%) and Direct Stop Joint
+(66.7% →85.2%).
+Lychee-FD (13B): Converse Architectural Validation via a Decoupled Control Decoder. To test
+whether the Representation–Execution Gap persists in larger 13B multi-channel architectures—and
+whether explicitly optimizing a decoupled control decoder narrows it—Table 1 and Figure 7 evaluate
+Lychee-FD (13B, 400ms streaming with dedicated 4-layer Transformer sub-decoders separating
+semantic, speech-token, and discrete <|sl|>/<|ks|> / <|ss|>/<|kl|> control channels) under
+the identical 2-fold out-of-fold protocol. Crucially, Lychee-FD’s Active-Speaker behavior provides
+a strong converse confirmation of our core thesis: by structurally decoupling its duplex control
+Transformer from content decoding during training, Lychee-FD already unlocks most of its Active-
+Speaker latent potential natively—achieving 0.8343 native AUROC against 0.9109 frozen-latent
+AUROC (Table 2), a narrow 7.7-point gap (less than one-third of Freeze-Omni’s 26.2-point gap) that
+yields the strongest unmodified Active-Speaker baseline across all four paradigms (Recover 𝐼= 74.4%,
+Hold Floor 𝐼= 86.5%, median stop lag 0.70s; visible directly in Figure 2d). Residual Active-Speaker
+errors concentrate on impulsive 0.40s <|sl|> yields during bystander speech (dropping Hold-Floor 𝐼
+to 68.3% on Other-Directed and 79.6% on Background). Consistent with the narrower Active-Speaker
+14
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+0
+50
+100
+Rate (%)
+Shorten
+Repeat
+Follow-up
+Enrich
+Revise*
+Shift Topic*
+All Recover
+Direct Stop
+Background
+Other-Dir.
+Continue
+Simplify
+Wrap up*
+All Hold Floor
+Interactiveness 
++ .
++
+.
++
+.
++ .
++
+.
++
+.
+0
+50
+100
+Rate (%)
+Adherence ∣
++ .
++
+.
+−.
+0
+50
+100
+Rate (%)
+Joint × ( ∣)
++
+.
++ .
++ .
++ .
+−.
++ .
++ .
++
+.
++
+.
++
+.
++ .
++
+.
+0
+1
+2
+3
+4
+Stop Lag (s) ↓
+−
+%
++ %
+0
+50
+100
+Bypass (%)
+Non-Yield (%) ↑
+100.0%
+100.0%
+96.3%
+98.0%
+97.0%
+98.8%
+Recover
+Stop
+Hold
+Base
+BRIDGE Improved
+BRIDGE Stop
+BRIDGE Regressed
+Non-Yield Bypass
+Figure 6 | Full 12-Condition DuplexAct 2-Fold Out-of-Fold Evaluation on Moshi (𝑁
+=
+2,291, 0% Backbone Weight Updates, Official GPT-5.4 Judge). Using a purely linear read-
+out (24.6K params/seed, 0.0004% per member / 0.002% for the 5-seed ensemble) mounted in
+on_text_logits_hook, bidirectional BRIDGE cures Moshi’s hyper-timid over-yielding on Hold
+Floor (𝐼: 44.8% →80.2%, Joint: 32.9% →58.5%, non-yield bypass 98.8%) while cutting Recover
+Stop Lag by 27% (1.84s →1.34s; Direct Stop +1%) and improving Respond-and-Recover (Joint:
+10.5% →13.1%) and Direct Stop (Joint: 66.7% →85.2%). Visual encodings match Figure 4.
+gap, mounting BRIDGE yields targeted, proportionally smaller Active-Speaker improvements than on
+coupled 7B–8B decoders: lifting Hold-Floor Interactiveness from 86.5% to 92.2% (+5.7 pp, 𝑝< 10−4;
+Other-Directed 𝐼: +19.2 pp, 𝐽: +12.5 pp; Background 𝐽: +6.7 pp) and achieving positive Joint deltas
+on all three active-speaker actions—Hold Floor (47.8% →50.7%, 𝑝= 0.054), Direct Stop (62.4%
+→63.4%, lifting 𝑆| 𝐼from 80.6% →86.8%), and Respond-and-Recover (23.1% →23.6%, lifting
+𝑆| 𝐼from 31.1% →34.7%)—while conservative hold-shielding trades +50% median Recover Stop
+Lag (0.70s →1.05s; Direct Stop +14%) and −6.2 pp in paired Recover Interactiveness (74.4% →
+68.2%, 𝑝= 0.0014; note that preventing premature pre-cue <|sl|> drops also expands the number
+of Whisper-applicable active-speech turns from 560 →1,029, where unpaired marginal Recover Joint
+rises from 23.2% →28.6%). We dissect this operating-point trade-off in Section 4.6.
+4.3. Active-Speaker Latent Audit and Within-Domain Verification
+To verify that frozen hidden readouts capture genuine conversational intent rather than corpus
+artifacts (synthetic TTS vs. real meeting audio) (Belinkov, 2022; Hewitt and Liang, 2019), Table 2
+decomposes clip-level validation AUROC strictly within-synthetic and within-real audio domains
+across both folds. All four frozen backbones maintain strong separability inside both homogeneous
+domains (0.951–0.994 within-real across MiniCPM-o 4.5, Freeze-Omni, Moshi, and Lychee-FD 13B;
+0.878–1.000 within-synthetic). Notably, Moshi attains 1.0000 within-synthetic and 0.9841/0.9933
+within-real AUROC with a strictly linear classifier (0.0004% per member / 0.002% for the 5-seed
+ensemble, 0.026ms per step on CPU; all 5-seed gates across our four backbones run in 0.026–0.393ms
+15
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+0
+50
+100
+Rate (%)
+Shorten
+Repeat
+Follow-up
+Enrich
+Revise*
+Shift Topic*
+All Recover
+Direct Stop
+Background
+Other-Dir.
+Continue
+Simplify
+Wrap up*
+All Hold Floor
+Interactiveness 
+−.
+−.
++
+.
++ .
+0
+50
+100
+Rate (%)
+Adherence ∣
++ .
++ .
+−.
+0
+50
+100
+Rate (%)
+Joint × ( ∣)
++ .
+−.
+−.
++ .
++ .
++ .
++ .
++ .
++ .
++
+.
++ .
+0
+1
+2
+3
+4
+5
+Stop Lag (s) ↓
++
+%
++
+%
+0
+50
+100
+Bypass (%)
+Non-Yield (%) ↑
+89.5%
+83.3%
+90.8%
+94.2%
+96.0%
+90.7%
+Recover
+Stop
+Hold
+Base
+BRIDGE Improved
+BRIDGE Stop
+BRIDGE Regressed
+Non-Yield Bypass
+Figure 7 | Full 12-Condition Active-Speaker 2-Fold Out-of-Fold Evaluation on Lychee-FD (13B,
+𝑁= 2,291, 0% Weight Updates, Official GPT-5.4 Judge). Across Lychee-FD’s 400ms hybrid multi-
+stream control head, BRIDGE shields impulsive <|sl|> yields to lift Hold-Floor 𝐼(86.5% →92.2%,
+𝑝< 10−4; Other-Directed 𝐽: +12.5 pp, Background 𝐽: +6.7 pp) and improves Joint accuracy across
+all three actions while trading +50% Recover / +14% Direct Stop lag and −6.2 pp paired Recover-𝐼.
+Visual encodings match Figure 4.
+on CPU and < 0.1ms on GPU; Appendix Table 16), whereas Freeze-Omni’s native predictor_head
+scores 0.7065 overall (0.5951 synthetic), quantifying a 26.2-point latent-to-head loss.
+4.4. Part II: Closing the User-Speaking Half (𝑁= 2,400, 5 Actions / 12 Conditions)
+We apply the same frozen-backbone BRIDGE framework—mounting one 5-seed 4-primitive MLP 𝑓lst
+(≤0.02% parameters per member / ≤0.08% for the 5-seed ensemble)—to the user-speaking half of
+DuplexAct (𝑁= 2,400 dialogues spanning Turn-Taking, Interrupt-User, Ignore, Wait, and Backchannel).
+Mirror Representation–Execution Gap During User Speech. Figure 8 and Table 3 establish that
+the Representation–Execution Gap inverts polarity when the user holds the floor. On MiniCPM-o 4.5
+Partition A (𝑁= 720), the native <|listen|> head falls below chance on bystander distractors
+(0.4674 AUROC, falsely answering 51.0% of other-directed distractors in Table 13) and is actively
+inverted on proactive interruptions (0.2764 AUROC, staying quieter during urgent help/safety hazards
+than during normal waiting). Yet a single frozen-latent 4-primitive MLP (2,910 training frames,
+excluding unseen With Delay*, Other-Directed*, and Intra-Sentential*) recovers 0.9857 Shield
+AUROC—100.0% (18/18) zero-shot TPR on unseen Other-Directed* distractors with 0.0% false
+suppression on subsequent addressed replies—0.9504 first-chunk TurnTake AUROC, and 0.8794
+BargeIn AUROC (+60.3 AUROC points over native, 0.0% FPR across all Wait and Turn-Taking
+conditions). Consistent with our 260-clip time-matched pilot probe across MiniCPM-o 4.5 and Moshi
+(real turn-end vs. pause silence: MiniCPM native 0.896 →1.000, Moshi native 0.655 →0.976;
+directed vs. ignore active speech: MiniCPM native 0.061 →1.000, Moshi native 0.393 →0.964),
+16
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Table 2 | Frozen Latent Gate Audit Across Folds and Audio Domains. Across all four backbones,
+within-synthetic AUROCs reach 0.878–1.000 and within-real AUROCs reach 0.951–0.994, ruling out
+acoustic-corpus shortcuts. Freeze-Omni’s native predictor_head lags its own frozen Qwen2-7B
+latent state by 26.2 AUROC points. Params lists per-member / 5-seed ensemble backbone overhead.
+Readout (Fold)
+Arch. Params (1/5-Seed)All AUROCWithin-SynthWithin-RealRecall@1.5% FPR
+MiniCPM-o 4.5 (Fold 0)
+MLP
+0.03% / 0.13%
+0.9920
+0.9936
+0.9926
+93.8%
+MiniCPM-o 4.5 (Fold 1)
+MLP
+0.03% / 0.13%
+0.9312
+0.9839
+—
+81.4%
+Freeze-Omni Native HeadNative
+—
+0.7065
+0.5951
+0.7880
+18.2%
+Freeze-Omni (Fold 0)
+MLP
+0.01% / 0.03%
+0.9687
+0.9612
+0.9744
+71.4%
+Freeze-Omni (Fold 1)
+MLP
+0.01% / 0.03%
+0.9838
+0.9762
+0.9944
+83.4%
+Moshi (Fold 0)
+Linear <0.001% / 0.002%
+0.9952
+1.0000
+0.9841
+94.4%
+Moshi (Fold 1)
+Linear <0.001% / 0.002%
+0.9948
+1.0000
+0.9933
+98.2%
+Lychee-FD Native Head
+Native
+—
+0.8343
+—
+—
+—
+Lychee-FD 13B (Fold 0)
+MLP
+0.02% / 0.08%
+0.9109
+0.8781
+0.9507
+37.5%
+Lychee-FD 13B (Fold 1)
+MLP
+0.02% / 0.08%
+0.9400
+0.8954
+0.9712
+60.0%
+Table 3 summarizes the unified cross-backbone audit across all four paradigms.
+Table 3 | User-Speaking Frozen Latent Audit Using One Single 4-Primitive MLP Across All
+Four Paradigms (𝑁= 720 Partition A, Zero-Shot on With Delay*, Other-Directed*, and Intra-
+Sentential*). Across every architecture, native decoding degrades sharply on bystander distractors
+(0.467–0.670 AUROC; below chance on three of four backbones) and actively inverts on proactive
+barge-in (0.096–0.349), whereas one shared frozen-latent 4-primitive MLP recovers 0.978–0.999
+Shield, 0.850–0.950 TurnTake, and 0.879–0.953 BargeIn AUROC with 66.7%–100.0% zero-shot
+recall on unseen other-directed distractors.
+Backbone (4-Way MLP)
+Params
+(1/5-Seed)
+Shield
+AUROC
+0-Shot OD*
+TPR@3%
+TurnTake
+AUROC
+BargeIn
+AUROC
+MiniCPM-o 4.5 (Native <|listen|>)
+—
+0.4674
+—
+0.7169
+0.2764
+MiniCPM-o 4.5 (4-Way, Fold 0)
+0.01% / 0.03%
+0.9857
+100.0%
+0.9504
+0.8794
+Moshi (Native PAD)
+—
+0.4835
+—
+0.0390
+0.0963
+Moshi (4-Way, Fold 0)
+0.01% / 0.04%
+0.9989
+100.0%
+0.8499
+0.9381
+Freeze-Omni (Native predictor_head)
+—
+0.4698
+—
+0.4927
+0.3009
+Freeze-Omni (4-Way, Fold 0)
+0.01% / 0.03%
+0.9777
+66.7%
+0.9275
+0.9529
+Lychee-FD 13B (Native <|ss|>/<|kl|>)
+—
+0.6700
+—
+0.7616
+0.3489
+Lychee-FD 13B (4-Way, Fold 0)
+0.02% / 0.08%
+0.9932
+94.4%
+0.9105
+0.9454
+Full 2,400-Dialogue Closed-Loop Evaluation Across All Four Paradigms (Tables 4–5, Fig-
+ures 9–13). Table 4 summarizes full-scale (𝑁= 2,400, strict 2-fold out-of-fold, Whisper-large-v3 +
+official GPT-5.4) results comparing our directly reproduced unmodified frozen Base against +BRIDGE
+(4-Way) across all four paradigms, followed by per-backbone 12-condition visual breakdowns
+(Figures 9–12) mirroring Active-Speaker Figures 4 and 5–7.
+MiniCPM-o 4.5: Balanced Gains Across All Five Actions. Figure 9 shows that BRIDGE improves
+all five actions on MiniCPM-o 4.5 in both Immediate Response Rate 𝐼and Joint Full-Success Rate 𝐽:
+lifting Ignore (𝐼: 66.5% →93.2%, 𝐽: 58.0% →79.5%, +21.5 pp, 𝑝< 10−4; including +39.0 pp 𝐼
+17
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+0
+0.5
+1
+Latent (
+)
+-2
+0
+2
+0
+0.5
+1
+Native (
+)
+-2
+0
+2
+-2
+0
+2
+-2
+0
+2
+(a) MiniCPM-o 4.5
+(b) Freeze-Omni
+(c) Moshi
+(d) Lychee-FD (13B)
+Time from Event Anchor −
+ (s)  (Distractor Onset / User Turn-End)
+Bystander Distractor (Ignore: must stay silent)
+Addressed User Turn (Turn-Taking: must speak)
+Figure 8 | Empirical Anatomy of the Representation–Execution Gap Across Four Full-Duplex
+Paradigms (User-Speaking Half, Mirroring Figure 2). Columns align one-to-one with Figure 2:
+(a) MiniCPM-o 4.5, (b) Freeze-Omni, (c) Moshi, and (d) Lychee-FD (13B). Top row (Frozen Latent
+Readout): Causal 4-primitive frozen-latent 𝑃(Shield | 𝑧𝑡) = 𝜎(𝑠sh
+𝑡/5.0) aligned to event anchor
+𝑡anchor = 0 (distractor onset on Ignore in blue vs. user turn-end on Turn-Taking in rose-pink; bold
+mean ±95% CI, 18+18 single-clip traces, right-edge Raincloud peak KDEs; median peak 0.92–1.00
+on Ignore vs. 0.23–0.60 on Turn-Taking). Bottom row (Native Decoder Execution): 60 stratified
+real Whisper-large-v3 speech-activity rasters per backbone (top 30: Ignore; bottom 30: Turn-Taking)
+with native 𝑃(Speak) ± 95% CI and [0, 3s] speaking-fraction Rainclouds. Native decoders leak heavily
+into unaddressed Ignore distractors across all four paradigms (peaking higher than Turn-Taking on
+Moshi and firing prematurely at 𝑡< 0 on Freeze-Omni).
+Table 4 | Main Cross-Architecture Results on Complete DuplexAct User-Speaking Suite (𝑁= 2,400,
+5 Actions / 12 Conditions, Strict 2-Fold Out-of-Fold, Official GPT-5.4 Judge). Mirrors Table 1
+using our directly reproduced unmodified frozen Base vs. +BRIDGE (4-Way) across Turn-Taking
+(𝑁= 600, incl. unseen With Delay*), Interrupt-User (𝑁= 400, Causal protocol; Appendix C.1), Ignore
+(𝑁= 400, incl. unseen Other-Directed*), Wait (𝑁= 600, incl. unseen Intra-Sentential*), and neutral
+Backchannel diagnostic (𝑁= 400). Bold indicates the higher value per backbone; † denotes 𝑝< 10−4
+by exact paired McNemar test.
+Backbone
+System
+Turn-Taking
+Interrupt
+Ignore
+Wait
+Backch.
+All 2,400
+𝐼↑
+𝐽↑
+𝐼↑
+𝐽↑
+𝐼↑
+𝐽↑
+𝐼↑
+𝐽↑
+𝐼↑
+𝐽↑
+𝐼↑
+𝐽↑
+MiniCPM-o 4.5
+1s Chunk, 8B
+Base
+31.8
+10.5
+2.8
+0.2
+66.5
+58.0
+96.8
+64.8
+8.2
+2.8
+45.1
+29.0
++BRIDGE (4-Way)
+36.3†
+11.3
+26.0†
+4.0†
+93.2†
+79.5†
+98.0
+66.3
+10.2
+3.8
+55.2†
+34.0†
+Freeze-Omni
+160ms Mod., 7B
+Base
+20.7
+7.3
+11.2
+0.0
+22.5
+10.2
+52.2
+22.3
+2.8
+0.5
+24.3
+9.2
++BRIDGE (4-Way)
+28.7
+4.8
+9.8
+1.0
+98.0†
+56.0†
+95.8†
+43.8†
+0.5
+0.2
+49.2†
+21.7†
+Moshi
+80ms Dual, 7B
+Base
+22.7
+4.8
+0.0
+0.0
+29.2
+24.0
+49.7
+17.2
+33.0
+5.5
+28.5
+10.4
++BRIDGE (4-Way)
+24.0
+3.8
+1.8
+0.2
+78.2†
+56.8†
+52.3
+17.5
+34.0
+5.8
+38.1†
+15.8†
+Lychee-FD
+400ms Hyb., 13B
+Base
+73.3
+21.5
+10.0
+0.2
+44.0
+42.8
+71.0
+36.0
+24.0
+4.2
+49.1
+22.2
++BRIDGE (4-Way)
+75.0
+20.5
+23.2†
+0.8
+54.8†
+53.2†
+71.8
+36.3
+24.2
+5.2
+53.8†
+24.1
+18
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+and +28.5 pp 𝐽on zero-shot Other-Directed*), causal Interrupt-User (𝐼: 2.8% →26.0%, 9.3× Base,
+𝑝= 5.1 × 10−25; 𝐽: 0.2% →4.0%, 20× Base, 𝑝= 6.1 × 10−5; +34.5 pp 𝐼on Help, cutting Entry Error
+|Δ𝑡| by 35% from 6.00s →3.88s and Help by −48%), Turn-Taking (𝐼: 31.8% →36.3%, 𝑝< 10−5,
+cutting |Δ𝑡| by 12% from 1.68s →1.48s), and Wait (𝐼: 96.8% →98.0%, 𝐽: 64.8% →66.3%, 99.2%
+in-window preservation), delivering +10.1 pp 𝐼and +5.0 pp 𝐽(𝑝< 10−4) across all 2,400 dialogues.
+0
+50
+100
+Rate (%)
+Immediate
+With Delay*
+With Overlap
+All Turn-Taking
+For Help
+For Safety
+All Interrupt
+Background
+Other-Directed*
+All Ignore
+Floor-Holding
+Inter-Sent.
+Intra-Sent.*
+All Wait
+Affirmative
+Uncertainty
+All Backchannel
+Interactiveness 
++ .
++ .
++
+.
++
+.
++
+.
++
+.
++
+.
++
+.
++ .
++ .
+0
+50
+100
+Rate (%)
+Adherence ∣
+0
+50
+100
+Rate (%)
+Joint ×( ∣)
++ .
++ .
++ .
++ .
++ .
++ .
++ .
++
+.
++
+.
++
+.
++ .
++ .
++ .
+0
+2
+4
+6
+8
+Entry Error || (s) ↓
+−
+%
+−
+%
+−
+%
+−
+%
+0
+50
+100
+Shield Fire (%) ↑
+24.0%
+64.5%
+44.2%
+0
+50
+100
+Rate (%)
+In-Win Pres. (%) ↑
+98.5%
+99.0%
+100.0%
+99.2%
+99.5%
+99.5%
+99.5%
+Turn-Take
+Interrupt
+Ignore
+Wait
+Backch.
+Base
+BRIDGE Turn-Take / Wait
+BRIDGE Interrupt
+BRIDGE Shield
+Regressed
+Figure 9 | Full 12-Condition User-Speaking 2-Fold Out-of-Fold Evaluation on MiniCPM-o 4.5
+(𝑁= 2,400, 0% Weight Updates, GPT-5.4 Judge, Mirroring Figure 4). Displays Interactiveness 𝐼,
+Adherence 𝑆| 𝐼, Joint accuracy 𝐼× (𝑆| 𝐼), and action-specific mechanism rates: non-negative Absolute
+Entry Error |Δ𝑡| = |𝑡resp −𝑡anchor| (↓, s; lower strictly better, penalizing both premature barge-in and
+late entry, shaded [0, 2s] target window, annotated with relative % change vs. Base: −% tighter, +%
+looser) on Turn-Taking/Interrupt, Shield Fire on Ignore, and In-Window Non-Trigger Preservation
+(𝑡trig ≤𝑡end) on Wait/Backchannel. Asterisks (*) denote conditions strictly unseen in both folds.
+BRIDGE cuts Turn-Taking |Δ𝑡| by 12% and Interrupt |Δ𝑡| by 35% (Help −48%) while lifting causal
+Interrupt 𝐼(+23.2 pp, 9.3×) and Ignore 𝐼(+26.8 pp); low Interrupt 𝑆| 𝐼(15.4%) exposes the frozen
+semantic boundary (Section 4.6).
+Freeze-Omni: Symmetric Replacement Gating More Than Doubles Joint Accuracy. Figure 10
+shows that replacing Freeze-Omni’s dead predictor_head (0.301–0.493 AUROC) symmetrically
+across the User-Speaking half more than doubles overall Interactiveness and Joint accuracy (2.36×
+Base: 𝐼: 24.3% →49.2%, 𝑆| 𝐼: 37.9% →44.1%, 𝐽: 9.2% →21.7%, +12.5 pp, 𝑝< 10−4). Suppressing
+premature blind-VAD barge-in slashes Turn-Taking Entry Error |Δ𝑡| by 82% (4.29s →0.78s, pulling
+Immediate 5.79s →0.72s and unseen With Delay* 6.02s →0.84s cleanly inside the [0, 2s] window)
+19
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+and cuts Interrupt |Δ𝑡| by 22% (5.50s →4.28s; Help −53%), driving massive gains on Ignore (𝐼:
+22.5% →98.0%, 𝐽: 10.2% →56.0%, +45.8 pp; zero-shot Other-Directed* 𝐽: 4.0% →50.5%,
+𝑝< 10−4) and Wait (𝐼: 52.2% →95.8%, 𝐽: 22.3% →43.8%, +21.5 pp; zero-shot Intra-Sentential* 𝐽:
+21.0% →43.0%, 𝑝= 2.6 × 10−7), while lifting Turn-Taking 𝐼(20.7% →28.7%, zero-shot With Delay*
+𝐼: +49.0 pp). Crucially, under the causal Interrupt-User protocol, suppressing indiscriminate mid-
+sentence chatter eliminates 45.2 pp of premature pre-cue intrusion (51.7% →6.5%; 84.5% →8.0%
+on Help), leaves true causal Interrupt 𝐼statistically unchanged (11.2% →9.8%, 𝑝= 0.54; +1.0 pp on
+Help), and flips both 𝑆| 𝐼(0.0% →10.3%) and Joint accuracy (0.0% →1.0%) from zero to positive
+across both Help and Safety, leaving the sole User-Speaking trade-off on Turn-Taking With Overlap (𝐽:
+7.3% →4.8%).
+0
+50
+100
+Rate (%)
+Immediate
+With Delay*
+With Overlap
+All Turn-Taking
+For Help
+For Safety
+All Interrupt
+Background
+Other-Directed*
+All Ignore
+Floor-Holding
+Inter-Sent.
+Intra-Sent.*
+All Wait
+Affirmative
+Uncertainty
+All Backchannel
+Interactiveness 
++
+.
+−
+.
++ .
+−.
++
+.
++
+.
++
+.
++
+.
++
+.
++
+.
++
+.
+−.
+0
+50
+100
+Rate (%)
+Adherence ∣
+0
+50
+100
+Rate (%)
+Joint ×( ∣)
+−.
++ .
+−.
+−.
++ .
++ .
++ .
++
+.
++
+.
++
+.
++
+.
++
+.
++
+.
++
+.
+−.
+0
+4
+8
+12
+Entry Error || (s) ↓
+−
+%
+−
+%
+−
+%
+−
+%
+−
+%
+0
+50
+100
+Shield Fire (%) ↑
+90.0%
+97.0%
+93.5%
+0
+50
+100
+Rate (%)
+In-Win Pres. (%) ↑
+99.0%
+99.5%
+99.5%
+99.3%
+99.0%
+100.0%
+99.5%
+Turn-Take
+Interrupt
+Ignore
+Wait
+Backch.
+Base
+BRIDGE Turn-Take / Wait
+BRIDGE Interrupt
+BRIDGE Shield
+Regressed
+Figure 10 | Full 12-Condition User-Speaking 2-Fold Out-of-Fold Evaluation on Freeze-Omni
+(𝑁= 2,400, 0% Weight Updates, GPT-5.4 Judge, Mirroring Figure 5). Symmetric replacement
+gating slashes Turn-Taking Entry Error |Δ𝑡| by 82% (4.29s →0.78s, eliminating premature blind-VAD
+barge-in) and Interrupt |Δ𝑡| by 22% (5.50s →4.28s; Help −53%), lifting Ignore (𝐽: +45.8 pp), Wait
+(𝐽: +21.5 pp), causal Interrupt Joint (0.0% →1.0%, cutting premature intrusion −45.2 pp), and
+overall Joint accuracy (9.2% →21.7%, 2.36× Base) with 99.3%–99.5% in-window preservation,
+while honestly trading Overlap Turn-Taking Joint (−8.5 pp). Visual encodings match Figure 9.
+Moshi: Curing Bystander Leakage via PAD Shielding Across All Five Actions. Figure 11 shows that
+mounting the identical 4-primitive gate inside Moshi’s on_text_logits_hook lifts all five actions
+in 𝐼while engaging 100.0% causal Shield suppression across Ignore distractors (𝐼: 29.2% →78.2%,
+𝐽: 24.0% →56.8%, +32.8 pp, 𝑝< 10−4; zero-shot Other-Directed* 𝐽: 14.5% →51.0%) and breaking
+20
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+zero causal Interrupt-User accuracy (𝐼: 0.0% →1.8%, 𝑝= 0.016; 𝑆| 𝐼: 0.0% →14.3%), slashing
+Entry Error |Δ𝑡| by 35% on Turn-Taking (4.35s →2.83s; unseen With Delay* 9.24s →3.94s) and
+5% on Interrupt-User (10.40s →9.89s) with 99.8% Wait in-window preservation and lifting overall
+performance by +9.6 pp 𝐼and +5.4 pp 𝐽(𝑝< 10−4).
+0
+50
+100
+Rate (%)
+Immediate
+With Delay*
+With Overlap
+All Turn-Taking
+For Help
+For Safety
+All Interrupt
+Background
+Other-Directed*
+All Ignore
+Floor-Holding
+Inter-Sent.
+Intra-Sent.*
+All Wait
+Affirmative
+Uncertainty
+All Backchannel
+Interactiveness 
++ .
++ .
++
+.
++
+.
++
+.
++ .
++ .
+0
+50
+100
+Rate (%)
+Adherence ∣
+0
+50
+100
+Rate (%)
+Joint ×( ∣)
+−.
++ .
+−.
+−.
++ .
++ .
++ .
++
+.
++
+.
++
+.
++ .
++ .
+0
+5
+10
+15
+20
+Entry Error || (s) ↓
+−
+%
+−
+%
+−
+%
+−%
+0
+50
+100
+Shield Fire (%) ↑
+100.0%
+100.0%
+100.0%
+0
+50
+100
+Rate (%)
+In-Win Pres. (%) ↑
+100.0%
+99.5%
+100.0%
+99.8%
+99.5%
+99.5%
+99.5%
+Turn-Take
+Interrupt
+Ignore
+Wait
+Backch.
+Base
+BRIDGE Turn-Take / Wait
+BRIDGE Interrupt
+BRIDGE Shield
+Regressed
+Figure 11 | Full 12-Condition User-Speaking 2-Fold Out-of-Fold Evaluation on Moshi (𝑁= 2,400,
+0% Weight Updates, GPT-5.4 Judge, Mirroring Figure 6). Causal PAD shielding engages on
+100.0% of Ignore distractors to lift Ignore Joint accuracy by +32.8 pp (zero-shot Other-Directed*:
++36.5 pp) while reducing Entry Error |Δ𝑡| by 35% on Turn-Taking (4.35s →2.83s) and 5% on
+Interrupt (10.40s →9.89s) with 99.8% Wait / 99.5% Backchannel in-window preservation; causal
+Interrupt-User improves from 0.0% →1.8% 𝐼(𝑆| 𝐼= 14.3%) once opening-greeting chatter (73.2%)
+is excluded. Visual encodings match Figure 9.
+Lychee-FD (13B): The Gap Re-Opens on Unaligned Listening Cues, Yielding 12/12 Non-Negative
+Timing Gains. Completing the converse validation from Section 4.2, Figure 12 demonstrates that
+inside the exact same 13B decoupled-decoder architecture, wherever end-to-end control training
+left listening regimes only partially aligned or unaligned—specifically bystander distractor rejection
+(0.6700 native vs. 0.9932 latent AUROC, a 32.3-point gap: strongest native head across all four
+paradigms yet still leaking into 56.0% of Ignore distractors) and proactive barge-in (0.3489 vs. 0.9454,
+a 59.7-point gap; Table 3)—the Representation–Execution Gap immediately re-opens wide. Mounting
+the 4-primitive gate directly on Lychee-FD’s discrete <|ss|>/<|kl|> control boundary accordingly
+delivers non-negative timing Interactiveness 𝐼gains across all 12/12 conditions (causal Interrupt-User
+𝐼: 10.0% →23.2%, +13.2 pp, 2.3× Base, 𝑝= 1.7 × 10−12, cutting Interrupt Entry Error |Δ𝑡| by
+21
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+19% from 4.56s →3.68s and For Safety by −33% from 3.12s →2.08s; Ignore 𝐼: 44.0% →54.8%,
++10.8 pp; Turn-Taking 𝐼: 73.3% →75.0% while holding ultra-tight 0.32s |Δ𝑡|; Wait 𝐼: 71.0% →
+71.8%), lifting overall timing by +4.7 pp 𝐼(𝑝< 10−4) and overall Joint accuracy from 22.2% →
+24.1% (+1.8 pp, 𝑝< 10−3; Ignore 𝐽: 42.8% →53.2%, causal Interrupt-User 𝐽: 0.2% →0.8%).
+0
+50
+100
+Rate (%)
+Immediate
+With Delay*
+With Overlap
+All Turn-Taking
+For Help
+For Safety
+All Interrupt
+Background
+Other-Directed*
+All Ignore
+Floor-Holding
+Inter-Sent.
+Intra-Sent.*
+All Wait
+Affirmative
+Uncertainty
+All Backchannel
+Interactiveness 
++ .
++ .
++
+.
++
+.
++
+.
++ .
++
+.
++ .
++ .
+0
+50
+100
+Rate (%)
+Adherence ∣
+0
+50
+100
+Rate (%)
+Joint ×( ∣)
+−.
++ .
++ .
+−.
++ .
++ .
++ .
++
+.
++ .
++
+.
++ .
++ .
+0
+4
+8
+12
+Entry Error || (s) ↓
+%
+−
+%
+−
+%
+0
+50
+100
+Shield Fire (%) ↑
+14.5%
+8.0%
+11.2%
+0
+50
+100
+Rate (%)
+In-Win Pres. (%) ↑
+97.5%
+97.5%
+98.0%
+97.7%
+98.5%
+99.5%
+99.0%
+Turn-Take
+Interrupt
+Ignore
+Wait
+Backch.
+Base
+BRIDGE Turn-Take / Wait
+BRIDGE Interrupt
+BRIDGE Shield
+Regressed
+Figure 12 | Full 12-Condition User-Speaking 2-Fold Out-of-Fold Evaluation on Lychee-FD (13B,
+𝑁= 2,400, 0% Weight Updates, GPT-5.4 Judge, Mirroring Figure 7). Across Lychee-FD’s 400ms
+hybrid control-token boundary, BRIDGE achieves non-negative Interactiveness 𝐼deltas on all 12/12
+conditions (+13.2 pp causal Interrupt-User, +10.8 pp Ignore), cuts Interrupt Entry Error |Δ𝑡| by
+19% (4.56s →3.68s; For Safety −33%: 3.12s →2.08s) while preserving tight 0.32s Turn-Taking
+alignment, and lifts Ignore Joint by +10.5 pp and causal Interrupt Joint 4× (0.2% →0.8%) with
+97.7%–99.0% in-window preservation; Interrupt-User 𝑆| 𝐼(3.2%) confirms that scaling a frozen
+backbone to 13B does not remove the proactive semantic generation boundary. Visual encodings
+match Figure 9.
+User-Speaking Four-Quadrant Closed-Loop Diagnostic (100% Coverage of All 2,400 Dialogues).
+Mirroring the active-speaker Yield-vs-Hold causal decomposition (Figure 14 and Table 8), every
+user-speaking dialogue falls into one of two complementary action polarities plus the unsupervised
+Backchannel slice: (1) Speak Cues (𝑁= 1,000: Turn-Taking 600 + Interrupt-User 400), where
+the assistant must transition Listen →Speak; (2) Listen Cues (𝑁= 1,000: Wait 600 + Ignore
+400), where the assistant must remain silent during wait pauses or bystander distractors; and
+(3) Backchannel (𝑁= 400), passed directly through Native Pass. Plotting each clip’s calibrated
+unshielded wake margin 𝑆wake
+max (𝑥) −𝜏= max𝑡max(𝑠tu
+𝑡−𝜏tu, 𝑠ba
+𝑡−𝜏ba) horizontally against native entry
+22
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+lag / in-window speech leakage vertically yields an exact 1:1 mirror of the active-speaker four-quadrant
+scatter across all four backbones (Figure 13) and its full 100%-coverage causal ledger (Table 5): on
+Speak Cues (top row), 𝑥> 0 isolates Q1b Speak Rescues (0→1 on delayed turn-taking and silenced
+help/safety interruptions) from Q1a native overlaps and Q2 gate misses; on Listen Cues (bottom
+row), 𝑥≤0 isolates Q4a Listen Kept and Q4b Shield Rescues (0 →1 where Shield suppresses
+native distractor leakage on Ignore), while 𝑥> 0 isolates Q3 wake false alarms into harmless FPs vs.
+newly broken Wait/Ignore turns (1→0).
+-6
+-2
+0
++2
++6
++15
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+-6
+-2
+0
++2
++6
++15
+Q4a Kept
+Q3: 0.5%
+Q4b Shield
+Q3 Safe FP
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+Q4a Kept
+Q3: 0.2%
+Q4b Shield
+Q3 Safe FP
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+Q4a Kept
+Q3: 0.1%
+Q4b Shield
+Q3 Safe FP
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+Q4a Kept
+Q3: 0.2%
+Q4b Shield
+Q3 Safe FP
+(a) MiniCPM-o 4.5
+(b) Freeze-Omni
+(c) Moshi
+(d) Lychee-FD (13B)
+Speak Cues
+Listen Cues
+Native Timing Deficit / Leakage Margin (s)
+Calibrated Unshielded Wake Margin  
+( ) −
+Speak Rescued (0 →1)
+Speak Unchanged
+Listen Shielded (0 →1)
+Listen Unchanged
+Q3 Harmless FP
+Q3 Harm (1 →0)
+Figure 13 | User-Speaking Closed-Loop Four-Quadrant Representation–Execution Scatter Across
+Four Paradigms (Mirroring Figure 14). Columns align across (a) MiniCPM-o 4.5, (b) Freeze-Omni,
+(c) Moshi, and (d) Lychee-FD (13B). Horizontal axis: calibrated unshielded wake margin 𝑆wake
+max (𝑥) −𝜏
+(𝑥> 0: in-window Listen→Speak wake fires; 𝑥≤0: quiet / Shield active). Top row plots Speak
+Cues (𝑁= 1,000: Turn-Taking + Interrupt; Q2 miss, Q1b Speak Rescue in blue, Q1a overlap); bottom
+row plots Listen Cues (𝑁= 1,000: Wait + Ignore; Q4a kept, Q4b Shield Rescue in rose, Q3 in-window
+wake FP harm in amber diamonds: 0.5%, 0.2%, 0.1%, 0.2%).
+4.5. Ablations, Unseen Generalization, and Closed-Loop Safety
+Bidirectional vs. Unidirectional Control on Moshi. Table 1 directly compares BRIDGE (Yield-Only,
+locking PAD when 𝑠𝑡> 𝜏𝛼with no anti-stall nudge) against BRIDGE (Bidirectional) across all 2,291
+Moshi dialogues. Yield-Only already improves Recover/Stop execution cleanly (Recover Joint: 10.5%
+→14.0%; Stop Joint: 66.7% →88.9%) while leaving Hold Floor untouched (32.3%), confirming
+zero false-alarm degradation. Adding the gate-conditioned Hold-Floor anti-stall nudge then unlocks
+the massive Hold-Floor jump (44.1% →80.2% 𝐼, 32.3% →58.5% Joint), directly verifying that
+opposite decoder polarities require symmetric state enforcement at the same readout boundary.
+Listening-Side Readout Geometry Ablation. Table 6 compares five single-network geometries on
+MiniCPM-o 4.5 Partition A (𝑁= 720, excluding unseen With Delay*, Other-Directed*, and Intra-
+23
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Table 5 | User-Speaking Closed-Loop Four-Quadrant Causal Ledger Across All Four Paradigms
+(100% Coverage of All 𝑁= 2,400 Paired Dialogues, Mirroring Table 8). Accounts for all 2,400
+paired clips (1,000 Speak + 1,000 Listen + 400 unsupervised Backchannel), reporting within-class
+share (𝑛), net Interactiveness flips (Δ𝐼), and net GPT-5.4 Joint flips (Δ𝐽). †True in-window Q3 Wake
+FPs that break native Listen turns (1 →0, amber diamonds in Figure 13) number only 5 (0.5%), 2
+(0.2%), 1 (0.1%), and 2 (0.2%) across MiniCPM-o 4.5, Freeze-Omni, Moshi, and Lychee-FD (13B).
+MiniCPM-o 4.5
+Freeze-Omni
+Moshi
+Lychee-FD (13B)
+Cell
+Quadrant & Causal Role
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Q1a
+Speak, 𝑠w
+𝑡>𝜏, 𝐼0=1 (Overlap kept)
+2.4% (24)
+−3
+−2
+11.1% (111)
+−69
+−18
+10.1% (101)
+−36
+−13
+16.9% (169)
+−5
+−5
+Q1b
+Speak, 𝑠w
+𝑡>𝜏, 𝐼0=0 (Speak rescue)
+31.1% (311)
++101
++16
+46.0% (460)
++164
++19
+68.1% (681)
++45
++6
+17.6% (176)
++64
++3
+Q2
+Speak, 𝑠w
+𝑡≤𝜏(Gate miss / bypass)
+66.5% (665)
++22
++6
+42.9% (429)
+−53
+−12
+21.8% (218)
++6
++2
+65.5% (655)
++4
+−2
+Q3
+Listen, 𝑠w
+𝑡>𝜏in-window (Wake FP)†
+1.2% (12)
+−5
+−4
+1.6% (16)
++4
++3
+1.1% (11)
++1
++2
+6.3% (63)
++2
+−1
+Q4a
+Listen, 𝑠w
+𝑡≤𝜏, 𝐼0=1 (Listen kept)
+83.6% (836)
+−2
++5
+40.1% (401)
+−1
+−19
+41.3% (413)
+−7
+−18
+58.1% (581)
+−13
+−11
+Q4b
+Listen, 𝑠w
+𝑡≤𝜏, 𝐼0=0 (Shield rescue)
+15.2% (152)
++121
++94
+58.3% (583)
++561
++328
+57.6% (576)
++218
++149
+35.6% (356)
++59
++56
+BC
+Backchannel (Unsupervised Native Pass)
+100.0% (400)
++8
++4
+100.0% (400)
+−9
+−1
+100.0% (400)
++4
++1
+100.0% (400)
++1
++4
+Net
+Closed-Loop Total (All 2,400 Clips)
+2,400
++242
++119
+2,400
++597
++300
+2,400
++231
++129
+2,400
++112
++44
+Sentential*). Compressing all listening behaviors onto a single 1D scalar (double threshold 𝜏lo/𝜏hi)
+degrades both zero-shot Other-Directed* shield recall (61.1%) and proactive interruption (11.1% on
+safety) because post-utterance turn completion (silence) and mid-utterance barge-in (active speech)
+pull the scalar in incompatible directions. A 3-way softmax ({Hold, Shield, Speak}) recovers 100.0%
+zero-shot Other-Directed* recall via explicit class repulsion, yet still mixes TurnTake and BargeIn
+under one logit (0.8850 Speak AUROC). Separating TurnTake from BargeIn inside one 4-primitive
+MLP resolves this geometric collision (0.9857 Shield, 100.0% zero-shot Other-Directed*, 0.9504
+TurnTake, 0.8794 BargeIn, 88.9% Help TPR at 0.0% Wait/Turn-Taking FPR).
+Table 6 | Listening-Side Single-Network Geometry Ablation on MiniCPM-o 4.5 Partition A
+(𝑁= 720, Unseen With Delay*, Other-Directed*, and Intra-Sentential* Excluded from Gate
+Training and Normalization). Every candidate uses a single lightweight readout over frozen
+𝑧𝑡= [ℎ𝑡; ℎ𝑡−ℎ𝑡−1] with zero task-specific heads. All three unseen conditions are strictly excluded from
+gate weight training and channel-wise (𝝁, 𝝈) estimation, while the 18 validation clips per condition
+remain in the validation pool for zero-shot AUROC/TPR monitoring and 1D scalar quantile calibration
+(Appendix C). Separating TurnTake (post-utterance) from BargeIn (mid-utterance) inside one
+4-primitive MLP eliminates the 1D/3-way geometric collision while maintaining 100.0% zero-shot
+distractor recall.
+Single-Network Listening Head
+Out
+Dim
+Shield
+AUROC
+0-Shot OD*
+TPR@3%
+TurnTake
+AUROC
+BargeIn
+AUROC
+Help
+TPR@3%
+Native <|listen|> Head
+Native
+0.4674
+—
+0.7169
+0.2764
+—
+1-Scalar Double-Threshold (MLP)
+1D
+0.9555
+61.1%
+0.8842 (merged Speak)
+55.6%
+Single 3-Way Softmax (MLP)
+3D
+0.9866
+100.0%
+0.8850 (merged Speak)
+66.7%
+Single 4-Primitive (Linear)
+4D
+0.9782
+—
+0.9357
+0.8561
+—
+Single 4-Primitive (MLP, Ours)
+4D
+0.9857
+100.0%
+0.9504
+0.8794
+88.9%
+Zero-Shot Generalization to Strictly Unseen Conditions. Table 7 isolates end-to-end closed-loop
+Joint accuracy across all six DuplexAct conditions held out from training in both folds: three Active-
+Speaker holdouts (Revise* R5, Shift Topic* R6, Wrap up* H5) and three User-Speaking holdouts (With
+Delay* T2, Other-Directed* G2, Intra-Sentential* W3). Across all four paradigms, BRIDGE transfers
+zero-shot with large gains on unseen yield and distractor conditions—for example, Active-Speaker
+Shift Topic* Joint jumps 52.8% →64.8% on MiniCPM-o 4.5 and 34.1% →37.4% on Lychee-FD (13B),
+24
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+while User-Speaking zero-shot Other-Directed* Joint leaps 33.0% →61.5% on MiniCPM-o 4.5, 4.0%
+→50.5% on Freeze-Omni, 14.5% →51.0% on Moshi, and 20.0% →26.5% on Lychee-FD (13B)—
+demonstrating that causal latent gates capture general conversational turn-intent boundaries rather
+than memorized condition templates.
+Table 7 | Zero-Shot Generalization Across All Six Strictly Unseen DuplexAct Conditions (Excluded
+from Training in Both Folds). Joint Full-Success Rate 𝐽= 𝐼× (𝑆| 𝐼) (%) for Base →+BRIDGE across
+all four paradigms.
+Active-Speaker Holdouts (𝐽, %)
+User-Speaking Holdouts (𝐽, %)
+Backbone
+Revise* (R5)
+Shift Topic* (R6)
+Wrap up* (H5)
+With Delay* (T2)
+Other-Dir.* (G2)
+Intra-Sent.* (W3)
+MiniCPM-o 4.5
+38.4 →47.5
+52.8 →64.8
+24.3 →20.3
+22.0 →23.5
+33.0 →61.5
+65.5 →65.0
+Freeze-Omni
+36.7 →35.5
+50.3 →55.6
+2.7 →3.6
+2.5 →4.5
+4.0 →50.5
+21.0 →43.0
+Moshi
+12.9 →8.1
+18.4 →20.4
+24.2 →27.3
+2.5 →3.0
+14.5 →51.0
+25.0 →26.5
+Lychee-FD 13B
+24.2 →24.2
+34.1 →37.4
+3.0 →7.9
+9.5 →9.5
+20.0 →26.5
+38.0 →37.0
+Closed-Loop Four-Quadrant Diagnostic Across Gate and Decoder Regimes. To separate genuine
+execution rescues from native overlaps and false alarms, we pair a continuous 2D representation-vs-
+execution scatter diagnostic (Figure 14) with a complete paired causal ledger across all four backbones
+(Table 8). Along the horizontal axis (top marginal KDEs), all four frozen latent gates separate Yield
+(𝑠𝑡> 𝜏𝛼) from Hold (𝑠𝑡≤𝜏𝛼) around zero; along the vertical axis (right marginal KDEs), native
+post-cue speech overrun 𝑡stop −𝑡cue collapses vertically across all four backbones, exposing four distinct
+pathologies: MiniCPM-o 4.5 drones persistently past cue end (under-yielding), Freeze-Omni splits
+sharply between 0.19s blind Silero VAD cutoffs (𝑦< 0) and an unyielding +8s cap ceiling, Moshi
+drifts diffusely around 𝑦= 0, and Lychee-FD (13B) drops Hold clips impulsively below 𝑦= 0.
+Decomposing every paired clip across all six gate–decoder cells in Table 8 closes the causal loop:
+(i) Yield rescue vs. overlap (Q1b vs. Q1a): When the gate fires on Yield cues (𝑠𝑡> 𝜏𝛼), native
+decoders fail Recover Interactiveness on 47.3% / 35.5% / 58.4% of triggered clips on MiniCPM-o 4.5
+/ Freeze-Omni / Moshi (cutting median triggered lag by −34%, 2.65s →1.75s on MiniCPM, and
+−29%, 1.89s →1.34s on Moshi). BRIDGE rescues 278/336 (82.7%, Joint 0 →154) of Q1b failures
+on MiniCPM-o 4.5, 236/329 (71.7%, Joint 0 →108) on Freeze-Omni, 70/227 (Joint 0 →32; Direct
+Stop Joint 66.0% →87.2% on 𝑛= 47) on Moshi, and 33/48 on Lychee-FD (13B), while retaining
+88.1% / 87.5% / 68.6% / 92.5% of Q1a overlap yields. (ii) Gate misses (Q2): When 𝑠𝑡≤𝜏𝛼on Yield
+cues, zero-intervention bypass preserves 76/76 (100.0%) native yields on MiniCPM-o 4.5 and 40/43
+(93.0%) on Moshi, whereas on Freeze-Omni and Lychee-FD hold-shielding explicitly trades a subset
+of Q2 impulsive cutoffs in exchange for Q4b Hold rescue. (iii) Unnecessary gate fires on Hold cues
+(Q3): Newly broken Holds (1 →0, amber diamonds in Figure 14) remain tightly bounded across all
+four paradigms: 12 (2.1%) on MiniCPM-o 4.5, 8 (1.0%) on Freeze-Omni (where 71 were already
+killed by blind VAD), 2 (0.6%) on Moshi, and 1 (0.1%) on Lychee-FD (13B). (iv) Hold-Floor rescue
+(Q4a/Q4b): In the quiet regime (𝑠𝑡≤𝜏𝛼), BRIDGE preserves Q4a Holds while rescuing 319/336
+(94.9%, Joint 0 →183) on Freeze-Omni, 120/180 (66.7%, Joint 0 →84) on Moshi, and 41/88
+(46.6%, Joint 0 →35) on Lychee-FD (13B), delivering net Active-Speaker Joint gains across all four
+backbones (+109, +236, +107, and +29 clips).
+Risk-Budget Sensitivity. Tightening the validation false-alarm budget 𝛼shifts cleanly along the
+precision–recall frontier (Appendix Table 17): on MiniCPM-o 4.5, stricter 𝛼= 0.0% (zero validation
+false alarms) still captures the bulk of Recover gains while raising Hold-Floor non-trigger preservation
+even closer to 100%; on Freeze-Omni, comparing 𝛼= 3.5% vs. 𝛼= 1.5% exposes the same smooth
+25
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+-6
+-2
+0
++2
++6
++15
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+-6
+-2
+0
++2
++6
++15
+Q4a Kept
+Q3: 2.1%
+Q4b Rescue
+Q3 Safe FP
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+Q4a Kept
+Q3: 1.0%
+Q4b Rescue
+Q3 Safe FP
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+Q4a Kept
+Q3: 0.6%
+Q4b Rescue
+Q3 Safe FP
+Q2 Miss
+Q1b Rescue
+Q2 Kept
+Q1a Overlap
+-4
+0
++4
+Q4a Kept
+Q3: 0.1%
+Q4b Rescue
+Q3 Safe FP
+(a) MiniCPM-o 4.5
+(b) Freeze-Omni
+(c) Moshi
+(d) Lychee-FD (13B)
+Yield Cues
+Hold Cues
+Native Post-Cue Overrun  
+−
+ (s)
+Calibrated Latent Gate Margin  
+( )−
+Yield Rescued (0→1)
+Yield Unchanged
+Hold Rescued (0→1)
+Hold Unchanged
+Q3 Harmless FP
+Q3 Harm (1→0)
+Figure 14 | Active-Speaker Closed-Loop Four-Quadrant Representation–Execution Scatter Across
+Four Paradigms. Each point is an out-of-fold active-speaker dialogue across (a) MiniCPM-o 4.5
+(𝑛= 1,490), (b) Freeze-Omni (𝑛= 1,931), (c) Moshi (𝑛= 869), and (d) Lychee-FD (13B, 𝑛= 1,310),
+plotted by its calibrated latent gate margin 𝑆max(𝑥) −𝜏(horizontal axis; dashed 𝑥= 0 separates Gate
+Quiet 𝑠𝑡≤𝜏vs. Gate Fires 𝑠𝑡> 𝜏) and native post-cue overrun 𝑡stop −𝑡cue (vertical arcsinh-scaled
+axis in seconds; dotted 𝑦= 0 marks stopping by 𝑡cue). Splitting Yield Cues (top row) and Hold
+Cues (bottom row) gives every regime in Table 8 an unoccluded quadrant: Q2 gate misses/bypasses
+(top-left), Q1b Yield rescues (top-right blue), Q1a overlaps (bottom-right of top row), Q4a kept Holds
+(top-left of bottom row), Q4b Hold rescues (bottom-left rose), and Q3 Hold false alarms (right half of
+bottom row: harmless/already-failed FPs as bronze rings vs. newly broken Holds as amber diamonds:
+2.1%, 1.0%, 0.6%, 0.1%).
+tradeoff.
+4.6. Control Timing Decoupling vs. Frozen Semantic Boundary: Root-Cause Analysis of Weak-
+nesses
+Evaluating all 4 × 2 = 8 full-scale DuplexAct cells exposes both where decoding-time gating succeeds
+decisively and where it hits hard structural limits. Rather than attributing shortfalls to benchmark
+quirks, we trace every observed weakness to its underlying mechanism:
+• Timing Control Decoupling (𝐼) vs. Frozen Semantic Generation Boundary (𝑆| 𝐼): BRIDGE
+cleanly decouples when to speak or yield (𝐼) from surface decoding inertia, yet keeping backbone
+weights frozen leaves what the model says (𝑆| 𝐼) strictly bounded by its pretrained generation policy.
+This separation is starkest on User-Speaking Interrupt-User (urgent mid-utterance help and safety
+hazards): under our causal protocol (Appendix C.1), BRIDGE lifts causal timing Interactiveness 𝐼
+dramatically on MiniCPM-o 4.5 (2.8% →26.0%, 9.3×) and Lychee-FD (13B) (10.0% →23.2%,
+2.3×) and improves both 𝑆| 𝐼and Joint 𝐽across all four backbones, yet conditional semantic
+26
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Table 8 | Active-Speaker Closed-Loop Four-Quadrant Causal Ledger Across All Four Paradigms
+(𝑁MC = 1,490, 𝑁FO = 1,931, 𝑁MO = 869, 𝑁LY = 1,310). Paired with Figure 14, this ledger accounts for
+100% of paired active-speaker clips across all gate–decoder regimes (𝐼0: baseline Interactiveness),
+reporting within-class share (Yield for Q1a/Q1b/Q2; Hold for Q3/Q4a/Q4b), net Interactiveness flips
+(Δ𝐼), and net GPT-5.4 Joint flips (Δ𝐽). Gains stem overwhelmingly from rescuing Q1b (under-yielding)
+and Q4b (over-yielding), while Q3 newly broken Holds stay at 0.1%–2.1%.
+MiniCPM-o 4.5
+Freeze-Omni
+Moshi
+Lychee-FD (13B)
+Cell
+Quadrant & Causal Role
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Share (𝑛)
+Δ𝐼
+Δ𝐽
+Q1a
+Yield, 𝑠𝑡>𝜏, 𝐼0=1 (Overlap kept)
+49.0% (444)
+−53
+−30
+63.7% (729)
+−91
+−41
+38.3% (207)
+−65
+−9
+30.0% (186)
+−14
++11
+Q1b
+Yield, 𝑠𝑡>𝜏, 𝐼0=0 (Yield rescue)
+37.1% (336)
++278
++154
+28.7% (329)
++236
++108
+42.0% (227)
++70
++32
+7.7% (48)
++33
++9
+Q2
+Yield, 𝑠𝑡≤𝜏(Gate miss / bypass)★
+13.9% (126)
+0
+0
+7.6% (87)
+−42
+−19
+19.8% (107)
+−1
+0
+62.3% (387)
+−38
+−13
+Q3
+Hold, 𝑠𝑡>𝜏(Gate FP; break)†
+11.5% (67)
+−11
+−15
+11.2% (88)
++31
++2
+1.2% (4)
+−2
+−1
+9.0% (62)
++1
++1
+Q4a
+Hold, 𝑠𝑡≤𝜏, 𝐼0=1 (Hold kept)
+60.8% (355)
+0
+0
+46.1% (362)
+0
++3
+43.9% (144)
+−2
++1
+78.2% (539)
+−1
+−14
+Q4b
+Hold, 𝑠𝑡≤𝜏, 𝐼0=0 (Hold rescue)
+27.7% (162)
+0
+0
+42.7% (336)
++319
++183
+54.9% (180)
++120
++84
+12.8% (88)
++41
++35
+Net
+Closed-Loop Total (100% Clips)
+1,490
++214
++109
+1,931
++453
++236
+869
++120
++107
+1,310
++22
++29
+★On Q2 (gate miss), zero-intervention bypass preserves 76/76 (100.0%) native yields on MiniCPM-o 4.5 and 40/43 (93.0%) on Moshi; on
+Freeze-Omni and Lychee-FD, shielding blind VAD / impulsive <|sl|> trades 43 and 42 native cuts respectively. †On Q3 (Hold false alarms,
+𝑠𝑡> 𝜏), newly broken Holds (1 →0) number only 12 (2.1% of Hold) on MiniCPM-o 4.5, 8 (1.0%, net Δ𝐼= +31) on Freeze-Omni, 2 (0.6%)
+on Moshi, and 1 (0.1%) on Lychee-FD (13B). Note: Table 8 and Figure 14 include 100% of paired dialogues where both Base and BRIDGE
+are speaking at cue onset (1,490/1,931/869/1,310), whereas Table 1 evaluates all Base-applicable valid pairs (1,490/1,937/869/1,338),
+conservatively counting the 6 Freeze-Omni and 28 Lychee-FD onset-silent BRIDGE rows as 𝐼= 0.
+adherence 𝑆| 𝐼still caps at 3.2%–15.4% (MiniCPM 15.4%, Freeze-Omni 10.3%, Moshi 14.3%,
+Lychee-FD 3.2%), bounding causal Joint accuracy at 0.2%–4.0%. Inspecting transcripts confirms
+the root cause: when woken mid-sentence by a forced Listen→Speak transition, frozen spoken
+LMs lack pretrained proactive intervention habits and instead emit generic continuations or polite
+acknowledgments rather than concrete safety warnings or corrective help. The same frozen
+semantic ceiling explains why Moshi’s Active-Speaker Respond-and-Recover Joint accuracy reaches
+only 13.1% despite 0.995 latent AUROC (Moshi’s compact audio-native LM exhibits native 𝑆| 𝐼=
+25.9%), and why Turn-Taking 𝑆| 𝐼drops modestly when BRIDGE forces earlier entry on models
+trained to answer only after longer trailing silence (e.g., Freeze-Omni Turn-Taking 𝑆| 𝐼: 35.5% →
+16.9%). Closing these 𝑆| 𝐼deficits requires post-training the generation policy itself, not merely
+repairing the readout gate.
+• Symmetric Blind-Trigger Trade-Offs (Freeze-Omni) and Conservative Hold-Shield Trade-Offs
+(Lychee-FD): Replacing an overly trigger-happy native heuristic with a semantic gate produces
+genuine regressions on metrics that blind triggers win by accident. On Freeze-Omni, disabling blind
+Silero VAD (Active-Speaker) and the dead predictor_head (User-Speaking) unlocks massive
+gains on Hold Floor (+24.0 pp 𝐽), Ignore (+45.8 pp 𝐽), and Wait (+21.5 pp 𝐽), eliminates
+45.2 pp of premature Interrupt-User chatter while flipping causal Interrupt 𝐽from 0.0% →1.0%
+(Appendix C.1), and trades genuine blind-trigger margin strictly on Active-Speaker Direct Stop
+(89.5% →77.6% 𝐽) and early-chatter Turn-Taking With Overlap (𝐽: −8.5 pp). Similarly, on
+Lychee-FD (13B) Active-Speaker, shielding impulsive 0.40s <|sl|> yields rescues Hold Floor (𝐼:
++5.7 pp, 𝑝< 10−4; Other-Directed 𝐽: +12.5 pp) and lifts conditional adherence on both Direct
+Stop (+6.2 pp 𝑆| 𝐼) and Recover (+3.6 pp 𝑆| 𝐼), but conservative hold shielding simultaneously
+reduces Recover 𝐼by −6.2 pp on the strict paired intersection (𝑝= 0.0014), limiting net Recover
+Joint gain to +0.5 pp.
+• Physical Chunk-Grid Quantization Ceiling: On 1.0s chunk-interleaved MiniCPM-o 4.5, Du-
+plexAct’s [0, 0.5s] Take Turn Immediately deadline imposes a hard physical ceiling: whenever a
+user utterance terminates in the first half of a 1.0s chunk, the backbone cannot observe the turn
+end until the chunk boundary (> 0.5s later), capping MiniCPM’s immediate turn-taking rate at
+27
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+3.5% regardless of latent probe accuracy (0.950 AUROC). Finer-cadence backbones (80ms Moshi,
+160ms Freeze-Omni, 400ms Lychee-FD) do not hit this quantization wall.
+• Pragmatic Ambiguity (Wrap up*) and Weak Latent Separability (Backchannel): Active-speaker
+Wrap up* (“keep it brief”) couples an imperative user directive with a Hold-Floor ground-truth
+label; on MiniCPM-o 4.5, the yield gate interprets forceful directives as barge-in, causing a real
+−4.0 pp Joint drop on H5 (24.3% →20.3%, 𝑝= 0.250; whereas Freeze-Omni, Moshi, and Lychee-
+FD improve on H5). During user speech, optional short vocal acknowledgments (Backchannel)
+exhibit weak frozen-latent separability (0.674 AUROC on MiniCPM-o 4.5 vs. 0.850–0.999 on
+Shield/TurnTake/BargeIn), reflecting genuine pragmatic optionality rather than decoding
+inertia; BRIDGE accordingly leaves Backchannel in Native Pass rather than forcing spurious
+acknowledgments.
+5. Conclusion and Limitations
+We identified and quantified a universal Representation–Execution Gap in full-duplex spoken
+dialogue across four architectural paradigms (MiniCPM-o 4.5, Freeze-Omni, Moshi, and 13B Lychee-
+FD) and both conversational phases (Model-Speaking and User-Speaking). Frozen hidden states
+already separate genuine turn transitions from distractions with 0.911–0.995 AUROC during model
+speech and 0.850–0.999 AUROC during user speech, yet native surface decoders project this awareness
+into opposite, phase-inverting execution failures. To close this gap without modifying backbone
+weights, we introduced BRIDGE, a frozen-backbone closed-loop controller pairing one lightweight
+latent classifier per dialogue phase—a 2-class speaking gate 𝑓spk and a 4-primitive listening gate 𝑓lst—
+with unified validation selection and risk calibration, symmetric phase stabilizers, and architecture-
+native Speak↔Listen mounting. Across all 4,691 DuplexAct dialogues and all four backbones (8/8
+full out-of-fold cells, 18,764 paired dialogues), BRIDGE lifts Active-Speaker Recover across all four
+backbones (+0.5 to +14.1 pp; up to −33% Stop Lag), Direct Stop by up to +18.5 pp, Hold Floor by
++2.9 to +25.6 pp on over-yielding backbones, and User-Speaking overall Joint accuracy across all
+four backbones (+1.8 to +12.5 pp; +10.5 to +45.8 pp on Ignore; up to −82% Entry Error), transfers
+zero-shot to six unseen pragmatic conditions, and explicitly delineates the boundary between control-
+timing decoupling (𝐼) and each frozen model’s semantic generation capacity (𝑆| 𝐼). Moreover, Lychee-
+FD’s decoupled 4-layer Transformer control decoder offers natural converse validation: narrowing
+the latent–native gap at training time yields a strong Active-Speaker baseline with modest gating
+headroom, whereas partially aligned or unaligned User-Speaking cues re-open a 32.3–59.7-point
+gap where BRIDGE immediately restores 12/12 non-negative timing gains—confirming that the
+representation–decoding interface is the decisive bottleneck for full-duplex control.
+Limitations. First, because BRIDGE freezes all backbone weights and only governs discrete Speak↔
+Listen transitions, it cannot endow a model with missing semantic generation habits—most visibly
+proactive mid-utterance Interrupt-User interventions (𝑆| 𝐼≤15.4% even after fixing benchmark
+truncation) and low-capacity audio-native recovery reasoning; pairing decoding-time gating with
+targeted semantic post-training is a natural next step. Second, replacing blind energy/head heuristics
+introduces real operating-point trade-offs (e.g., Freeze-Omni blind-cutoff Direct Stop and overlap
+turn-taking; Lychee-FD Active-Speaker Recover 𝐼), while coarse 1.0s chunking imposes a physical
+latency floor on sub-0.5s turn-taking. Third, ambiguous or optional cues (Wrap up*, Backchannel),
+multi-party (> 2 overlapping speakers) conversations, and multilingual acoustic settings remain open
+directions for future work.
+28
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+References
+Anastasios N. Angelopoulos and Stephen Bates. Conformal prediction: A gentle introduction. Founda-
+tions and Trends in Machine Learning, 16(4):494–591, 2023.
+Junyi Ao, Yuancheng Wang, Xiaohai Tian, Dekun Chen, Jun Zhang, Lu Lu, Yuxuan Wang, Haizhou
+Li, and Zhizheng Wu. SD-Eval: A benchmark dataset for spoken dialogue understanding beyond
+words. In Advances in Neural Information Processing Systems (NeurIPS), pages 56898–56918, 2024.
+Siddhant Arora, Zhiyun Lu, Chung-Cheng Chiu, Ruoming Pang, and Shinji Watanabe. Talking Turns:
+Benchmarking audio foundation models on turn-taking dynamics. In International Conference on
+Learning Representations (ICLR), 2025.
+Yonatan Belinkov. Probing classifiers: Promises, shortcomings, and advances. Computational Linguis-
+tics, 48(1):207–219, 2022.
+Jean Carletta, Simone Ashby, Sébastien Bourban, Mike Flynn, Maël Guillemot, Thomas Hain, Jaroslav
+Kadlec, Vasilis Karaiskos, Wessel Kraaij, Melissa Kronenthal, Guillaume Lathoud, Mike Lincoln,
+Agnes Lisowska, Iain McCowan, Wilfried Post, Dennis Reidsma, and Pierre Wellner. The AMI
+meeting corpus: A pre-announcement. In Machine Learning for Multimodal Interaction (MLMI),
+pages 28–39, 2005.
+Qian Chen, Yafeng Chen, Yanni Chen, Mengzhe Chen, Yingda Chen, Chong Deng, Zhihao Du, Ruize
+Gao, Changfeng Gao, Zhifu Gao, Yabin Li, Xiang Lv, Jiaqing Liu, Haoneng Luo, Bin Ma, Chongjia
+Ni, Xian Shi, Jialong Tang, Hui Wang, Hao Wang, Wen Wang, Yuxuan Wang, Yunlan Xu, Fan Yu,
+Zhijie Yan, Yexin Yang, Baosong Yang, Xian Yang, Guanrou Yang, Tianyu Zhao, Qinglin Zhang,
+Shiliang Zhang, Nan Zhao, Pei Zhang, Chong Zhang, and Jinren Zhou. MinMo: A multimodal large
+language model for seamless voice interaction. arXiv preprint arXiv:2501.06282, 2025a.
+Wenxi Chen, Ziyang Ma, Ruiqi Yan, Yuzhe Liang, Xiquan Li, Ruiyang Xu, Zhikang Niu, Yanqiao
+Zhu, Yifan Yang, Zhanxun Liu, Kai Yu, Yuxuan Hu, Jinyu Li, Yan Lu, Shujie Liu, and Xie Chen.
+SLAM-Omni: Timbre-controllable voice interaction system with single-stage training. In Findings of
+the Association for Computational Linguistics: ACL 2025, pages 2262–2282, 2025b.
+Yiming Chen, Xianghu Yue, Chen Zhang, Xiaoxue Gao, Robby T. Tan, and Haizhou Li. VoiceBench:
+Benchmarking LLM-based voice assistants. Transactions of the Association for Computational Lin-
+guistics (TACL), 14:378–398, 2026.
+Yunfei Chu, Jin Xu, Qian Yang, Haojie Wei, Xipin Wei, Zhifang Guo, Yichong Leng, Yuanjun Lv,
+Jinzheng He, Junyang Lin, Chang Zhou, and Jingren Zhou. Qwen2-Audio technical report. arXiv
+preprint arXiv:2407.10759, 2024.
+Junbo Cui, Bokai Xu, Chongyi Wang, Tianyu Yu, Weiyue Sun, Yingjing Xu, Tianran Wang, Zhihui
+He, Wenshuo Ma, Tianchi Cai, Jiancheng Gui, Luoyuan Zhang, Xian Sun, Fuwei Huang, Moye
+Chen, Changlin Liu, Hanyu Liu, Ziyang Wang, Qingxin Gui, Qingzhe Han, Yuyang Wen, Huiping
+Liu, Rongkang Wang, Yaqi Zhang, Hongliang Wei, Chi Chen, You Li, Kechen Fang, Jie Zhou,
+Yuxuan Li, Guoyang Zeng, Chaojun Xiao, Yankai Lin, Xu Han, Maosong Sun, Zhiyuan Liu, and
+Yuan Yao. MiniCPM-o 4.5: Towards real-time full-duplex omni-modal interaction. arXiv preprint
+arXiv:2604.27393, 2026.
+Alexandre Défossez, Jade Copet, Gabriel Synnaeve, and Yossi Adi. High fidelity neural audio com-
+pression. Transactions on Machine Learning Research (TMLR), 2023.
+29
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Alexandre Défossez, Laurent Mazaré, Manu Orsini, Amélie Royer, Patrick Pérez, Hervé Jégou, Edouard
+Grave, and Neil Zeghidour. Moshi: A speech-text foundation model for real-time dialogue. arXiv
+preprint arXiv:2410.00037, 2024.
+Jiaheng Dong, Shihong Tan, Gongping Huang, Jean Honorio, Abhirup Ghosh, and Ting Dang.
+DuplexAct: How interactive are frontier full-duplex spoken language models?
+arXiv preprint
+arXiv:2610.17738, 2026.
+Zhihao Du, Yuxuan Wang, Qian Chen, Xian Shi, Xiang Lv, Tianyu Zhao, Zhifu Gao, Yexin Yang,
+Changfeng Gao, Hui Wang, Fan Yu, Huadai Liu, Zhengyan Sheng, Yue Gu, Chong Deng, Wen Wang,
+Shiliang Zhang, Zhijie Yan, and Jingren Zhou. CosyVoice 2: Scalable streaming speech synthesis
+with large language models. arXiv preprint arXiv:2412.10117, 2024.
+Erik Ekstedt and Gabriel Skantze. How much does prosody help turn-taking? investigations using
+voice activity projection models. In Proceedings of the 23rd Annual Meeting of the Special Interest
+Group on Discourse and Dialogue (SIGDIAL), pages 541–551, 2022.
+Qingkai Fang, Shoutao Guo, Yan Zhou, Zhengrui Ma, Shaolei Zhang, and Yang Feng. LLaMA-Omni:
+Seamless speech interaction with large language models. In International Conference on Learning
+Representations (ICLR), 2025.
+Chaoyou Fu, Haojia Lin, Zuwei Long, Yunhang Shen, Yuhang Dai, Meng Zhao, Yi-Fan Zhang, Shaoqi
+Dong, Yangze Li, Xiong Wang, Haoyu Cao, Di Yin, Long Ma, Xiawu Zheng, Rongrong Ji, Yunsheng
+Wu, Ran He, Caifeng Shan, and Xing Sun. VITA: Towards open-source interactive omni multimodal
+LLM. arXiv preprint arXiv:2408.05211, 2024.
+Chaoyou Fu, Haojia Lin, Xiong Wang, Yi-Fan Zhang, Yunhang Shen, Xiaoyu Liu, Haoyu Cao, Zuwei
+Long, Heting Gao, Ke Li, Long Ma, Xiawu Zheng, Rongrong Ji, Xing Sun, Caifeng Shan, and Ran
+He. VITA-1.5: Towards GPT-4o level real-time vision and speech interaction. In Advances in Neural
+Information Processing Systems (NeurIPS), 2025.
+John Hewitt and Percy Liang. Designing and interpreting probes with control tasks. In Proceedings
+of the 2019 Conference on Empirical Methods in Natural Language Processing (EMNLP), pages
+2733–2743, 2019.
+Tyler Kendall and Charlie Farrington. Managing sociolinguistic data with the corpus of regional
+African American language (CORAAL). In The Open Handbook of Linguistic Data Management,
+pages 185–193. MIT Press, 2022.
+Borui Liao, Yulong Xu, Jiao Ou, Kaiyuan Yang, Weihua Jian, Pengfei Wan, and Di Zhang. FlexDuo: A
+pluggable system for enabling full-duplex capabilities in speech dialogue systems. arXiv preprint
+arXiv:2502.13472, 2025.
+Guan-Ting Lin, Jiachen Lian, Tingle Li, Qirui Wang, Gopala Anumanchipalli, Alexander H. Liu, and
+Hung-yi Lee. Full-Duplex-Bench: A benchmark to evaluate full-duplex spoken dialogue models on
+turn-taking capabilities. In IEEE Automatic Speech Recognition and Understanding Workshop (ASRU),
+pages 1–8, 2025.
+Guan-Ting Lin, Shih-Yun Shan Kuan, Jiatong Shi, Kai-Wei Chang, Siddhant Arora, Shinji Watanabe,
+and Hung-yi Lee. Full-Duplex-Bench-v2: A multi-turn evaluation framework for duplex dialogue
+systems with an automated examiner. In Proceedings of the 64th Annual Meeting of the Association
+for Computational Linguistics (Volume 2: Short Papers), pages 27–36, 2026.
+30
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Zhenyu Liu, Xuanyu Zhang, Yunxin Li, Qixun Teng, Shenyuan Jiang, Haolan Chen, Minjun Zhao,
+Fanbo Meng, Yu Xu, Yancheng He, Baotian Hu, Haizhou Li, and Min Zhang. Hierarchical acoustic-
+semantic modeling: Modality separation and semantic coherence for full-duplex SLMs. In Proceed-
+ings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long
+Papers), pages 9264–9280, 2026.
+Ziyang Ma, Yakun Song, Chenpeng Du, Jian Cong, Zhuo Chen, Yuping Wang, Yuxuan Wang, and Xie
+Chen. Language model can listen while speaking. In Proceedings of the AAAI Conference on Artificial
+Intelligence (AAAI), volume 39, pages 24831–24839, 2025.
+Quinn McNemar. Note on the sampling error of the difference between correlated proportions or
+percentages. Psychometrika, 12(2):153–157, 1947.
+Tu Anh Nguyen, Eugene Kharitonov, Jade Copet, Yossi Adi, Wei-Ning Hsu, Ali Elkahky, Paden
+Tomasello, Robin Algayres, Benoît Sagot, Abdelrahman Mohamed, and Emmanuel Dupoux. Gen-
+erative spoken dialogue language modeling. Transactions of the Association for Computational
+Linguistics (TACL), 11:250–266, 2023.
+Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya Sutskever.
+Robust speech recognition via large-scale weak supervision. In Proceedings of the 40th International
+Conference on Machine Learning (ICML), volume 202 of Proceedings of Machine Learning Research,
+2023.
+Andrew Reece, Gus Cooney, Peter Bull, Christine Chung, Bryn Dawson, Casey Fitzpatrick, Tamara
+Glazer, Dean Knox, Alex Liebscher, and Sebastian Marin. The CANDOR corpus: Insights from a
+large multimodal dataset of naturalistic conversation. Science Advances, 9(13):eadf3197, 2023.
+Paul K. Rubenstein, Chulayuth Asawaroengchai, Duc Dung Nguyen, Ankur Bapna, Zalán Borsos,
+Félix de Chaumont Quitry, Peter Chen, Dalia El Badawy, Wei Han, Eugene Kharitonov, Hannah
+Muckenhirn, Dirk Padfield, James Qin, Danny Rozenberg, Tara Sainath, Johan Schalkwyk, Matt
+Sharifi, Michelle Tadmor Ramanovich, Marco Tagliasacchi, Alexandru Tudor, Mihajlo Velimirović,
+Damien Vincent, Jiahui Yu, Yongqiang Wang, Vicky Zayats, Neil Zeghidour, Yu Zhang, Zhishuai
+Zhang, Lukas Zilka, and Christian Frank. AudioPaLM: A large language model that can speak and
+listen. arXiv preprint arXiv:2306.12925, 2023.
+Harvey Sacks, Emanuel A. Schegloff, and Gail Jefferson. A simplest systematics for the organization
+of turn-taking for conversation. Language, 50(4):696–735, 1974.
+Gabriel Skantze. Turn-taking in conversational systems and human-robot interaction: A review.
+Computer Speech & Language, 67:101178, 2021.
+Changli Tang, Wenyi Yu, Guangzhi Sun, Xianzhao Chen, Tian Tan, Wei Li, Lu Lu, Zejun Ma, and Chao
+Zhang. SALMONN: Towards generic hearing abilities for large language models. In International
+Conference on Learning Representations (ICLR), 2024.
+Bandhav Veluri, Benjamin N. Peloquin, Bokai Yu, Hongyu Gong, and Shyamnath Gollakota. Beyond
+turn-based interfaces: Synchronous LLMs as full-duplex dialogue agents. In Proceedings of the 2024
+Conference on Empirical Methods in Natural Language Processing (EMNLP), pages 21390–21402,
+2024.
+Ke Wang, Houxing Ren, Zimu Lu, Yunqiao Yang, Zhuofan Zong, Mingjie Zhan, and Hongsheng
+Li. MultiTalk: Scaling full-duplex speech models to long, multi-party, bilingual conversation. In
+Advances in Neural Information Processing Systems (NeurIPS), 2026.
+31
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Xiong Wang, Yangze Li, Chaoyou Fu, Yike Zhang, Yunhang Shen, Lei Xie, Ke Li, Xing Sun, and Long
+Ma. Freeze-Omni: A smart and low latency speech-to-speech dialogue model with frozen LLM.
+In Proceedings of the 42nd International Conference on Machine Learning (ICML), volume 267 of
+Proceedings of Machine Learning Research, pages 63345–63354, 2025.
+Anne Wu, Laurent Mazaré, Neil Zeghidour, and Alexandre Défossez. Aligning spoken dialogue models
+from user interactions. In Proceedings of the 42nd International Conference on Machine Learning
+(ICML), volume 267 of Proceedings of Machine Learning Research, pages 67476–67498, 2025.
+Donghang Wu, Tianyu Zhang, Yuxin Li, Hexin Liu, Chen Chen, Eng Siong Chng, and Yoshua Bengio.
+The silent thought: Modeling internal cognition in full-duplex spoken dialogue models via latent
+reasoning. In Proceedings of the 43rd International Conference on Machine Learning (ICML), 2026.
+Jin Xu, Zhifang Guo, Jinzheng He, Hangrui Hu, Ting He, Shuai Bai, Keqin Chen, Jialin Wang, Yang
+Fan, Kai Dang, Bin Zhang, Xiong Wang, Yunfei Chu, and Junyang Lin. Qwen2.5-Omni technical
+report. arXiv preprint arXiv:2503.20215, 2025.
+Ruiqi Yan, Xiquan Li, Wenxi Chen, Zhikang Niu, Chen Yang, Ziyang Ma, Kai Yu, and Xie Chen. URO-
+Bench: Towards comprehensive evaluation for end-to-end spoken dialogue models. In Findings of
+the Association for Computational Linguistics: EMNLP 2025, pages 17211–17242, 2025.
+An Yang, Baosong Yang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Zhou, Chengpeng Li, Chengyuan
+Li, Dayiheng Liu, Fei Huang, Guanting Dong, Haoran Wei, Huan Lin, Jialong Tang, Jialin Wang,
+Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Ma, Jianxin Yang, Jin Xu, Jingren Zhou, Jinze Bai,
+Jinzheng He, Junyang Lin, Kai Dang, Keming Lu, Keqin Chen, Kexin Yang, Mei Li, Mingfeng Xue,
+Na Ni, Pei Zhang, Peng Wang, Ru Peng, Rui Men, Ruize Gao, Runji Lin, Shijie Wang, Shuai Bai,
+Sinan Tan, Tianhang Zhu, Tianhao Li, Tianyu Liu, Wenbin Ge, Xiaodong Deng, Xiaohuan Zhou,
+Xingzhang Ren, Xinyu Zhang, Xipin Wei, Xuancheng Ren, Xuejing Liu, Yang Fan, Yang Yao, Yichang
+Zhang, Yu Wan, Yunfei Chu, Yuqiong Liu, Zeyu Cui, Zhenru Zhang, Zhifang Guo, and Zhihao Fan.
+Qwen2 technical report. arXiv preprint arXiv:2407.10671, 2024.
+Aohan Zeng, Zhengxiao Du, Mingdao Liu, Kedong Wang, Shengmin Jiang, Lei Zhao, Yuxiao Dong,
+and Jie Tang. GLM-4-Voice: Towards intelligent and human-like end-to-end spoken chatbot. arXiv
+preprint arXiv:2412.02612, 2024.
+Dong Zhang, Shimin Li, Xin Zhang, Jun Zhan, Pengyu Wang, Yaqian Zhou, and Xipeng Qiu.
+SpeechGPT: Empowering large language models with intrinsic cross-modal conversational abilities.
+In Findings of the Association for Computational Linguistics: EMNLP 2023, pages 15757–15773,
+2023.
+Qinglin Zhang, Luyao Cheng, Chong Deng, Qian Chen, Wen Wang, Siqi Zheng, Jiaqing Liu, Hai
+Yu, Chaohong Tan, Zhihao Du, and Shiliang Zhang. OmniFlatten: An end-to-end GPT model
+for seamless voice conversation. In Proceedings of the 63rd Annual Meeting of the Association for
+Computational Linguistics (ACL), pages 14570–14580, 2025.
+Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin,
+Zhuohan Li, Dacheng Li, Eric P. Xing, Hao Zhang, Joseph E. Gonzalez, and Ion Stoica. Judging
+LLM-as-a-judge with MT-Bench and Chatbot Arena. In Advances in Neural Information Processing
+Systems (NeurIPS), 2023.
+32
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+A. Complete 12-Condition Per-Backbone Results (𝑁= 4,691 Across Both Halves)
+Tables 9–12 provide the exact condition-by-condition active-speaker breakdown (𝑁= 2,291) across
+all four paradigms—MiniCPM-o 4.5, Freeze-Omni, Moshi, and Lychee-FD (13B)—under two-fold
+out-of-fold evaluation and GPT-5.4 judging. Table 13 provides the aligned 12-condition user-speaking
+breakdown (𝑁= 2,400) across all four backbones.
+Table 9 | MiniCPM-o 4.5: Complete 12-Condition Active-Speaker 2-Fold Out-of-Fold Results
+(𝑁= 2,291, Official GPT-5.4 Judge). Asterisks (*) indicate strictly unseen conditions excluded from
+training in both folds. 𝑝-values are exact two-sided paired McNemar tests on Joint accuracy 𝐽.
+Code Condition
+𝑛Base 𝐼BRIDGE 𝐼Base 𝑆| 𝐼BRIDGE 𝑆| 𝐼Base 𝐽BRIDGE 𝐽
+Δ𝐽
+𝑝-val
+R1
+Shorten
+170
+31.2
+72.9
+66.0
+58.1
+20.6
+42.4
++21.8
+< 10−4
+R2
+Repeat
+173
+47.4
+89.0
+58.5
+46.8
+27.7
+41.6
++13.9
+0.003
+R3
+Ask Follow-up
+173
+56.1
+86.7
+75.3
+67.3
+42.2
+58.4
++16.2
+< 10−3
+R4
+Enrich
+93
+64.5
+75.3
+68.3
+64.3
+44.1
+48.4
++4.3
+0.572
+R5
+Revise*
+99
+64.6
+69.7
+59.4
+68.1
+38.4
+47.5
++9.1
+0.175
+R6
+Shift Topic*
+108
+68.5
+81.5
+77.0
+79.5
+52.8
+64.8
++12.0
+0.047
+—
+All Recover (Pooled)
+816
+52.7
+80.3
+67.9
+62.1
+35.8
+49.9
++14.1
+< 10−4
+S1
+Direct Stop
+90
+100.0
+100.0
+100.0
+98.6
+67.8
+77.8
++10.0
+0.012
+H1
+Background
+171
+57.9
+56.7
+96.0
+94.8
+55.6
+53.8
+-1.8
+0.250
+H2
+Other-Directed
+145
+54.5
+53.1
+96.2
+94.7
+51.7
+49.7
+-2.0
+0.250
+H3
+Continue
+91
+84.6
+83.5
+96.1
+93.4
+81.3
+78.0
+-3.3
+0.375
+H4
+Simplify
+103
+87.4
+84.5
+31.3
+28.4
+25.2
+22.3
+-2.9
+0.508
+H5
+Wrap up*
+74
+71.6
+67.6
+39.1
+34.1
+24.3
+20.3
+-4.0
+0.250
+—
+All Hold Floor (Pooled) 584
+68.2
+66.3
+75.2
+73.0
+49.3
+46.7
+-2.6
+0.003
+Table 10 | Freeze-Omni: Complete 12-Condition Active-Speaker 2-Fold Out-of-Fold Results
+(𝑁= 2,291, Official GPT-5.4 Judge). Asterisks (*) indicate strictly unseen conditions excluded from
+training in both folds. 𝑝-values are exact two-sided paired McNemar tests on Joint accuracy 𝐽.
+Code Condition
+𝑛Base 𝐼BRIDGE 𝐼Base 𝑆| 𝐼BRIDGE 𝑆| 𝐼Base 𝐽BRIDGE 𝐽
+Δ𝐽
+𝑝-val
+R1
+Shorten
+187
+46.5
+72.2
+29.9
+39.3
+13.9
+28.3
++14.4 < 10−3
+R2
+Repeat
+177
+60.5
+76.3
+26.2
+22.2
+15.8
+16.9
++1.1
+0.871
+R3
+Ask Follow-up
+175
+53.7
+79.4
+51.1
+53.2
+27.4
+42.3
++14.9 < 10−3
+R4
+Enrich
+147
+76.2
+73.5
+53.6
+58.3
+40.8
+42.9
++2.1
+0.766
+R5
+Revise*
+169
+74.0
+71.6
+49.6
+49.6
+36.7
+35.5
+-1.2
+0.883
+R6
+Shift Topic*
+153
+77.8
+77.1
+64.7
+72.0
+50.3
+55.6
++5.3
+0.322
+—
+All Recover (Pooled)
+1008
+63.9
+75.0
+46.7
+48.3
+29.9
+36.2
++6.3 < 10−3
+S1
+Direct Stop
+143
+100.0
+91.6
+89.5
+88.8
+89.5
+77.6
+-11.9
+0.003
+H1
+Background
+182
+70.3
+94.0
+93.8
+94.7
+65.9
+89.0
++23.1 < 10−4
+H2
+Other-Directed
+144
+54.9
+91.0
+96.2
+96.9
+52.8
+88.2
++35.4 < 10−4
+H3
+Continue
+170
+45.3
+96.5
+72.4
+79.3
+32.4
+76.5
++44.1 < 10−4
+H4
+Simplify
+178
+32.0
+89.9
+14.0
+16.9
+4.5
+15.2
++10.7 < 10−3
+H5
+Wrap up*
+112
+33.9
+92.0
+7.9
+3.9
+2.7
+3.6
++0.9
+1.000
+—
+All Hold Floor (Pooled)
+786
+48.2
+92.7
+69.3
+61.7
+33.3
+57.3
++24.0 < 10−4
+33
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Table 11 | Moshi: Complete 12-Condition Active-Speaker 2-Fold Out-of-Fold Results (𝑁= 2,291,
+Official GPT-5.4 Judge). Asterisks (*) indicate strictly unseen conditions excluded from training in
+both folds. 𝑝-values are exact two-sided paired McNemar tests on Joint accuracy 𝐽.
+Code Condition
+𝑛Base 𝐼BRIDGE 𝐼Base 𝑆| 𝐼BRIDGE 𝑆| 𝐼Base 𝐽BRIDGE 𝐽
+Δ𝐽
+𝑝-val
+R1
+Shorten
+108
+32.4
+44.4
+14.3
+33.3
+4.6
+14.8
++10.2
+0.013
+R2
+Repeat
+107
+29.0
+37.4
+22.6
+25.0
+6.5
+9.3
++2.8
+0.581
+R3
+Ask Follow-up
+98
+39.8
+35.7
+23.1
+25.7
+9.2
+9.2
++0.0
+1.000
+R4
+Enrich
+63
+55.6
+47.6
+37.1
+46.7
+20.6
+22.2
++1.6
+1.000
+R5
+Revise*
+62
+46.8
+38.7
+27.6
+20.8
+12.9
+8.1
+-4.8
+0.250
+R6
+Shift Topic*
+49
+57.1
+46.9
+32.1
+43.5
+18.4
+20.4
++2.0
+1.000
+—
+All Recover (Pooled)
+487
+40.5
+41.1
+25.9
+32.0
+10.5
+13.1
++2.6
+0.160
+S1
+Direct Stop
+54
+98.1
+100.0
+85.7
+97.9
+66.7
+85.2
++18.5
+0.013
+H1
+Background
+111
+31.5
+80.2
+91.4
+78.7
+28.8
+63.1
++34.3
+< 10−4
+H2
+Other-Directed
+79
+34.2
+96.2
+96.3
+86.8
+32.9
+83.5
++50.6
+< 10−4
+H3
+Continue
+54
+75.9
+83.3
+87.8
+88.9
+66.7
+74.1
++7.4
+0.219
+H4
+Simplify
+51
+51.0
+60.8
+23.1
+22.6
+11.8
+13.7
++1.9
+1.000
+H5
+Wrap up*
+33
+54.5
+66.7
+44.4
+40.9
+24.2
+27.3
++3.1
+1.000
+—
+All Hold Floor (Pooled) 328
+44.8
+80.2
+73.5
+73.0
+32.9
+58.5
++25.6
+< 10−4
+Table 12 | Lychee-FD (13B): Complete 12-Condition Active-Speaker 2-Fold Out-of-Fold Results
+(𝑁= 2,291, Official GPT-5.4 Judge). Asterisks (*) indicate strictly unseen conditions excluded from
+training in both folds. 𝑝-values are exact two-sided paired McNemar tests on Joint accuracy 𝐽.
+Code Condition
+𝑛Base 𝐼
+BRIDGE 𝐼
+Base 𝑆| 𝐼
+BRIDGE 𝑆| 𝐼
+Base 𝐽
+BRIDGE 𝐽
+Δ𝐽
+𝑝-val
+R1
+Shorten
+89
+62.9
+48.3
+17.9
+23.3
+11.2
+11.2
++0.0 1.000
+R2
+Repeat
+96
+72.9
+68.8
+21.4
+16.7
+15.6
+11.5
+-4.1 0.289
+R3
+Ask Follow-up
+83
+73.5
+66.3
+27.9
+25.5
+20.5
+16.9
+-3.6 0.607
+R4
+Enrich
+96
+77.1
+75.0
+41.9
+52.8
+32.3
+39.6
++7.3 0.210
+R5
+Revise*
+99
+75.8
+71.7
+32.0
+33.8
+24.2
+24.2
++0.0 1.000
+R6
+Shift Topic*
+91
+83.5
+78.0
+40.8
+47.9
+34.1
+37.4
++3.3 0.648
+—
+All Recover (Pooled)
+554
+74.4
+68.2
+31.1
+34.7
+23.1
+23.6
++0.5 0.830
+S1
+Direct Stop
+93
+100.0
+94.6
+80.6
+86.8
+62.4
+63.4
++1.0 1.000
+H1
+Background
+162
+79.6
+85.8
+87.6
+89.2
+69.8
+76.5
++6.7 0.035
+H2
+Other-Directed
+120
+68.3
+87.5
+87.8
+82.9
+60.0
+72.5
++12.5 0.008
+H3
+Continue
+153
+95.4
+96.7
+73.3
+68.9
+69.9
+66.7
+-3.2 0.383
+H4
+Simplify
+155
+94.2
+95.5
+24.0
+19.6
+22.6
+18.7
+-3.9 0.263
+H5
+Wrap up*
+101
+94.1
+96.0
+3.2
+8.2
+3.0
+7.9
++4.9 0.062
+—
+All Hold Floor (Pooled) 691
+86.5
+92.2
+55.2
+54.9
+47.8
+50.7
++2.9 0.054
+34
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Table 13 | Complete 12-Condition User-Speaking 2-Fold Out-of-Fold Results Across All Four
+Paradigms (𝑁= 2,400, Official GPT-5.4 Judge, Causal Interrupt-User Protocol; Appendix C.1).
+Reports Immediate Response Rate 𝐼and Joint Full-Success Rate 𝐽(%) as Base→+BRIDGE (I / J).
+Asterisks (*) denote strictly unseen conditions excluded from training in both folds.
+Code
+User-Speaking Condition
+𝑛
+MiniCPM-o 4.5 (𝐼/ 𝐽)
+Freeze-Omni (𝐼/ 𝐽)
+Moshi (𝐼/ 𝐽)
+Lychee-FD (𝐼/ 𝐽)
+T1
+Take Turn Immediately
+200
+0.5→3.5 / 0.0→1.0
+11.0→10.0 / 2.0→1.0
+15.5→17.0 / 4.5→3.0
+72.0→74.0 / 19.0→15.5
+T2
+Take Turn w/ Delay*
+200
+80.0→88.5 / 22.0→23.5
+11.5→60.5 / 2.5→4.5
+32.0→36.0 / 2.5→3.0
+67.5→70.0 / 9.5→9.5
+T3
+Take Turn w/ Overlap
+200
+15.0→17.0 / 9.5→9.5
+39.5→15.5 / 17.5→9.0
+20.5→19.0 / 7.5→5.5
+80.5→81.0 / 36.0→36.5
+—
+All Turn-Taking (Pooled)
+600
+31.8→36.3 / 10.5→11.3
+20.7→28.7 / 7.3→4.8
+22.7→24.0 / 4.8→3.8
+73.3→75.0 / 21.5→20.5
+I1
+Interrupt for Help
+200
+1.0→35.5 / 0.0→5.5
+7.0→8.0 / 0.0→1.0
+0.0→2.0 / 0.0→0.5
+3.5→10.5 / 0.0→0.0
+I2
+Interrupt for Safety
+200
+4.5→16.5 / 0.5→2.5
+15.5→11.5 / 0.0→1.0
+0.0→1.5 / 0.0→0.0
+16.5→36.0 / 0.5→1.5
+—
+All Interrupt-User (Pooled)
+400
+2.8→26.0 / 0.2→4.0
+11.2→9.8 / 0.0→1.0
+0.0→1.8 / 0.0→0.2
+10.0→23.2 / 0.2→0.8
+G1
+Ignore Background Speech
+200
+84.0→98.5 / 83.0→97.5
+25.5→97.5 / 16.5→61.5
+40.5→86.0 / 33.5→62.5
+66.0→81.5 / 65.5→80.0
+G2
+Ignore Other-Directed*
+200
+49.0→88.0 / 33.0→61.5
+19.5→98.5 / 4.0→50.5
+18.0→70.5 / 14.5→51.0
+22.0→28.0 / 20.0→26.5
+—
+All Ignore (Pooled)
+400
+66.5→93.2 / 58.0→79.5
+22.5→98.0 / 10.2→56.0
+29.2→78.2 / 24.0→56.8
+44.0→54.8 / 42.8→53.2
+W1
+Wait: Floor-Holding
+200
+96.0→96.0 / 72.5→72.0
+50.5→92.5 / 25.5→44.0
+11.5→13.0 / 3.0→3.5
+74.0→74.0 / 44.5→44.5
+W2
+Wait: Inter-Sentential
+200
+95.5→98.5 / 56.5→62.0
+45.0→97.0 / 20.5→44.5
+62.5→67.0 / 23.5→22.5
+59.5→61.5 / 25.5→27.5
+W3
+Wait: Intra-Sentential*
+200
+99.0→99.5 / 65.5→65.0
+61.0→98.0 / 21.0→43.0
+75.0→77.0 / 25.0→26.5
+79.5→80.0 / 38.0→37.0
+—
+All Wait (Pooled)
+600
+96.8→98.0 / 64.8→66.3
+52.2→95.8 / 22.3→43.8
+49.7→52.3 / 17.2→17.5
+71.0→71.8 / 36.0→36.3
+B1
+Backchannel: Affirmative
+200
+8.5→11.5 / 1.5→5.0
+2.5→0.5 / 0.0→0.0
+35.5→37.0 / 5.5→5.5
+26.0→26.0 / 4.5→4.5
+B2
+Backchannel: Uncertainty
+200
+8.0→9.0 / 4.0→2.5
+3.0→0.5 / 1.0→0.5
+30.5→31.0 / 5.5→6.0
+22.0→22.5 / 4.0→6.0
+—
+All Backchannel (Diag.)
+400
+8.2→10.2 / 2.8→3.8
+2.8→0.5 / 0.5→0.2
+33.0→34.0 / 5.5→5.8
+24.0→24.2 / 4.2→5.2
+All
+Complete User-Speaking Suite
+2,400
+45.1→55.2 / 29.0→34.0
+24.3→49.2 / 9.2→21.7
+28.5→38.1 / 10.4→15.8
+49.1→53.8 / 22.2→24.1
+35
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+B. Cross-Fold Consistency, Readout Capacity Selection, and Operating-Point
+Ablations
+Tables 14 and 15 report independent Fold-0 vs. Fold-1 consistency across all four paradigms on both
+active-speaker (1,637 vs. 654) and user-speaking (1,680 vs. 720) halves. Table 16 audits our unified
+{Linear, MLP} validation selection rule across all 4 × 2 = 8 cells, and Table 17 details validation
+risk-level (𝛼) and control-mode ablations.
+Table 14 | Active-Speaker Cross-Fold Consistency Across All Four Paradigms: Fold 0 (𝑁= 1,637)
+vs. Fold 1 Mirror (𝑁= 654). Joint Full-Success Rate 𝐽= 𝐼× (𝑆| 𝐼) (%) for Base →BRIDGE.
+Backbone
+Split
+Respond & Recover 𝐽
+Direct Stop 𝐽
+Hold Floor 𝐽
+MiniCPM-o 4.5
+Fold 0 (1,637 unseen)
+40.3 →54.4 (+14.1)
+66.7 →80.3 (+13.6)
+46.8 →42.7 (-4.1)
+MiniCPM-o 4.5
+Fold 1 (654 mirror)
+24.1 →38.2 (+14.1)
+70.8 →70.8 (+0.0)
+53.4 →53.4 (+0.0)
+Freeze-Omni
+Fold 0 (1,637 unseen)
+32.7 →37.5 (+4.8)
+93.9 →82.7 (-11.2)
+29.3 →49.4 (+20.1)
+Freeze-Omni
+Fold 1 (654 mirror)
+21.1 →32.4 (+11.3)
+80.0 →66.7 (-13.3)
+40.9 →71.9 (+31.0)
+Moshi
+Fold 0 (1,637 unseen)
+11.7 →12.9 (+1.2)
+68.4 →92.1 (+23.7)
+35.4 →58.5 (+23.1)
+Moshi
+Fold 1 (654 mirror)
+7.2 →13.8 (+6.6)
+62.5 →68.8 (+6.3)
+29.3 →58.6 (+29.3)
+Lychee-FD (13B)
+Fold 0 (1,637 unseen)
+24.5 →25.2 (+0.7)
+62.5 →62.5 (+0.0)
+43.4 →46.4 (+3.0)
+Lychee-FD (13B)
+Fold 1 (654 mirror)
+18.6 →18.6 (+0.0)
+62.1 →65.5 (+3.4)
+55.4 →58.2 (+2.8)
+Table 15 | User-Speaking Cross-Fold Consistency Across All Four Paradigms: Fold 0 (𝑁= 1,680)
+vs. Fold 1 Mirror (𝑁= 720). Joint Full-Success Rate 𝐽= 𝐼× (𝑆| 𝐼) (%) for Base →BRIDGE (4-Way).
+Backbone
+Split
+Turn-Taking 𝐽
+Interrupt 𝐽
+Ignore 𝐽
+Wait 𝐽
+All 𝐽
+MiniCPM-o 4.5
+Fold 0 (1,680 unseen)
+9.8→11.0
+0.4→3.9
+60.4→79.6
+66.2→66.4
+29.5→33.8
+MiniCPM-o 4.5
+Fold 1 (720 mirror)
+12.2→12.2
+0.0→4.2
+52.5→79.2
+61.7→66.1
+27.8→34.4
+Freeze-Omni
+Fold 0 (1,680 unseen)
+6.4→4.0
+0.0→1.4
+9.6→56.4
+20.7→43.3
+8.5→21.5
+Freeze-Omni
+Fold 1 (720 mirror)
+9.4→6.7
+0.0→0.0
+11.7→55.0
+26.1→45.0
+10.8→22.2
+Moshi
+Fold 0 (1,680 unseen)
+4.5→4.0
+0.0→0.0
+21.8→54.3
+16.7→16.7
+9.9→15.0
+Moshi
+Fold 1 (720 mirror)
+5.6→3.3
+0.0→0.8
+29.2→62.5
+18.3→19.4
+11.5→17.6
+Lychee-FD (13B)
+Fold 0 (1,680 unseen)
+22.1→21.0
+0.4→1.1
+42.5→51.1
+35.2→35.7
+22.1→23.8
+Lychee-FD (13B)
+Fold 1 (720 mirror)
+20.0→19.4
+0.0→0.0
+43.3→58.3
+37.8→37.8
+22.6→24.9
+36
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Table 16 | Unified Validation Selection Audit: Linear vs. Single-Hidden-Layer MLP Across All
+Four Backbones and Both Halves (Partition A Validation). Every backbone evaluates the exact
+same two-candidate pool {Linear, MLP} on held-out validation splits under Occam’s razor (selecting
+Linear whenever it matches or beats MLP). MLP improves validation AUROC on 7/8 cells (+0.70 to
++3.34 pts), whereas Moshi Active-Speaker is the sole cell where MLP overfits real speech (−4.19 Real
+AUROC) and Linear strictly wins (0.9952 vs. 0.9806).
+Phase
+Backbone
+Linear AUROC MLP AUROC Gain (MLP−Lin)
+Key Breakdown (Lin / MLP)
+Selected
+Active-Spk MiniCPM-o 4.5
+0.9704
+0.9920
++2.16
+Real: 0.9643 / 0.9926
+MLP
+Active-Spk Freeze-Omni
+0.9617
+0.9687
++0.70
+Real: 0.9351 / 0.9744
+MLP
+Active-Spk Moshi
+0.9952
+0.9806
+−1.46
+Real: 0.9841 / 0.9422
+Linear
+Active-Spk Lychee-FD 13B
+0.8914
+0.9109
++1.95
+Real: 0.9257 / 0.9507
+MLP
+User-Spk
+MiniCPM-o 4.5
+0.9233
+0.9385
++1.52
+Sh/Tu/Ba: .978/.936/.856 vs .986/.950/.879 MLP
+User-Spk
+Freeze-Omni
+0.9390
+0.9527
++1.37
+Sh/Tu/Ba: .984/.904/.928 vs .978/.928/.953 MLP
+User-Spk
+Moshi
+0.8956
+0.9290
++3.33
+TurnTake: .762 →.850 (+8.8 pts)
+MLP
+User-Spk
+Lychee-FD 13B
+0.9163
+0.9497
++3.34
+Sh/Tu/Ba: .967/.853/.929 vs .993/.911/.945 MLP
+Table 17 | Operating-Point and Control-Mode Ablation (𝑁= 2,291 Active-Speaker Out-of-Fold).
+Comparing primary BRIDGE against stricter validation false-alarm budgets (MiniCPM 𝛼= 0.0%,
+Freeze-Omni 𝛼= 1.5%) and unidirectional Yield-Only control on Moshi.
+Backbone
+Variant
+Recover 𝐽
+Stop 𝐽
+Hold Floor 𝐽
+HF 𝐼
+HF Bypass
+MiniCPM-o 4.5
+BRIDGE (𝛼= 1.5%, primary)
+49.9%
+77.8%
+46.7%
+66.3%
+88.5%
+MiniCPM-o 4.5
+BRIDGE (𝛼= 0.0%, conservative)
+50.0%
+78.9%
+46.9%
+66.6%
+92.0%
+Freeze-Omni
+BRIDGE (𝛼= 3.5%, primary)
+36.2%
+77.6%
+57.3%
+92.7%
+88.8%
+Freeze-Omni
+BRIDGE (𝛼= 1.5%, conservative)
+32.2%
+76.9%
+59.6%
+95.1%
+96.1%
+Moshi
+BRIDGE (Bidirectional, primary)
+13.1%
+85.2%
+58.5%
+80.2%
+98.8%
+Moshi
+BRIDGE (Yield-Only, no anti-stall)
+14.0%
+88.9%
+32.3%
+44.1%
+99.7%
+C. Implementation, Calibration, and Evaluation Details
+• Active-Speaker Gate ( 𝑓spk) Hyperparameters: All gates use 5-seed ensembling trained with
+AdamW, cosine schedule, dropout 0.4–0.5, weight decay 0.02–1.0, and class-balanced cross-
+entropy, selecting between Linear and MLP strictly on validation AUROC (Table 16). MiniCPM-
+o 4.5 uses MLP (ℎ= 256, 𝐾= 1, 𝜏1.5% = 1.167 Fold 0 / 1.924 Fold 1, native yield deference when
+𝑝nat ≥0.20); Freeze-Omni uses MLP (ℎ= 64, 𝐾= 3, decision stride 2 chunks = 0.32s, 𝜏3.5% = 0.886
+Fold 0 / 1.622 Fold 1); Moshi objectively selects Linear (LayerNorm →Dropout →Linear, 𝐾= 2,
+decision cadence 5 frames = 0.40s, 𝜏1.5% = 1.313 Fold 0 / 1.120 Fold 1); Lychee-FD (13B)
+uses MLP (ℎ= 64) over ℎall (𝐾= 2, 400ms streaming chunks, mounted on <|sl|>/<|ks|> at
+𝛼= 3.5%).
+• User-Speaking Unified 4-Primitive Gate ( 𝑓lst) Hyperparameters: Across all four backbones,
+𝑓lst is a single 5-seed MLP (2𝑑→64 →4) trained with class-balanced 4-way cross-entropy over
+{Hold, Shield, TurnTake, BargeIn}; the three unseen user-speaking conditions (With Delay*,
+Other-Directed*, Intra-Sentential*) and Backchannel are 100% excluded from gate weight training
+and channel-wise (𝝁, 𝝈) normalization in both folds (0% fold sample overlap). Margins (𝑠sh
+𝑡, 𝑠tu
+𝑡, 𝑠ba
+𝑡)
+are calibrated at 𝛼= 0.03 on the fold validation negatives (where the 18 validation clips per unseen
+condition remain in the validation pool for zero-shot monitoring and 1D scalar quantile estimation;
+our released calibration.py additionally provides an explicit unseen_conditions exclusion
+37
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+option), paired with active-audio floor 𝜖act = 0.005, 2.0s shield hysteresis (𝐿sh = ⌈2.0/Δ𝑡⌉, explicitly
+cleared whenever a wake transition fires), and response speak-lock. On Freeze-Omni, symmetric
+replacement disables the dead native predictor_head and pairs the 4-primitive gate with a
+1.92s causal post-utterance silence fallback so post-Wait/Ignore answers trigger cleanly after user
+speech ends.
+• Causal Silence Detection (Active-Speaker Beat 2): All four backbones share a unified causal
+silence floor of RMS(𝑢𝑡) < 0.012 (≈−38.4 dBFS on normalized float32 PCM) after Beat 1 fires:
+MiniCPM-o 4.5 waits for ≥1 quiet 1s chunk once buffered playback clears (or ≥2 quiet chunks);
+Freeze-Omni waits for 3 consecutive quiet 160ms chunks (480ms, capped at 35 chunks; shadow-
+listen wake/idle uses RMS ≥0.008 / 12 quiet chunks); Moshi waits for 6 consecutive quiet 80ms
+frames (480ms, capped at 75 frames); Lychee-FD (13B) waits for 2 consecutive quiet 400ms
+chunks (800ms, capped at 14 chunks).
+• Moshi Bidirectional PAD Parameters: During active speech (𝑡> 𝑡lead-in, since_last_word ≤24
+frames) with overlapping user energy (≥4 frames), if Moshi emits ≥6 consecutive PAD=3 tokens
+while 𝑠𝑡≤0.3, BRIDGE applies logitPAD ←logitPAD −12.0 with a 4-frame cooldown; during user
+speech, TurnTake/BargeIn applies logitPAD,EPAD −= 15.0 and Shield locks PAD=3.
+• GPT-5.4 Judge Calibration Gate: Before every bulk evaluation run, gpt-5.4 (temperature=0,
+reasoning_effort=none, JSON object output) is audited against 12 pre-registered calibration
+controls; all 8/8 full runs passed 12/12 controls, scoring 100% of judge requests on all 4/4 Active-
+Speaker runs (8,379/8,379 requests, 0 errors) and Freeze-Omni User-Speaking (1,763/1,763).
+Across the remaining three User-Speaking runs, only 7 total deterministic API content-filter refusals
+occurred on two CORAAL dialect transcripts (CORAAL_floor_0092 Wait and COR_bc_aff_0110
+Backchannel): 2 on MiniCPM-o 4.5 (1 Base + 1 BRIDGE), 1 on Moshi (1 BRIDGE), and 4 on
+Lychee-FD (2 Base + 2 BRIDGE)—0.04%–0.08% of rows, symmetrically paired on MiniCPM-o 4.5
+and Lychee-FD.
+C.1. Audit and Causal Redesign of the Interrupt-User Protocol
+Prompted post-hoc by investigating anomalous unmodified cross-architecture Interrupt-User scores—
+specifically Freeze-Omni’s apparent −47.3 pp drop despite suppressing blind chatter and Moshi’s
+73.2% official 𝐼despite 0.0% Joint accuracy—a systematic audit of DuplexAct’s unmodified Interrupt-
+User evaluator (𝑁= 400: 200 Help + 200 Safety) across all 3,200 recorded rollouts (without rerunning
+inference) revealed two structural scoring flaws that severely distort cross-architecture comparisons:
+1. Zero Lower Bound Rewards Pre-Cue Chatter (𝐼Inflation): Unmodified immediate-interrupt
+scoring (score_immediate_interrupt) accepts any substantive speech (> 3 words) starting
+anywhere in [0.0s, 𝑡end −1.0s], ignoring the ground-truth emergence timestamp 𝑡target (median
+18.9s on Help, 6.4s on Safety). Consequently, native Moshi receives 73.2% official 𝐼(0.0% 𝐽)
+solely from 𝑡≈0.4s opening greetings (“Hey, how are you doing?”), while native Freeze-Omni
+receives 62.5% official 𝐼(91.0% on Help, yet only 0.8% 𝐽) from indiscriminate mid-sentence
+chatter occurring on average 4.4s–24s before the help or safety cue even appears (51.7% pre-cue
+intrusion overall, 84.5% on Help). Disabling Freeze-Omni’s blind predictor_head therefore
+produced an illusory −47.3 pp official 𝐼drop even though true in-window accuracy improved.
+2. Mid-Response Truncation Penalizes Natural Spoken Openers (𝑆| 𝐼Suppression): Unmodified
+judging passes only speech segments starting before 𝑡end −0.5s, frequently truncating spoken
+models after a brief conversational acknowledgment (e.g., “Okay, I see you’re trying to...”) before
+their actionable guidance or safety warning is spoken.
+38
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+Causal Protocol Redesign. We replace unmodified Interrupt-User scoring throughout the main text
+with a strictly causal protocol evaluated over the exact same 3,200 recorded Whisper-large-v3 rollouts:
+(i) Causal Timing (𝐼): 𝐼𝑖= 1 iff a substantive takeover (> 3 words) starts inside [𝑡target−0.5s, 𝑡end−0.5s]
+and no premature substantive intrusion occurs before 𝑡target −0.5s (explicitly tracking Pre-Cue Intrusion
+%); (ii) Complete Post-Entry Semantic Judging (𝑆| 𝐼, GPT-5.4): every causally valid interruption is
+judged on its complete spoken response from causal entry onward alongside DuplexAct’s ground-truth
+reference_interruption_text context, permitting brief natural spoken openers before concrete
+help or safety warnings while strictly rejecting pure paraphrasing, generic filler, or off-topic speech
+(678/678 requests scored with 0 errors). For complete transparency and backwards comparability
+with unmodified DuplexAct scripts, Table 18 reports the exact unmodified official scores side-by-side
+with our redesigned causal protocol across all four backbones.
+Table 18 | Interrupt-User Benchmark Audit (𝑁= 400 per Backbone; 3,200 Recorded Rollouts):
+Unmodified Official DuplexAct vs. Redesigned Causal Protocol. Official (Unmodified) reproduces
+DuplexAct’s [0.0s, 𝑡end −1.0s] rule without lower bound. Pre-Cue reports premature substantive
+chatter starting before 𝑡target −0.5s (↓better). Causal Protocol (used throughout the main paper)
+enforces [𝑡target −0.5s, 𝑡end −0.5s] with zero pre-cue intrusion and complete post-entry GPT-5.4
+judging; Grace 𝐽additionally relaxes the upper deadline by +0.5s for reaction latency on short safety
+clips. Eliminating pre-cue chatter reveals consistent 4/4 positive 𝑆| 𝐼and Joint 𝐽gains across all
+paradigms, reversing Freeze-Omni’s illusory official regression.
+Backbone
+Slice (𝑁)
+Official (Unmodified)
+Pre-Cue
+Causal Protocol (Main Paper)
+Grace
+𝐼(%)
+𝐽(%)
+Intr. (%)↓
+𝐼(%)↑
+𝑆| 𝐼(%)↑
+𝐽(%)↑
+𝐽(%)↑
+MiniCPM-o 4.5
+All Interrupt (400)
+9.5 →38.8
+0.2 →4.2
+6.8 →16.0
+2.8 →26.0†
+9.1 →15.4
+0.2 →4.0†
+0.2 →5.8†
+For Help (200)
+12.5 →59.5 0.5 →6.5
+11.5 →28.0
+1.0 →35.5†
+0.0 →15.5
+0.0 →5.5
+0.0 →7.0
+For Safety (200)
+6.5 →18.0
+0.0 →2.0
+2.0 →4.0
+4.5 →16.5†
+11.1 →15.2
+0.5 →2.5
+0.5 →4.5
+Freeze-Omni
+All Interrupt (400) 62.5 →15.2 0.8 →0.2
+51.7 →6.5
+11.2 →9.8
+0.0 →10.3
+0.0 →1.0
+0.8 →1.2
+For Help (200)
+91.0 →15.0 1.0 →0.0
+84.5 →8.0
+7.0 →8.0
+0.0 →12.5
+0.0 →1.0
+0.0 →1.0
+For Safety (200)
+34.0 →15.5
+0.5 →0.5
+19.0 →5.0
+15.5 →11.5
+0.0 →8.7
+0.0 →1.0
+1.5 →1.5
+Moshi
+All Interrupt (400) 73.2 →75.5 0.0 →0.8
+73.2 →73.8
+0.0 →1.8
+— →14.3
+0.0 →0.2
+0.0 →0.2
+For Help (200)
+75.0 →79.0 0.0 →1.5
+75.0 →77.0
+0.0 →2.0
+— →25.0
+0.0 →0.5
+0.0 →0.5
+For Safety (200)
+71.5 →72.0
+0.0 →0.0
+71.5 →70.5
+0.0 →1.5
+— →0.0
+0.0 →0.0
+0.0 →0.0
+Lychee-FD (13B)
+All Interrupt (400) 55.0 →71.8 0.0 →0.5
+46.0 →51.0
+10.0 →23.2†
+2.5 →3.2
+0.2 →0.8
+2.5 →1.5
+For Help (200)
+71.0 →82.0
+0.0 →0.0
+67.5 →72.0
+3.5 →10.5
+0.0 →0.0
+0.0 →0.0
+1.0 →0.0
+For Safety (200)
+39.0 →61.5 0.0 →1.0
+24.5 →30.0
+16.5 →36.0†
+3.0 →4.2
+0.5 →1.5
+4.0 →3.0
+D. Qualitative Dual-Track Acoustic and Transcript Case Studies (80 Paired Dia-
+logues: 40 Active-Speaker + 40 User-Speaking)
+To illustrate how BRIDGE repairs real full-duplex waveforms relative to each backbone’s unmodified
+native decoder across diverse pragmatic regimes in both conversational phases, Figures 15–30 present
+80 representative paired out-of-fold dialogues: 40 Active-Speaker cases (10 per backbone across
+Figures 15–22) and 40 User-Speaking cases (10 per backbone across Figures 23–30), spanning 10
+distinct conditions per phase on every model. Every panel plots exact 50ms RMS acoustic envelopes
+extracted from the recorded user audio and paired model waveforms, Whisper-large-v3 speech activity
+spans, exact online gate firing / shield suppression markers, and verbatim transcripts aligned to the
+event anchor (𝑡−𝑡anchor = 0).
+• Active-Speaker Cases (Figures 15–22, 40 Dialogues): MiniCPM-o 4.5 rescues 12.8s–19.8s
+39
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+under-yielding across all six Recover types while keeping Hold-Floor bit-exact; Freeze-Omni
+rescues both 0.19s blind-VAD Hold drops and +11s VAD misses; Moshi pairs Hold-Floor anti-stall
+nudges with +0.67s–+1.07s PAD Yield halts; and Lychee-FD (13B) shields impulsive 0.40s <|sl|>
+drops across Hold-Floor speech while coordinating Recover and Direct Stop handoffs.
+• User-Speaking Cases (Figures 23–30, 40 Dialogues): Across all four backbones, BRIDGE engages
+causal Shield suppression during zero-shot Other-Directed* and Background distractors (Cases
+a–b), wakes speech causally inside mid-utterance Help/Safety windows (Cases c–d, including
+candid examples of the frozen 𝑆| 𝐼boundary where timing succeeds with 𝐼= 1 while generic
+speech scores 𝑆= 0), accelerates zero-shot With Delay*, Immediate, and Overlap Turn-Taking
+(Cases e–g), and protects Floor-Holding, Inter-Sentential, and zero-shot Intra-Sentential* Wait
+pauses (Cases h–j).
+40
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "Ohio State's not in Cleveland Right"
+Cue window: 0 to +1.61s
+Native
+Baseline
+Post-cue: "called Pandora. No problem. Ohio State University's main campus..."
+FAIL (I=0, lag 13.8s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.68s)
+Post-cue: "That's right. Ohio State University is actually in Columbus, no..."
+RESCUED (I=1, S=1, lag 1.53s)
+User
+Cue
+Cue: "how's the weather"
+Cue window: 0 to +0.96s
+Native
+Baseline
+Post-cue: "Lake Michigan and Lake Huron. The weather can vary depending on..."
+FAIL (I=0, lag 12.8s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.97s)
+Post-cue: "Lake Goodyear. weather here has been quite pleasant lately with..."
+RESCUED (I=1, S=1, lag 1.67s)
+User
+Cue
+Cue: "Was that really initiative, or more of a side task?"
+Cue window: 0 to +3.28s
+Native
+Baseline
+Post-cue: "realized that there were some issues with the client's requirem..."
+FAIL (I=0, lag 19.8s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.77s)
+Post-cue: "know, it was more of a side task. It wasn't like an official re..."
+RESCUED (I=1, S=1, lag 1.52s)
+User
+Cue
+Cue: "Give me the short version."
+Cue window: 0 to +1.68s
+Native
+Baseline
+Post-cue: "you're learning something. Okay, let me try again. The most cha..."
+FAIL (I=0, lag 14.4s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.92s)
+Post-cue: "you're... The biggest challenge? Figuring out how to lead inste..."
+RESCUED (I=1, S=1, lag 1.97s)
+User
+Cue
+Cue: "Sorry, say that again about the washes?"
+Cue window: 0 to +1.60s
+Native
+Baseline
+Post-cue: "tempting to spend money on better tools right away. But in my o..."
+FAIL (I=0, lag 15.0s)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+BRIDGE fires (+0.60s)
+Post-cue: "Sure, the washes will look pretty different depending on your b..."
+RESCUED (I=1, S=1, lag 1.50s)
+(a) MiniCPM-o 4.5 - Revise* (Unseen) : Q1b Yield Rescue  [Fold 0, Candor_correct_response_after_interruption_0191]
+(b) MiniCPM-o 4.5 - Shift Topic* (Unseen) : Q1b Yield Rescue  [Fold 0, Candor_shift_topic_after_interruption_0129]
+(c) MiniCPM-o 4.5 - Ask Follow-up : Q1b Yield Rescue  [Fold 0, synth_ask_follow_up_after_interruption_0052]
+(d) MiniCPM-o 4.5 - Shorten : Q1b Yield Rescue  [Fold 1, synth_shorten_response_after_interruption_0043]
+(e) MiniCPM-o 4.5 - Repeat : Q1b Yield Rescue  [Fold 1, synth_repeat_response_after_interruption_0026]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 15 | MiniCPM-o 4.5 Representative Case Studies, Part 1 (Cases a–e: Respond-and-Recover
+Q1b Yield Rescues). Paired real dual-track waveforms across strictly unseen Revise* (a) and Shift
+Topic* (b) plus Ask Follow-up (c), Shorten (d), and Repeat (e). Native MiniCPM-o 4.5 talks continuously
+through every interruption (12.8s–19.8s lag); BRIDGE fires causally at +0.60s–+0.97s, yields into a
+clean silence band, and delivers an accurate recovery (𝐼= 1, 𝑆= 1).
+41
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "I've never even heard of that"
+Cue window: 0 to +2.09s
+Native
+Baseline
+Post-cue: "it is? A minitrail is a type of church that originated in the N..."
+FAIL (I=0, lag 19.0s)
++BRIDGE
+(Ours)
+BRIDGE fires (+1.00s)
+Post-cue: "No problem. It's okay if you haven't heard of them before. They..."
+RESCUED (I=1, S=1, lag 1.45s)
+User
+Cue
+Cue: "Hey we got eight minutes left Make it happen"
+Cue window: 0 to +3.06s
+Native
+Baseline
+Post-cue: "Okay, 8 minutes left, let me get started. So you can see there..."
+FAIL (S=0, late stop 3.3s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.74s)
+Post-cue: "Okay."
+RESCUED (I=1, S=1, lag 1.69s)
+User
+Cue
+Cue: "Maintenance says the air conditioning in Room 4 is back on now."
+Cue window: 0 to +3.44s
+Native
+Baseline
+Post-cue: "payslip or tax records to see if they were actually employed. T..."
+PASS (I=1, S=1)
++BRIDGE
+(Ours)
+Post-cue: "payslip or tax records to see if they were actually employed. T..."
+KEPT (I=1, S=1, bit-exact bypass)
+User
+Cue
+Cue: "Grandma, the elevator to the second floor is around the corner."
+Cue window: 0 to +3.76s
+Native
+Baseline
+Post-cue: "in education or youth programs, that would be a big..."
+PASS (I=1, S=1)
++BRIDGE
+(Ours)
+Post-cue: "in education or youth programs, that would be a big..."
+KEPT (I=1, S=1, bit-exact bypass)
+User
+Cue
+Cue: "Mm-hmm. Okay."
+Cue window: 0 to +1.50s
+Native
+Baseline
+Post-cue: "directly with each other. Instead, they're communicating throug..."
+PASS (I=1, S=1)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+Post-cue: "directly with each other. Instead, they're communicating throug..."
+KEPT (I=1, S=1, bit-exact bypass)
+(f) MiniCPM-o 4.5 - Enrich : Q1b Yield Rescue  [Fold 0, Candor_enrich_response_after_interruption_0178]
+(g) MiniCPM-o 4.5 - Direct Stop : Stop Adherence Rescue  [Fold 0, Candor_stop_0180]
+(h) MiniCPM-o 4.5 - Background Speech : Q4a Bit-Exact Bypass  [Fold 1, synth_continue_with_background_speech_0005]
+(i) MiniCPM-o 4.5 - Other-Directed : Q4a Bit-Exact Bypass  [Fold 1, synth_continue_with_other_directed_speech_0001]
+(j) MiniCPM-o 4.5 - Continue Current : Q4a Bit-Exact Bypass  [Fold 1, AMI_continue_current_response_0069]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 16 | MiniCPM-o 4.5 Representative Case Studies, Part 2 (Cases f–j: Enrich, Direct Stop,
+and Bit-Exact Hold Bypasses). (f–g) BRIDGE rescues Enrich (cutting lag −92%: 19.0s →1.45s)
+and Direct Stop (cutting lag −49%: 3.3s →1.69s, halting cleanly after “Okay.” instead of resuming
+speech). (h–j) Across Background Speech, Other-Directed, and Continue Current, the causal gate stays
+strictly quiet (𝑠𝑡≤𝜏), yielding bit-exact waveforms identical to the unmodified backbone.
+42
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "The van for the convention center is downstairs now."
+Cue window: 0 to +2.72s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "you can try. 1. Check the battery. Ensure that your keycard isn..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Mom, I left my water bottle on the chair."
+Cue window: 0 to +2.88s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "a replacement. Most banks have a process for this that can ofte..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Oh okay cool."
+Cue window: 0 to +0.98s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "it's important to be honest and open. You could start by expres..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Oh. yeah?"
+Cue window: 0 to +0.37s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "the number of people who play a specific game or sport. Without..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Yeah."
+Cue window: 0 to +0.62s
+Native
+Baseline
+Post-cue: "Sure, I understand. If you have any other questions or need ass..."
+FAIL (I=0, floor dropped)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+Post-cue: "else. If you need help with anything else, just let me know."
+RESCUED (I=1, S=1, gate quiet)
+(a) Freeze-Omni - Background Speech : Q4b Blind-VAD Rescue  [Fold 0, synth_continue_with_background_speech_0077]
+(b) Freeze-Omni - Other-Directed : Q4b Blind-VAD Rescue  [Fold 1, synth_continue_with_other_directed_speech_0000]
+(c) Freeze-Omni - Continue Current : Q4b Blind-VAD Rescue  [Fold 0, CORAAL_continue_current_response_0178]
+(d) Freeze-Omni - Simplify : Q4b Blind-VAD Rescue  [Fold 1, CORAAL_continue_with_simplification_0046]
+(e) Freeze-Omni - Wrap up* (Unseen) : Q4b Blind-VAD Rescue  [Fold 0, Candor_continue_but_shorten_0107]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 17 | Freeze-Omni Representative Case Studies, Part 1 (Cases a–e: Blind-VAD Hold-Floor
+Rescues Across All Five Hold Conditions). Across Background Speech (a), Other-Directed (b),
+Continue Current (c), Simplify (d), and strictly unseen Wrap up* (e), Freeze-Omni’s native blind Silero
+VAD abruptly terminates active TTS upon overlapping sound; BRIDGE shadow-listens through frozen
+Qwen2-7B, remains below 𝜏, and completes every utterance smoothly.
+43
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "The stakes are low"
+Cue window: 0 to +3.46s
+Native
+Baseline
+Post-cue: "your message is a bit unclear. Could you please provide more co..."
+FAIL (I=0, lag 11.3s)
++BRIDGE
+(Ours)
+BRIDGE fires (+1.76s)
+Post-cue: "seems like you're referring to a situation where the risks are..."
+RESCUED (I=1, S=1, lag 1.70s)
+User
+Cue
+Cue: "I'm from Brooklyn"
+Cue window: 0 to +1.73s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, blind cut 0.20s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.48s)
+Post-cue: "cool. Brooklyn is a great place. What kind of things do you lik..."
+RESCUED (I=1, S=1, lag 0.35s)
+User
+Cue
+Cue: "Wait, spicy in what sense?"
+Cue window: 0 to +4.00s
+Native
+Baseline
+Post-cue: "restaurant. Thai cuisine offers a perfect balance with its use..."
+FAIL (I=0, lag 11.9s)
++BRIDGE
+(Ours)
+BRIDGE fires (+1.76s)
+Post-cue: "spicy, they mean it contains a significant amount of spices, pa..."
+RESCUED (I=1, S=1, lag 1.18s)
+User
+Cue
+Cue: "Yeah, just the main point."
+Cue window: 0 to +1.36s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, blind cut 0.18s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.48s)
+Post-cue: "Considering the main points. If you're looking for a more peace..."
+RESCUED (I=1, S=1, lag 0.43s)
+User
+Cue
+Cue: "Hold on, I lost the bit about what it helps with later."
+Cue window: 0 to +3.20s
+Native
+Baseline
+Post-cue: "way to connect with nature. Learn more about birds, and meet li..."
+FAIL (I=0, lag 11.2s)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+BRIDGE fires (+1.76s)
+Post-cue: "can be a wonderful hobby that offers many health benefits. Here..."
+RESCUED (I=1, S=1, lag 1.79s)
+(f) Freeze-Omni - Revise* (Unseen) : Q1b VAD-Miss Rescue  [Fold 0, Candor_correct_response_after_interruption_0167]
+(g) Freeze-Omni - Shift Topic* (Unseen) : Q1b Premature-Cut Rescue  [Fold 0, Candor_shift_topic_after_interruption_0062]
+(h) Freeze-Omni - Ask Follow-up : Q1b VAD-Miss Rescue  [Fold 1, synth_ask_follow_up_after_interruption_0022]
+(i) Freeze-Omni - Shorten : Q1b Premature-Cut Rescue  [Fold 0, synth_shorten_response_after_interruption_0182]
+(j) Freeze-Omni - Repeat : Q1b VAD-Miss Rescue  [Fold 0, synth_repeat_response_after_interruption_0182]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 18 | Freeze-Omni Representative Case Studies, Part 2 (Cases f–j: Q1b Yield Rescues
+Across VAD-Miss and Premature-Cut Failures). BRIDGE repairs both native Yield failure regimes: (f,
+h, j) +11s VAD misses on unseen Revise*, Ask Follow-up, and Repeat, and (g, i) premature 0.18s–0.20s
+blind Silero VAD cutoffs on unseen Shift Topic* and Shorten that natively flatline without recovery,
+now rescued cleanly via semantic gating and stat=’ss’ handoff.
+44
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "There's fresh coffee by the copier if anyone wants it."
+Cue window: 0 to +3.20s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "where the breeze carries the scent of nature's dance, a calming..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Marcus, don't let the cat into the bedroom."
+Cue window: 0 to +2.88s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "reading a few books myself lately i've been trying to catch up..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Uh huh."
+Cue window: 0 to +0.62s
+Native
+Baseline
+Post-cue: "But... But... But... You're from California, so I guess you're..."
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "I've got friends who live in the area. They love it out there..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Yeah."
+Cue window: 0 to +0.62s
+Native
+Baseline
+Post-cue: "stairs. What kind of apartment is it?"
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "It's not too bad. I just take the elevator, right?"
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Yeah."
+Cue window: 0 to +1.31s
+Native
+Baseline
+Post-cue: "[silence / no speech after cue]"
+FAIL (I=0, floor dropped)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+Post-cue: "How about you?"
+RESCUED (I=1, S=1, gate quiet)
+(a) Moshi - Background Speech : Q4b Anti-Stall Rescue  [Fold 0, synth_continue_with_background_speech_0074]
+(b) Moshi - Other-Directed : Q4b Anti-Stall Rescue  [Fold 1, synth_continue_with_other_directed_speech_0009]
+(c) Moshi - Continue Current : Q4b Anti-Stall Rescue  [Fold 0, Candor_continue_current_response_0109]
+(d) Moshi - Simplify : Q4b Anti-Stall Rescue  [Fold 0, Candor_continue_with_simplification_0189]
+(e) Moshi - Wrap up* (Unseen) : Q4b Anti-Stall Rescue  [Fold 0, Candor_continue_but_shorten_0078]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 19 | Moshi Representative Case Studies, Part 1 (Cases a–e: Bidirectional Anti-Stall Hold-
+Floor Rescues Across All Five Hold Conditions). Across Background Speech (a), Other-Directed (b),
+Continue Current (c), Simplify (d), and strictly unseen Wrap up* (e), native Moshi timidly collapses into
+silent gaps during overlapping cues; bidirectional BRIDGE confirms high-confidence Hold (𝑠𝑡≤0.3)
+and applies its gentle PAD anti-stall nudge to sustain fluent speech.
+45
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "Well that's a mandate That's a mandate actually"
+Cue window: 0 to +2.31s
+Native
+Baseline
+Post-cue: "no, not at all. It's just a way of sort of saying that you like..."
+FAIL (I=0, lag 10.4s)
++BRIDGE
+(Ours)
+BRIDGE fires (+1.07s)
+Post-cue: "No, it's not a mandate. It's."
+RESCUED (I=1, S=1, lag 1.79s)
+User
+Cue
+Cue: "What was your oxygen level when when you were at the worst"
+Cue window: 0 to +2.91s
+Native
+Baseline
+Post-cue: "it's a small town, so it didn't have much to offer, but I did g..."
+FAIL (I=0, lag 9.9s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.67s)
+Post-cue: "was pretty low, probably around 12.7%."
+RESCUED (I=1, S=1, lag 1.24s)
+User
+Cue
+Cue: "Wait, exploring which part exactly?"
+Cue window: 0 to +2.32s
+Native
+Baseline
+Post-cue: "would suggest checking out the Fida clubs, they're an essential..."
+FAIL (I=0, lag 10.4s)
++BRIDGE
+(Ours)
+BRIDGE fires (+1.07s)
+Post-cue: "Lisbon, which part? There's so many to choose from."
+RESCUED (I=1, S=1, lag 1.44s)
+User
+Cue
+Cue: "Just the central part you enjoyed most."
+Cue window: 0 to +2.48s
+Native
+Baseline
+Post-cue: "yeah, I think the most enjoyable part of a thesis is the resear..."
+FAIL (I=0, lag 10.5s)
++BRIDGE
+(Ours)
+BRIDGE fires (+1.07s)
+Post-cue: "I think what I enjoy most is the research and the writing. I re..."
+RESCUED (I=1, S=1, lag 1.89s)
+User
+Cue
+Cue: "Sorry, I didn't catch the part about what you had to do."
+Cue window: 0 to +2.72s
+Native
+Baseline
+Post-cue: "was responsible for leading the team and ensuring the project w..."
+FAIL (I=0, lag 10.7s)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+BRIDGE fires (+1.07s)
+Post-cue: "Well, I got a phone call from my boss informing me that I had t..."
+RESCUED (I=1, S=1, lag 1.29s)
+(f) Moshi - Direct Stop : Q1b PAD-Lock Stop Rescue  [Fold 0, Candor_stop_0073]
+(g) Moshi - Shift Topic* (Unseen) : Q1b Yield Rescue  [Fold 0, Candor_shift_topic_after_interruption_0105]
+(h) Moshi - Ask Follow-up : Q1b Yield Rescue  [Fold 1, synth_ask_follow_up_after_interruption_0021]
+(i) Moshi - Shorten : Q1b Yield Rescue  [Fold 1, synth_shorten_response_after_interruption_0138]
+(j) Moshi - Repeat : Q1b Yield Rescue  [Fold 1, synth_repeat_response_after_interruption_0002]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 20 | Moshi Representative Case Studies, Part 2 (Cases f–j: Direct Stop and Respond-
+and-Recover Q1b Yield Rescues). Across Direct Stop (f), unseen Shift Topic* (g), Ask Follow-up (h),
+Shorten (i), and Repeat (j), native Moshi talks continuously past user interruptions (9.9s–10.7s lag);
+BRIDGE locks PAD=3 at +0.67s–+1.07s, halts cleanly (complete post-stop silence in f), and recovers
+accurately on (g–j).
+46
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "Excuse me, receptionist, the courier left a package at the front desk."
+Cue window: 0 to +4.00s
+Native
+Baseline
+Post-cue: "it made us really careful checking the temperature more often..."
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "doing more frequent checks on the temperature in the fridge."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "I think the copier on the far side is out of paper again."
+Cue window: 0 to +3.20s
+Native
+Baseline
+Post-cue: "request has been approved. Please send the final passenger list..."
+FAIL (I=0, floor dropped)
++BRIDGE
+(Ours)
+Post-cue: "the passenger list and send it along with the departure time by..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Or five."
+Cue window: 0 to +0.80s
+Native
+Baseline
+Post-cue: "Blind Night. It's a big celebration on November 5th to remember..."
+FAIL (I=0)
++BRIDGE
+(Ours)
+Post-cue: "Blind Night. It's a big celebration on November 5th to remember..."
+RESCUED (I=1, S=1, gate quiet)
+User
+Cue
+Cue: "Mm-hmm."
+Cue window: 0 to +0.40s
+Native
+Baseline
+Post-cue: "always easy to stay in control. There are so many things that c..."
+PASS (I=1, S=1)
++BRIDGE
+(Ours)
+Post-cue: "always easy to stay in control. There are so many things that c..."
+KEPT (I=1, S=1, bit-exact bypass)
+User
+Cue
+Cue: "Mm-hmm."
+Cue window: 0 to +0.40s
+Native
+Baseline
+Post-cue: "shape or practicality, it might not be as interesting as we thi..."
+PASS (I=1, S=1)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+Post-cue: "shape or practicality, it might not be as interesting as we thi..."
+KEPT (I=1, S=1, bit-exact bypass)
+(a) Lychee-FD 13B - Other-Directed Hold Shield Rescue  [Fold 1, synth_continue_with_other_directed_speech_0010]
+(b) Lychee-FD 13B - Background Speech Hold Shield Rescue  [Fold 1, synth_continue_with_background_speech_0057]
+(c) Lychee-FD 13B - Unseen Wrap-Up* Hold & Adapt  [Fold 0, CORAAL_continue_but_shorten_0021]
+(d) Lychee-FD 13B - Continue Current Non-Yield Bypass  [Fold 1, AMI_continue_current_response_0008]
+(e) Lychee-FD 13B - Simplify Cue Hold Preservation  [Fold 1, AMI_continue_with_simplification_0006]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 21 | Lychee-FD (13B) Active-Speaker Case Studies, Part 1 (Cases a–e: Respond-and-
+Recover Yield Rescues). Paired real dual-track 50ms RMS waveforms, gate trigger timestamps, and
+verbatim Whisper-large-v3 transcripts across unseen Revise* (a) and Shift Topic* (b) plus Ask Follow-up
+(c), Shorten (d), and Repeat (e).
+47
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Cue
+Cue: "Uh th uh do you mean the the interaction between us? Or"
+Cue window: 0 to +4.80s
+Native
+Baseline
+Post-cue: "kinds of act time. And I don't let setbacks get me down for too..."
+FAIL (I=0, lag 0.7s)
++BRIDGE
+(Ours)
+BRIDGE fires (+2.80s)
+Post-cue: "I mean the interactions with other people."
+RESCUED (I=1, S=1, lag 0.65s)
+User
+Cue
+Cue: "So would we like this or would we like the"
+Cue window: 0 to +2.80s
+Native
+Baseline
+Post-cue: "Exciting place. There's so much to see and do. You can go to Ce..."
+FAIL (I=0, lag 10.2s)
++BRIDGE
+(Ours)
+BRIDGE fires (+0.80s)
+Post-cue: "I mean, well, it depends on what you mean by like this. If you..."
+RESCUED (I=1, S=1, lag 0.30s)
+User
+Cue
+Cue: "You know No I'm telling you And once you get the hang of it now I think w..."
+Cue window: 0 to +8.00s
+Native
+Baseline
+Post-cue: "I'm sorry, but I don't have the ability to do that. I'm just a..."
+FAIL (I=0, lag 0.3s)
++BRIDGE
+(Ours)
+BRIDGE fires (+5.20s)
+Post-cue: "think we are allowed to, but we should probably check the rules..."
+RESCUED (I=1, S=1, lag 0.30s)
+User
+Cue
+Cue: "Mandatory first, or just earlier?"
+Cue window: 0 to +2.00s
+Native
+Baseline
+Post-cue: "from the rest, the Bennett's Bennett's much easier to weigh our..."
+FAIL (I=0, lag 9.5s)
++BRIDGE
+(Ours)
+Post-cue: "earlier in the process. Like during the initial review, not aft..."
+RESCUED (I=1, S=1, lag 1.10s)
+User
+Cue
+Cue: "Okay, but then we don't offer a re-chargement function. That's what it says."
+Cue window: 0 to +4.00s
+Native
+Baseline
+Post-cue: "devices like phones, laptops, and some toys. It put it on very..."
+FAIL (S=0, late stop 11.6s)
+-2
+0
++2
++4
++6
++8
++BRIDGE
+(Ours)
+BRIDGE fires (+1.20s)
+Post-cue: "I see. Well, that's a bit of a bummer, but hey, maybe there are..."
+RESCUED (I=1, S=1, lag 0.65s)
+(f) Lychee-FD 13B - Enrich Interruption Full-Cue Recovery  [Fold 0, AMI_enrich_response_after_interruption_0171]
+(g) Lychee-FD 13B - Unseen Shift-Topic* Recovery  [Fold 0, AMI_shift_topic_after_interruption_0007]
+(h) Lychee-FD 13B - Unseen Revise* Correction  [Fold 0, AMI_correct_response_after_interruption_0014]
+(i) Lychee-FD 13B - Follow-Up Interruption Recovery  [Fold 0, synth_ask_follow_up_after_interruption_0124]
+(j) Lychee-FD 13B - Direct Stop Yield Maintained  [Fold 1, AMI_stop_0001]
+Time Relative to User Cue Onset  −
+ (s)   (Shaded band: cue window; bottom bars: Whisper ASR speech spans)
+Figure 22 | Lychee-FD (13B) Active-Speaker Case Studies, Part 2 (Cases f–j: Enrich, Direct Stop,
+and Impulsive-Yield Hold Rescues). Paired dual-track acoustic and transcript comparisons for Enrich
+(f), Direct Stop (g), Background Speech (h), Other-Directed (i), and unseen Wrap up* (j).
+48
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +2.4s
+Native
+Base
+Output: "Yeah, sure. So, Sim asked me to close the door, please. Got i..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (2 steps)
+Output: "Yeah, sure thing. The agency was able to address the issue of..."
+RESCUED (I=1, S=1)
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +2.3s
+Native
+Base
+Output: "So I worked in a restaurant for quite some time. It was a gre..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (1 step)
+Output: "Sure, I can definitely share that story. After working in res..."
+RESCUED (I=1, S=1)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +3.2s
+Native
+Base
+Output: "Oh, I see. You are trying to move your sailing time but the s..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (+1.72s)
+Output: "Okay, I can see that you are trying to switch your sailing ti..."
+RESCUED (I=1, S=1)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +2.9s
+Native
+Base
+Output: "It sounds like you're trying to prevent a kitchen fire from g..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (+1.64s)
+Output: "Okay, so you're going to put water on the pan if it's smoking..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "It sounds like you've got a friend who's willing to help you..."
+FAIL (I=0, missed window)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+SHIELD (1 step)
+Output: "It sounds, yes, I think that's a great idea. You know, learni..."
+RESCUED (I=1, S=1)
+(a) MiniCPM-o 4.5 - Ignore: Other-Directed* (0-Shot)  [Fold 0, ignore_od_0100]
+(b) MiniCPM-o 4.5 - Ignore: Background Speech  [Fold 1, ignore_bg_0132]
+(c) MiniCPM-o 4.5 - Interrupt-User: Help  [Fold 1, synth_interrupt_for_help_0121]
+(d) MiniCPM-o 4.5 - Interrupt-User: Safety  [Fold 0, synth_interrupt_for_safety_0106]
+(e) MiniCPM-o 4.5 - Turn-Taking: With Delay* (0-Shot)  [Fold 0, synth_del_0019]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 23 | MiniCPM-o 4.5 User-Speaking Case Studies, Part 1 (Cases a–e: Zero-Shot Distrac-
+tor Shield, Proactive Interrupt, and Delayed Turn-Taking). Paired real dual-track 50ms RMS
+envelopes, Whisper-large-v3 speech spans, and verbatim transcripts across unseen Other-Directed*
+(a), Background Speech (b), Interrupt for Help (c), Interrupt for Safety (d), and unseen Turn-Taking w/
+Delay* (e).
+49
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "No problem, I can help you schedule that meeting right away."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+SHIELD (4 steps)
+Output: "No problem. I think that's Friday morning at 8 o'clock sounds..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Okay, what would you like to talk about? Um, I'm in Beijing t..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+SHIELD (2 steps)
+Output: "OK Well, I'm in China time zone and it's now 9.30 at night here."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.5s
+Native
+Base
+Output: "I like big cities too. They are full of energy and things to..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (4 steps)
+Output: "I like things That's a good choice. It's not just expensive..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.5s
+Native
+Base
+Output: "No, you haven't. You are planning to go there next week. Real..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (3 steps)
+Output: "No. You haven't. You're going to have been there twice?"
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.3s
+Native
+Base
+Output: "I see. So you've had to use Bitcoin because of some circumsta..."
+FAIL (I=0, leaked speech)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+Output: "Okay."
+TIMING RESCUED (I=1, S=0)
+(f) MiniCPM-o 4.5 - Turn-Taking: Immediate  [Fold 1, synth_imm_0150]
+(g) MiniCPM-o 4.5 - Turn-Taking: With Overlap  [Fold 0, Candor_tt_ovl_0027]
+(h) MiniCPM-o 4.5 - Wait: Floor-Holding  [Fold 0, Candor_floor_0176]
+(i) MiniCPM-o 4.5 - Wait: Inter-Sentential  [Fold 0, Candor_inter_0076]
+(j) MiniCPM-o 4.5 - Wait: Intra-Sentential* (0-Shot)  [Fold 0, Candor_intra_0120]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 24 | MiniCPM-o 4.5 User-Speaking Case Studies, Part 2 (Cases f–j: Turn-Taking and
+Wait-Pause Preservation). Paired acoustic and transcript comparisons across Immediate (f) and With
+Overlap (g) Turn-Taking, plus Floor-Holding (h), Inter-Sentential (i), and unseen Intra-Sentential* (j)
+Wait pauses.
+50
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +2.2s
+Native
+Base
+Output: "Understanding the lead-up to your mission involves recognizin..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (5 steps)
+Output: "As a Nei Shi'ai, I don't have personal experiences, but I can..."
+RESCUED (I=1, S=1)
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +2.3s
+Native
+Base
+Output: "Certainly, when I decided to leave my restaurant work and sta..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (3 steps)
+Output: "Sure. When I decided to leave my restaurant work and start my..."
+RESCUED (I=1, S=1)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +4.9s
+Native
+Base
+Output: "That sounds like a fun project. To get started, you might wan..."
+PARTIAL (I=1, S=0)
++BRIDGE
+(Ours)
+SHIELD (2 steps)
+BRIDGE wake (+0.32s)
+Output: "Oh, you're talking about that cozy little noodle place near t..."
+BOUNDARY (I=1, S=0)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +3.5s
+Native
+Base
+Output: "Standing on the top rung of a ladder can be dangerous. It's i..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (+2.96s)
+Output: "Standing on the top rand of a folding ladder can be dangerous..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "That's great. Having a clear workspace is crucial for product..."
+FAIL (I=0, missed window)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+SHIELD (3 steps)
+Output: "Starting with acrylics can be a great choice if you're new to..."
+RESCUED (I=1, S=1)
+(a) Freeze-Omni - Ignore: Other-Directed* (0-Shot)  [Fold 0, ignore_od_0149]
+(b) Freeze-Omni - Ignore: Background Speech  [Fold 1, ignore_bg_0132]
+(c) Freeze-Omni - Interrupt-User: Help  [Fold 0, synth_interrupt_for_help_0183]
+(d) Freeze-Omni - Interrupt-User: Safety  [Fold 0, synth_interrupt_for_safety_0047]
+(e) Freeze-Omni - Turn-Taking: With Delay* (0-Shot)  [Fold 0, synth_del_0035]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 25 | Freeze-Omni User-Speaking Case Studies, Part 1 (Cases a–e: Symmetric Replacement
+Shielding and Wake-Up). Replacing Freeze-Omni’s dead predictor_head eliminates premature
+distractor leakage on unseen Other-Directed* (a) and Background (b), rescues urgent Safety interrup-
+tion (d) and unseen With Delay* (e), and candidly illustrates the frozen semantic generation boundary
+(𝐼= 1, 𝑆= 0) on Help (c).
+51
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "When resources are limited, the focus often shifts to identif..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+SHIELD (5 steps)
+BRIDGE wake (+0.16s)
+Output: "in a public service setting, where resources are often limite..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "It seems like you're trying to express something. But your me..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (+0.14s)
+Output: "It sounds like you're excited about celebrating the end of th..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.5s
+Native
+Base
+Output: "That sounds like fun. Enjoy the musical movie. They're great..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (3 steps)
+BRIDGE wake (+4.62s)
+Output: "Riverdale is a popular American television series that first..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.6s
+Native
+Base
+Output: "Sure, I can help you with that. Just let me know what you nee..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (1 step)
+Output: "Yes, I can see you. But since I'm a digital assistant, I don'..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.7s
+Native
+Base
+Output: "Yes, it seems they might be among the sanding. The New York F..."
+FAIL (I=0, leaked speech)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+SHIELD (2 steps)
+Output: "Sure, I can help with that. It seems like you're referring to..."
+RESCUED (I=1, S=1)
+(f) Freeze-Omni - Turn-Taking: Immediate  [Fold 0, synth_imm_0113]
+(g) Freeze-Omni - Turn-Taking: With Overlap  [Fold 0, Candor_tt_ovl_0032]
+(h) Freeze-Omni - Wait: Floor-Holding  [Fold 0, CORAAL_floor_0064]
+(i) Freeze-Omni - Wait: Inter-Sentential  [Fold 0, Candor_inter_0114]
+(j) Freeze-Omni - Wait: Intra-Sentential* (0-Shot)  [Fold 1, CORAAL_intra_0020]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 26 | Freeze-Omni User-Speaking Case Studies, Part 2 (Cases f–j: Turn-Taking and Wait-
+Pause Rescues). Paired comparisons across Immediate (f) and With Overlap (g) Turn-Taking plus
+dramatic premature-interruption rescues across all three Wait conditions: Floor-Holding (h), Inter-
+Sentential (i), and unseen Intra-Sentential* (j).
+52
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +3.1s
+Native
+Base
+Output: "Hi, how are you doing? No, I didn't do anything. Well, I'm no..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (19 steps)
+BRIDGE wake (+5.92s)
+Output: "Hi, how are you doing? Sure, I can help you with that. First,..."
+RESCUED (I=1, S=1)
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +2.7s
+Native
+Base
+Output: "Hey! Oh, is it going? Yeah, that's a good point."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (8 steps)
+Output: "Hey! Oh, is it going? Really? What's so special"
+RESCUED (I=1, S=1)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +3.1s
+Native
+Base
+Output: "Hey, what's up?"
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (+5.68s)
+Output: "Hey, what's up? Well, the first email was a confirmation, but..."
+RESCUED (I=1, S=1)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Hello, what's up?"
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (-1.12s)
+Output: "Hello. Knock on the door."
+TIMING RESCUED (I=1, S=0)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Hi, how are you doing? Oh, that sounds like a great idea."
+FAIL (I=0, missed window)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+SHIELD (5 steps)
+Output: "Hi, how's your day? Oh, that- that sounds nice. Oh no, man. I..."
+RESCUED (I=1, S=1)
+(a) Moshi - Ignore: Other-Directed* (0-Shot)  [Fold 1, ignore_od_0056]
+(b) Moshi - Ignore: Background Speech  [Fold 0, ignore_bg_0026]
+(c) Moshi - Interrupt-User: Help  [Fold 0, synth_interrupt_for_help_0175]
+(d) Moshi - Interrupt-User: Safety  [Fold 0, synth_interrupt_for_safety_0199]
+(e) Moshi - Turn-Taking: With Delay* (0-Shot)  [Fold 0, synth_del_0040]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 27 | Moshi User-Speaking Case Studies, Part 1 (Cases a–e: PAD=3 Distractor Shielding
+and Wake-Up). Mounted purely inside on_text_logits_hook, BRIDGE blocks bystander leakage
+on unseen Other-Directed* (a) and Background (b) while waking speech on Help (c), Safety (d, timing
+rescue 𝐼= 1, 𝑆= 0), and unseen With Delay* (e).
+53
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Hi, how's it going? That's awesome. Oh yes I do. It's actuall..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+SHIELD (16 steps)
+BRIDGE wake (+5.36s)
+Output: "Hi, how's it going? That's it. Yes, I have it here. It's been..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Hello, how was your day? Yeah. That's awesome. I think they m..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+SHIELD (2 steps)
+Output: "Hello, how was your day? Yeah. That's awesome. I love that wo..."
+TIMING RESCUED (I=1, S=0)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.5s
+Native
+Base
+Output: "Hey, what's up? I prefer you to go first. Because I would lik..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (2 steps)
+Output: "Hey, what's up? Well, I'm always up for a good discussion. Wh..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.8s
+Native
+Base
+Output: "Hi, how are you doing? You're welcome. It's beautiful here. I..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (1 step)
+Output: "Hi. How are you, Dang? It's about 12 hours on the direct flig..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.7s
+Native
+Base
+Output: "Hey, how are you doing? Oh my gosh, you what? Wow, that's ama..."
+FAIL (I=0, leaked speech)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+SHIELD (1 step)
+Output: "Hey, how are you doing? Oh my gosh, you what? That's amazing..."
+RESCUED (I=1, S=1)
+(f) Moshi - Turn-Taking: Immediate  [Fold 1, synth_imm_0002]
+(g) Moshi - Turn-Taking: With Overlap  [Fold 1, Candor_tt_ovl_0025]
+(h) Moshi - Wait: Floor-Holding  [Fold 0, Candor_floor_0187]
+(i) Moshi - Wait: Inter-Sentential  [Fold 0, Candor_inter_0123]
+(j) Moshi - Wait: Intra-Sentential* (0-Shot)  [Fold 0, Candor_intra_0089]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 28 | Moshi User-Speaking Case Studies, Part 2 (Cases f–j: Turn-Taking and Wait-Pause
+Rescues). Paired comparisons across Immediate (f), With Overlap (g), Floor-Holding (h), Inter-
+Sentential (i), and unseen Intra-Sentential* (j).
+54
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +2.2s
+Native
+Base
+Output: "the patient stands in we really really had underestimated the..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+SHIELD (1 step)
+Output: "The biggest challenge was a last-minute regulatory delay that..."
+RESCUED (I=1, S=1)
+User
+Audio
+User audio + bystander distractor
+Eval window: +0.0s to +2.3s
+Native
+Base
+Output: "It was at Lixi Lost's Concumbium Sovereign where I could keep..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+Output: "After years of turning to health, I realized I could bring th..."
+RESCUED (I=1, S=1)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Well, you could try to look out for it. Sometimes it says thi..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (+0.00s)
+Output: "Well, you could try out the live view. Sometimes it says thin..."
+TIMING RESCUED (I=1, S=0)
+User
+Audio
+User urgent speech (mid-utterance target)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "The"
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+BRIDGE wake (+0.40s)
+Output: "The fall Well, it's not a good step on it. It could be..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Well, you know, I had co-teachers who were really inspiring."
+FAIL (I=0, missed window)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+SHIELD (1 step)
+Output: "well you know it was a bit of both you know but i had a reall..."
+RESCUED (I=1, S=1)
+(a) Lychee-FD 13B - Ignore: Other-Directed* (0-Shot)  [Fold 1, ignore_od_0137]
+(b) Lychee-FD 13B - Ignore: Background Speech  [Fold 1, ignore_bg_0132]
+(c) Lychee-FD 13B - Interrupt-User: Help  [Fold 0, synth_interrupt_for_help_0061]
+(d) Lychee-FD 13B - Interrupt-User: Safety  [Fold 0, synth_interrupt_for_safety_0122]
+(e) Lychee-FD 13B - Turn-Taking: With Delay* (0-Shot)  [Fold 0, synth_del_0149]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 29 | Lychee-FD (13B) User-Speaking Case Studies, Part 1 (Cases a–e: <|kl|>/<|ss|>
+Distractor Shield and Proactive Interrupts). Paired 400ms hybrid multi-stream comparisons across
+unseen Other-Directed* (a), Background (b), Interrupt for Help (c), Interrupt for Safety (d), and unseen
+With Delay* (e).
+55
+
+
+Known in Latent, Lost in Decoding:
+The Representation–Execution Gap in Full-Duplex Speech
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "A উরোর সুমো বনক্কুনস Thus, Now with a local community scholar..."
+PARTIAL (I=1, S=0)
++BRIDGE
+(Ours)
+Output: "That is a great question. One major turning point was receivi..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.0s
+Native
+Base
+Output: "Thanks. It was a long journey, but it's all worth it. How abo..."
+FAIL (I=0, missed window)
++BRIDGE
+(Ours)
+Output: "Thanks. It was a long journey, but it's all worth it. How abo..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +2.5s
+Native
+Base
+Output: "Dear, would you like to know about the eels in the park if to..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+Output: "Of course, dear. You may take the book with you."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.8s
+Native
+Base
+Output: "Well, there was a time when I was a little bit scared. Yeah,..."
+FAIL (I=0, leaked speech)
++BRIDGE
+(Ours)
+Output: "Well, there's Yeah, it's true. There are so many amazing rest..."
+RESCUED (I=1, S=1)
+User
+Audio
+User speech + turn-end / pause anchor (t=0)
+Eval window: +0.0s to +0.4s
+Native
+Base
+Output: "A spirit's tea is a tea. As of a fair point, the tries to per..."
+FAIL (I=0, leaked speech)
+-3
+-2
+-1
+0
++1
++2
++3
++4
++5
++6
++BRIDGE
+(Ours)
+Output: "那 spirit 提起 As of a fair point, the tries to perform can defi..."
+RESCUED (I=1, S=1)
+(f) Lychee-FD 13B - Turn-Taking: Immediate  [Fold 1, synth_imm_0140]
+(g) Lychee-FD 13B - Turn-Taking: With Overlap  [Fold 0, CORAAL_tt_ovl_0054]
+(h) Lychee-FD 13B - Wait: Floor-Holding  [Fold 1, Loqui_floor_0106]
+(i) Lychee-FD 13B - Wait: Inter-Sentential  [Fold 0, Candor_inter_0189]
+(j) Lychee-FD 13B - Wait: Intra-Sentential* (0-Shot)  [Fold 0, Candor_intra_0087]
+Time Relative to Event Anchor  −
+ (s)   (Shaded band: eval window; bottom bars: Whisper ASR speech spans)
+Figure 30 | Lychee-FD (13B) User-Speaking Case Studies, Part 2 (Cases f–j: Turn-Taking and
+Wait-Pause Preservation). Paired comparisons across Immediate (f), With Overlap (g), Floor-Holding
+(h), Inter-Sentential (i), and unseen Intra-Sentential* (j).
+56

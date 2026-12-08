@@ -1,0 +1,2490 @@
+BLIP-Live-Jev: Learning Jev-Style Response Decision Controller
+for Proactive Streaming Video Assistance
+Kanchana Ranasinghe
+Artemis Panagopoulou
+Wenting Zhao
+Shelby Heinecke
+Huan Wang
+Silvio Savarese
+Honglu Zhou
+Salesforce AI Research
+bliplive.salesforceresearch.ai
+Abstract
+Proactive streaming video assistants must repeatedly de-
+cide when to speak, while avoiding premature, repetitive, or
+incorrect statements. Continuous monitoring is essential,
+but useful responses are sparse. We present BLIP-Live-Jev,
+a framework that separates a dedicated Jev-style response
+controller from a response generation model.
+Formulat-
+ing response decisions as an LLM-based classification task
+combines the strengths of pretrained VLMs with the infer-
+ence efficiency gained by avoiding iterative generation. We
+first construct a training pipeline with supervised tuning fol-
+lowed by RL tuning, leveraging this inference efficiency to
+perform whole-episode rollouts on videos up to 300 sec-
+onds long. This trains response control over complete in-
+teractions without updating the answer model. We evalu-
+ate our resulting controller model on 14 tasks across three
+benchmarks, achieving a strong balance between inference
+cost and performance. Results show improved interaction
+quality on long egocentric videos including state-of-the-art
+performance on ESTP-Bench, up to 9x faster amortized in-
+ference when integrated with a Qwen3.5 model, and up to
+96% lower token usage when integrated with Gemini and
+OpenAI APIs. Our code and models are released publicly.
+1. Introduction
+Proactive video assistance requires continuous monitoring
+but only occasional, well-timed responses. Invoking a large
+answer model at every observation is therefore costly. A
+smaller controller could decide when to call it, but this de-
+cision still requires understanding the video, the user re-
+quest, and what has already been reported. Making these
+timing decisions efficient while leveraging the knowledge
+available in pretrained vision-language models (VLMs) re-
+mains a central challenge.
+Earlier work explores response timing prediction sep-
+0
+100
+200
+300
+400
+500
+600
+700
+Inference time (seconds) ↓
+25
+30
+35
+40
+45
+50
+Mean PAUC-F ↑
+Proactive Video QA
+ESTP-Bench Explicit
+Qwen 3.5 A3B
+Ours + Qwen 3.5 A3B
+10M
+30M
+100M
+300M
+1B
+3B
+Token consumption ↓ (log scale)
+25
+30
+35
+40
+45
+50
+Mean PAUC-F ↑
+GPT-5.6-Sol
+Gemini 3.8 Flash
+Backend
+Ours + backend
+Figure 1.
+Inference Efficiency of BLIP-Live-Jev.
+(Above)
+Mean PAUC-F increases with inference speedup of 9.0x on Proac-
+tiveVideoQA [35] and 7.9x on ESTP-Bench (Explicit Proactive
+Split), when integrating our BLIP-Live-Jev with a Qwen3.5-A3B
+model.
+(Below) Mean PAUC-F on ProactiveVideoQA [35] in-
+creases while using 95.3% fewer tokens with GPT-5.6-Sol and
+96.6% fewer tokens with Gemini-3.8-Flash by integrating
+BLIP-Live-Jev.
+arated from autoregressive textual response generation in
+VLMs.
+VideoLLM-online uses a streaming EOS token
+prediction objective to learn when to respond [4], while
+StreamBridge uses a compact external activation model
+with a binary classification head [32]. Similarly, Dispider
+separates perception and response decision-making from
+asynchronous answer generation [25]. Such modular ap-
+proaches motivate separating continuous monitoring from
+answer generation.
+1
+arXiv:2612.07612v1  [cs.CV]  4 Dec 2026
+
+
+Query: “Let me know when the person starts pouring into the bottle.”
+01:25
+01:29
+01:31
+01:34
+01:39
+Silence
+Wait for evidence
+Silence
+Evidence is still incomplete
+Response
+Report the new event
+Standby
+Event already reported
+Silence
+No new relevant event
+Causal observations
+Video + request + response 
+history
+Jev-style selector
+Learns when to respond
+Answer backend
+Separate frozen generator
+Response only
+“They are pouring 
+into the bottle.”
+Silence / Standby: no answer generation
+Generated answers update history
+Figure 2. Learning when to speak independently of answer generation. A standing request remains active as video evidence arrives.
+Our Jev-style selector waits while the requested event is absent, invokes a separate answer backend when new evidence warrants a response,
+and selects STANDBY while the reported event continues. Actual generated answers enter later interaction history.
+However, recent methods that achieve state-of-the-art
+performance on proactive streaming tasks unify response
+timing and answer generation. VideoChat3 and BLIP-Live
+use supervised fine-tuning to train models to predict explicit
+response-state tokens followed by answer text [18, 27],
+while MMDuet2 similarly learns to interleave response-
+state prediction and answer generation through multi-turn
+reinforcement learning [36].
+In these later formulations,
+response-state decisions and answer text are generated
+through the same interface.
+Motivated by the recent success of Jev-style structured
+decision models across diverse visual tasks [16], we inves-
+tigate whether such efficient controllers built on pretrained
+multimodal representations can support response-state de-
+cisions in proactive streaming assistance.
+Recent meth-
+ods such as Visual-Jev and PixelJev read candidate prob-
+abilities from pretrained vision-language models for image-
+based decisions [37, 41]; VideoJev scores temporal inter-
+vals and answer options for video grounding and question
+answering [42]. RoboJev predicts task success from robot
+videos [5], while JevVLA learns an energy function to se-
+lect and refine robot actions [33]. These methods use dif-
+ferent readouts, but share an emphasis on explicit decisions
+rather than open-ended answer text. We build on this direc-
+tion using a JevAny-style contextual action selector [16] for
+response control in proactive streaming tasks.
+We present BLIP-Live-Jev, a framework for learning
+a dedicated Jev-style response controller for proactive
+streaming video assistance (Fig. 2). We construct a suitable
+training pipeline consisting of supervised fine-tuning fol-
+lowed by whole-episode reinforcement learning, leveraging
+the model’s inference efficiency to train on rollouts up to
+300 seconds long. Compared with binary activation heads,
+our controller scores contextual descriptions of three re-
+sponse actions directly. During whole-episode training, the
+controller retains its own decisions and the actual generated
+answers in its interaction history, learning from their com-
+bined effects on interaction quality. Unlike generative re-
+sponse policies, our method updates only the response con-
+troller while keeping answer-generation weights fixed. We
+further demonstrate that the same controller, trained with a
+single Qwen3.5 answer backend, transfers to closed-source
+GPT and Gemini API models without additional controller
+training. Together, these results support three contributions:
+1. Learning dedicated response control: We develop a
+Jev-style controller for proactive streaming video assis-
+tance along with a suitable supervised fine-tuning and
+whole-episode reinforcement learning pipeline.
+2. Transfer across answer models:
+We show that
+a
+controller
+trained
+with
+a
+single
+Qwen3.5
+an-
+swer
+backend
+transfers
+to
+GPT-5.6-Sol
+and
+Gemini-3.8-Flash API models without additional
+controller training or backend-specific tuning.
+3. Efficient proactive assistance. We demonstrate up to
+9x speedup in local inference time and up to 96% reduc-
+tion in commercial-model API token consumption while
+preserving competitive interaction quality (Figure 1).
+2
+
+
+2. Related Work
+Proactive streaming video and evaluation.
+Response
+timing is an integral aspect of proactive streaming video
+assistants.
+Benchmarks such as ProactiveVideoQA and
+ESTP-Bench reveal that models struggle to respond
+promptly while avoiding unnecessary outputs [35, 39].
+BLIP-Live explicitly assesses this trade-off using PAUC-F,
+which combines PAUC’s quality–timeliness score with an
+explicit firing-precision term [27]. Several methods control
+response timing through the answering VLM, using auxil-
+iary classifiers [34] or supervised EOS and response-state
+predictions [4, 18, 27]. We instead learn a dedicated re-
+sponse selector that determines when to invoke a separate
+frozen answer model.
+Separating decisions from generation.
+Earlier work has
+also explored external mechanisms for controlling response
+generation.
+Such methods are categorized into training-
+free and learning-based approaches. Training-free meth-
+ods control responses by tracking query and answer con-
+text [3] or suppressing repetitive generated responses via a
+rule-based harness [31]. Learning-based methods such as
+StreamBridge and Dispider use supervised response-timing
+labels to train separate binary classifiers that decide when
+to respond [25, 32]. Em-Garde takes a different approach
+by training a model to propose relevant visual cues us-
+ing downstream triggering rewards. These cues are then
+matched against incoming video using a frozen embed-
+ding model and a threshold-based triggering rule [40]. Our
+method uses a Jev-style contextual selector [16] that directly
+scores response actions from the video, user query, and in-
+teraction history, including actual earlier answers. A sepa-
+rate frozen answer model is invoked only when the selector
+chooses to respond.
+Learning proactive interaction.
+Training on supervised
+timing labels under annotated histories can leave a mis-
+match with deployment, where earlier model outputs influ-
+ence subsequent response decisions [17, 29]. To address
+this and related challenges, earlier work leverages rein-
+forcement learning to improve proactive response behavior.
+MMDuet2 and StreamPro apply GRPO to jointly optimize
+response generation and timing within a single generative
+policy [17, 36]. SyncPro optimizes distinct reasoning and
+response adapters on a shared backbone through complete
+causal rollouts and timing-based trajectory rewards [29].
+TurnWise addresses credit assignment across turns and bal-
+ances the contributions of waiting and response decisions to
+the training objective [8]. Unlike these approaches, we use
+RL to optimize only the response selector while keeping
+the answer model frozen. Unlike MMDuet2’s short training
+spans with ground-truth preceding replies [36], our com-
+plete causal rollouts retain the selector’s own decisions and
+actual generated answers throughout each episode. We use
+RLOO [1] with PAUC-F–aligned episode rewards to learn
+response control from its effects on answer quality, timeli-
+ness, and firing precision.
+3. Proactive Response Decisions
+Causal streaming interaction.
+Let q be a standing user
+request and Vt the video evidence available at timestamp t.
+The selector observes three inputs,
+xt = (q, Vt, Mt),
+(1)
+where Vt contains recent frames up to t, and Mt is the in-
+teraction history. This history is the selector’s memory: it
+contains earlier actions and answers, including any eligible
+earlier responses outside the visual window. Future frames,
+future actions, and reference answers are unavailable. A
+policy πθ selects at from
+A = {SILENCE, STANDBY, RESPONSE}.
+(2)
+SILENCE indicates that no relevant response is warranted.
+STANDBY indicates that there is evidence that an already
+reported event is continuing, so another answer would be
+redundant. RESPONSE indicates sufficient new evidence to
+answer the request. We retain these semantics from BLIP-
+Live [27].
+Separate answer backend.
+Only RESPONSE invokes a
+generator Gϕ, which receives q, Vt, and Mt and produces an
+answer yt. The resulting turn updates the interaction history
+used at later timestamps:
+Mt+1 = U(Mt, at, yt),
+(3)
+with an empty answer yt for non-response actions (U is a
+combination operator). During training, we keep the gener-
+ator parameters ϕ fixed and update only the selector param-
+eters θ. Both non-response actions suppress answer gener-
+ation (i.e. equivalent to silence), but their action records in
+the updated history distinguish irrelevant evidence from a
+continuing event already covered.
+This is a sequential policy rather than independent frame
+classification. An emitted answer can establish that an event
+has been covered, while an incorrect or incomplete answer
+can change the context of later decisions. Parameter sepa-
+ration permits backend replacement; it does not imply iden-
+tical response schedules after replacement.
+Interaction quality.
+We use PAUC-F [27], which com-
+bines PAUC’s quality-weighted timeliness component R
+with useful-fire precision P:
+P = Nuseful
+Nfires
+,
+F = 2PR
+P + R.
+(4)
+3
+
+
+Here Nfires counts every emitted answer. Each target turn
+contributes at most one useful response, using its earliest
+positively judged in-window answer; additional responses
+increase the denominator. R is the official PAUC compo-
+nent, not ordinary event recall. P = 0 when Nfires = 0 and
+F = 0 when P + R = 0.
+4. Learning a Jev Response Selector
+Our framework contains a Jev-style selector and a separate
+answer backend. We first learn the selector from annotated
+streaming histories, then refine its behavior through whole-
+episode interaction. Figure 3 summarizes both stages. Base
+and visual-encoder weights remain frozen; training updates
+the selector’s decoder adapters and action pointer.
+4.1. Contextual Action Selection
+Decision representation.
+We append descriptions of the
+three actions and a final decision marker to the causal obser-
+vation xt. The shared decoder computes a contextual state
+ut,a at the end of each action description and a marker state
+h⋆
+t . Following the JevAny pointer readout [16], learned pro-
+jections compare the marker with each candidate:
+ℓt,a = (Wqh⋆
+t )⊤(Wkut,a)
+√
+d
+,
+πθ(a | xt) = softmaxa(ℓt).
+(5)
+Candidate states depend on the causal context. The pointer
+scores the three actions within one decoder pass, without
+action-string decoding.
+Deployment.
+During evaluation, we select
+at = arg max
+a∈A ℓt,a.
+(6)
+The learned scores are unmodified: we add no action off-
+sets, response thresholds, calibration, or cooldowns. The
+generator is called only when at = RESPONSE, and its
+actual output is written into the interaction history at later
+timestamps.
+4.2. Supervised Initialization
+Streaming clips and targets.
+We use the BLIP-Live-
+780K dataset, D, for response content and temporal inter-
+vals [27]. We construct 32-frame causal clips with inputs
+q, Vt, and Mt. The interaction history contains timestamps,
+earlier actions, preceding ground-truth answers, and cover-
+age outside the clip. Irrelevant positions receive SILENCE,
+newly actionable evidence receives RESPONSE, and eligi-
+ble continuations after a reported event receive STANDBY.
+Trailing and post-response negatives teach that a standing
+request does not require continuous output.
+Action supervision.
+Given annotated observations x∗
+t and
+actions a∗
+t , we minimize
+LSFT = −E(x∗
+t ,a∗
+t )∼D log πθ(a∗
+t | x∗
+t ).
+(7)
+Answer text supplies prior context but receives no answer-
+generation loss in this stage. SFT establishes action seman-
+tics; RL then trains on the policy’s own response sequences.
+4.3. Whole-Episode Reinforcement Learning
+On-policy interaction.
+Starting from the supervised se-
+lector, we sample K complete trajectories for an episode.
+At each timestamp, an action is sampled from πθ(· | xt). A
+response calls the frozen generator, and subsequent obser-
+vations carry that trajectory’s own actions and answers in
+Mt. Later decisions are affected by earlier actions and gen-
+erated answers. Rollouts reach up to 300 seconds on our RL
+tuning videos. Episode lengths vary, but each decision uses
+a bounded causal window of at most 32 recent frames.
+Episode reward.
+For episodes with target responses, the
+emitted sequence receives the GPT-4.1 judged episode
+PAUC-F. We define F(τ) ∈[0, 1] as that reported episode
+score divided by 100:
+r(τ) =
+(
+F(τ),
+at least one target response,
+−0.25Nfires(τ),
+no target response.
+(8)
+We use ω = 0.5 and preserve native reply windows and
+absolute timestamps.
+All sampled fires count, including
+redundant or out-of-window responses. The frozen judge
+scores generated answer content against references; arriving
+within a target window is insufficient for semantic credit.
+Reference answers are available to the scorer, never to the
+acting policy. The event-free branch penalizes interruptions
+without assigning a positive reward for waiting.
+Trajectory-relative learning.
+We use REINFORCE with
+a leave-one-out baseline (RLOO) [1]. For the K trajectories
+of one episode, the detached advantage is
+Ae,k = r(τe,k) −
+1
+K −1
+X
+j̸=k
+r(τe,j).
+(9)
+The policy loss sums the selected action log-probabilities
+over every episode and trajectory in the batch:
+LPG = −1
+C
+E
+X
+e=1
+K
+X
+k=1
+weAe,k
+Te,k
+X
+t=1
+log πθ(ae,k,t | xe,k,t).
+(10)
+Here E = 8 and K = 4, so the outer sum covers all
+32 trajectories.
+Each source weight is we = 0.25, and
+4
+
+
+(a) Causal streaming inference
+User request
+Standing request
+Video evidence
+Frames up to time t
+Interaction 
+history
+Past actions + answers
+Jev-style selector
+Causal 
+decoder
+Trainable LoRA
+Action pointer
+Decision marker + 
+candidate states
+Silence     Standby     Response
+Silence
+Standby
+Response
+No answer
+No answer
+Answer backend
+Frozen weights
+Answer yₜ
+Request + causal evidence + history
+Actual generated answers enter future history
+(b) Training the response policy
+Supervised learning
+32 frame clip based training with 
+GT past actions & responses
+Initialized selector
+Decision policy
+Whole-episode rollouts
+Predicted action and response 
+guided generation
+Judge and episode reward
+PAUC-F Reward at Episode Level
+RLOO + SFT anchor update only the selector
+Figure 3. BLIP-Live-Jev Formulation and Training. (a) At each timestamp, a Jev-style selector scores three actions from the user
+request q, video evidence Vt, and interaction history Mt. Only RESPONSE invokes the frozen answer backend. (b) Supervised learning
+uses 32-frame clips with ground-truth prior actions and responses. RL instead collects complete episodes using sampled actions and actual
+generated answers. An episode-level PAUC-F reward supplies RLOO advantages; a supervised anchor and training-only regularization
+stabilize selector updates. Generator and judge weights remain frozen. We use GPT-4.1 judging for the RL tuning stage.
+C = 32 × 32 = 1024.
+We do not divide each tra-
+jectory by its own length.
+The same episode advantage
+weights response and non-response decisions. We use no
+learned critic and no group-standard-deviation normaliza-
+tion; equal-reward groups have zero reward-based policy
+gradient.
+Retaining supervised behavior.
+We include a categori-
+cal KL penalty relative to the frozen supervised reference
+policy π0, an entropy bonus, and a supervised anchor:
+LRL = LPG + β DKL(πθ∥π0) −η H(πθ)
++ λLanchor.
+(11)
+The bars denote weighted sums over collected decisions
+with the same normalization as Eq. 10. The anchor is action
+cross-entropy on supervised examples. No gradient passes
+through the judge, sampled history, reward calculation, or
+answer generator. We describe this objective as PAUC-F–
+aligned: episode PAUC-F is its task reward, but the total
+loss also contains regularization, and mean episode F dif-
+fers from benchmark-global F.
+5. Experiments
+In our experiments, we address three questions:
+1. Can Jev-style selectors improve response control?
+2. Can they operate with unseen response generators?
+3. Can they provide inference efficiency?
+We first describe our experimental setup, including the
+training datasets and evaluation protocols.
+5.1. Experimental Setup
+Training Data.
+We initialize the selector on the BLIP-
+Live-780K [27] training split.
+RL tuning uses 10, 240
+videos, half from BLIP-Live-780K [27] and half from
+ESTP-IT [39]. The combined training data contain a mix-
+ture of web-style exocentric data and egocentric data. All
+training data have been deduplicated against the down-
+stream evaluation datasets.
+Evaluation Protocols.
+For ProactiveVideoQA, we report
+GPT-4.1 judged PAUC-F on WEB, EGO, TV, and VAD
+following Ranasinghe et al. [27]. The four subsets cover
+general web, first-person, television series, and anomaly-
+detection videos. We report results for ω ∈{0, 0.5, 1} fol-
+lowing Wang et al. [35]. For ESTP-Bench, we report re-
+sults on the Explicit Proactive categories using the PAUC-
+F metric following Ranasinghe et al. [27]. For Streaming-
+Bench [19], we report task time accuracy for Proactive Out-
+put (PO) and the interactive PO-I task extension introduced
+by Ranasinghe et al. [27]. PO-I allows requests to change
+5
+
+
+Table 1. Results on ProactiveVideoQA. We report PAUC-F [27] with GPT-4.1 judgments. Baseline values are from [27]; bold and
+underline mark the best and second-best scores. Mean is average of the four subsets. Our methods and directly comparable baselines
+are highlighted. We evaluate our BLIP-Live-Jev framework using 3 different MLLMs for answer generation. Note that our model was
+directly integrated with GPT and Gemini (bottom two rows) with no additional tuning to align with the different generation models. For
+When2Speak + MLLM, parentheses report performance differences from the corresponding MLLM baseline: (+) gains and (−) losses.
+Model
+[WEB]
+[EGO]
+[TV]
+[VAD]
+[Mean]
+ω =
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+Proprietary Models
+GPT-4.1 [21]
+57.92
+60.19
+62.31
+33.15
+34.33
+35.36
+31.30
+32.56
+33.58
+28.00
+28.80
+29.49
+37.59
+38.97
+40.19
+GPT-4.1-mini [21]
+54.36
+57.19
+59.81
+21.63
+22.07
+22.44
+24.07
+24.82
+25.42
+19.92
+20.36
+20.74
+30.00
+31.11
+32.10
+Gemini-2.5-Pro [11]
+55.13
+57.67
+60.01
+32.70
+33.97
+35.06
+36.14
+37.98
+39.48
+23.84
+24.53
+25.11
+36.95
+38.54
+39.92
+Gemini-2.5-Flash [11]
+40.02
+41.31
+42.45
+9.27
+9.33
+9.38
+17.92
+18.33
+18.65
+4.31
+4.33
+4.35
+17.88
+18.33
+18.71
+Gemini-3.1-Pro [13]
+50.21
+52.76
+55.00
+19.83
+20.13
+20.38
+37.62
+39.49
+41.02
+0.66
+0.66
+0.66
+27.08
+28.26
+29.27
+Gemini-3.5-Flash-Lite [14]
+48.78
+51.20
+53.33
+11.14
+11.23
+11.31
+20.44
+20.96
+21.38
+0.44
+0.44
+0.44
+20.20
+20.96
+21.62
+Gemini-Live-2.5 [11]
+42.04
+46.59
+50.29
+9.89
+10.00
+10.09
+6.85
+6.94
+7.03
+7.60
+7.65
+7.69
+16.60
+17.80
+18.78
+GPT-5.6-Sol [22]
+57.62
+60.35
+62.87
+31.01
+32.03
+32.92
+38.75
+40.94
+42.74
+33.59
+34.81
+35.90
+40.24
+42.03
+43.61
+Gemini-3.8-Flash [15]
+51.22
+53.84
+56.15
+19.12
+19.44
+19.71
+30.56
+31.78
+32.76
+0.33
+0.33
+0.33
+25.31
+26.35
+27.24
+Open-Weight Models (No Streaming Video Training)
+Molmo2 8B [7]
+36.17
+38.22
+40.07
+10.70
+10.81
+10.90
+9.79
+9.88
+9.95
+6.61
+6.64
+6.66
+15.82
+16.39
+16.90
+MiniCPM-V 4.5 [38]
+37.16
+39.43
+41.40
+11.88
+12.04
+12.18
+4.38
+4.40
+4.41
+4.38
+4.39
+4.40
+14.45
+15.07
+15.60
+Inkling-Small [28]
+48.32
+50.42
+52.39
+24.62
+25.39
+26.06
+15.11
+15.31
+15.49
+9.62
+9.66
+9.69
+24.42
+25.20
+25.91
+Gemma4-A4B [12]
+41.92
+43.39
+44.71
+34.63
+35.94
+37.15
+26.17
+26.60
+27.01
+27.82
+28.50
+29.13
+32.64
+33.61
+34.50
+Qwen3.5-A3B [26]
+51.85
+54.24
+56.54
+37.62
+39.29
+40.82
+33.42
+34.47
+35.46
+41.90
+43.75
+45.51
+41.20
+42.94
+44.58
+Streaming Video Models (Trained for Streaming Responses)
+VideoLLM-Online [4]
+32.19
+32.20
+32.20
+6.64
+6.64
+6.64
+2.45
+2.45
+2.46
+0.00
+0.00
+0.00
+10.32
+10.32
+10.33
+EyeWO [39]
+38.97
+40.42
+41.81
+4.76
+4.77
+4.78
+3.24
+3.23
+3.23
+0.00
+0.00
+0.00
+11.74
+12.11
+12.46
+MMDuet [34]
+48.43
+50.76
+52.92
+7.48
+7.52
+7.55
+2.70
+2.71
+2.72
+2.41
+2.42
+2.42
+15.26
+15.85
+16.40
+MMDuet2 [36]
+50.69
+56.51
+61.46
+31.64
+32.28
+32.89
+30.34
+32.29
+33.91
+14.70
+14.97
+15.22
+31.84
+34.01
+35.87
+VideoChat3 [18]
+33.68
+34.70
+35.68
+28.86
+29.71
+30.51
+36.90
+39.53
+41.89
+22.84
+23.26
+23.66
+30.57
+31.80
+32.94
+BLIP-Live-Gemma [27]
+52.19
+56.46
+60.38
+41.81
+43.80
+45.61
+31.65
+33.27
+34.70
+30.85
+31.98
+33.01
+39.13
+41.38
+43.43
+BLIP-Live-Qwen [27]
+53.13
+57.48
+61.41
+43.77
+46.05
+48.13
+40.71
+43.11
+45.25
+46.56
+49.67
+52.55
+46.04
+49.08
+51.84
+When2Speak + Qwen3.5-A3B
+53.63
+(+1.78)
+58.43
+(+4.19)
+62.75
+(+6.21)
+43.26
+(+5.64)
+45.22
+(+5.93)
+47.08
+(+6.26)
+36.45
+(+3.03)
+37.11
+(+2.64)
+37.72
+(+2.26)
+37.77
+(-4.13)
+39.44
+(-4.31)
+40.96
+(-4.55)
+42.78
+(+1.58)
+45.05
+(+2.11)
+47.13
+(+2.55)
+When2Speak + GPT-5.6-Sol
+55.06
+(-2.56)
+59.51
+(-0.84)
+63.57
+(+0.70)
+38.03
+(+7.02)
+39.61
+(+7.58)
+41.10
+(+8.18)
+37.72
+(-1.03)
+38.48
+(-2.46)
+39.19
+(-3.55)
+36.74
+(+3.15)
+38.38
+(+3.57)
+39.85
+(+3.95)
+41.89
+(+1.65)
+44.00
+(+1.97)
+45.93
+(+2.32)
+When2Speak + Gemini-3.8-Flash
+52.94
+(+1.72)
+57.26
+(+3.42)
+61.20
+(+5.05)
+40.78
+(+21.66)
+42.61
+(+23.17)
+44.33
+(+24.62)
+38.23
+(+7.67)
+39.29
+(+7.51)
+40.26
+(+7.50)
+39.04
+(+38.71)
+41.27
+(+40.94)
+43.22
+(+42.89)
+42.75
+(+17.44)
+45.11
+(+18.76)
+47.25
+(+20.01)
+within a stream. These benchmark-specific scores are dis-
+tinct from PAUC-F and are presented in their own table
+rather than averaged with judged interaction scores.
+Implementation Details.
+Our primary selector uses
+Qwen3.5-2B with a 256-dimensional contextual pointer.
+Decoder adaptation uses rank-64 LoRA with scale 128;
+base and vision weights stay frozen. Observations use 1
+FPS, 384-pixel frames, 144 visual tokens per frame, up
+to 32 recent frames, and the timestamped interaction his-
+tory Mt, which retains prior actions, answers, and cov-
+erage outside the visual window. The answer backend is
+the frozen Qwen3.5-35B-A3B, with greedy generation and
+a 96-token answer cap, chosen to allow direct compari-
+son against results from prior work [27]. Our SFT stage
+uses action cross-entropy with AdamW, head/LoRA learn-
+ing rates 10−4/2 × 10−6, and clipping at 1.0. RL sam-
+ples K = 4 complete trajectories for each of eight episodes
+per update and takes one optimizer step per fresh collec-
+tion. Head/LoRA learning rates are 10−5/10−6, with β =
+0.02, η = 0.001, weight decay 0.01, and clipping at 1.0.
+The supervised-anchor coefficient is λ = 0.0035140821.
+Dropout is disabled consistently during collection and like-
+lihood replay. All model training and inference use a single
+node containing eight H200 GPUs.
+5.2. Benchmark Comparisons
+We first evaluate our BLIP-Live-Jev framework on estab-
+lished benchmarks and compare against prior work. We
+summarize these results across Tables 1 to 3. We evalu-
+ate 14 tasks across three benchmarks and our framework
+(highlighted blue) improves performance on most tasks rel-
+ative to the corresponding baseline (highlighted gray). All
+reported results for baselines across these tables align with
+Ranasinghe et al. [27] and have been separately replicated
+in our evaluation environment.
+Furthermore, on ProactiveVideoQA (Table 1), we out-
+perform several recent methods that use backbones with
+6
+
+
+Table 2. ESTP-Bench Explicit Proactive. PAUC-F at ω = 0.5 with GPT-4.1 judgments. Baseline values are retained from BLIP-
+Live [27]; bold and underline mark the best and second-best scores. Categories are Object Recognition (OR), Attribute Perception (AP),
+Text-Rich Understanding (TRU), Object Localization (OL), Object State Change Recognition (OSC), Ego Object Localization (EOL), Ego
+Object State Change Recognition (EOSC), and Action Recognition (AR). We train on ESTP-IT and evaluate on ESTP-Bench.
+Model
+OR
+AP
+TRU
+OL
+OSC
+EOL
+EOSC
+AR
+All
+Proprietary Models
+GPT-4.1 [21]
+20.12
+26.88
+23.57
+23.60
+17.89
+19.71
+19.51
+24.01
+21.91
+GPT-4.1-mini [21]
+21.80
+27.41
+27.04
+31.39
+19.48
+26.51
+18.17
+21.81
+24.20
+Gemini-2.5-Pro [11]
+25.36
+27.14
+34.53
+30.14
+21.01
+19.36
+18.94
+22.89
+24.92
+Gemini-2.5-Flash [11]
+9.44
+15.67
+19.02
+9.40
+9.22
+8.04
+7.62
+12.98
+11.42
+Open-Weight Models (No Streaming Video Training)
+Molmo2 8B [7]
+8.84
+11.18
+13.01
+4.93
+3.98
+5.57
+3.25
+8.04
+7.35
+MiniCPM-V 4.5 [38]
+6.75
+9.35
+3.20
+8.10
+4.11
+6.32
+3.98
+6.38
+6.02
+Inkling-Small [28]
+10.28
+14.11
+10.45
+13.27
+9.08
+10.91
+8.12
+12.25
+11.06
+Gemma4-A4B [12]
+11.05
+16.90
+15.59
+14.07
+7.52
+11.16
+6.41
+10.33
+11.63
+Qwen3.5-A3B [26]
+23.88
+27.17
+23.07
+29.78
+29.24
+23.10
+29.87
+23.47
+26.20
+Streaming Video Models (Trained for Streaming Responses)
+VideoLLM-Online [4]
+0.73
+0.08
+0.05
+0.33
+1.19
+0.45
+0.45
+2.53
+0.73
+EyeWO [39]
+10.86
+7.08
+3.43
+10.72
+7.16
+10.20
+4.56
+11.23
+8.16
+MMDuet [34]
+1.91
+2.96
+0.72
+3.24
+3.83
+3.06
+2.43
+6.22
+3.05
+MMDuet2 [36]
+15.47
+20.89
+14.15
+14.74
+11.32
+11.50
+10.43
+10.17
+13.58
+VideoChat3 [18]
+12.63
+16.71
+13.07
+19.83
+12.08
+17.19
+12.76
+11.65
+14.49
+BLIP-Live-Gemma [27]
+20.23
+25.97
+30.06
+29.83
+20.89
+24.41
+17.73
+21.28
+23.80
+BLIP-Live-Qwen [27]
+24.62
+31.77
+30.47
+29.08
+30.82
+27.84
+31.64
+24.24
+28.81
+When2Speak + Qwen3.5-A3B
+27.40(+3.52)
+30.70(+3.53)
+26.18(+3.11)
+32.71(+2.93)
+30.99(+1.75)
+28.40(+5.30)
+31.23(+1.36)
+24.31(+0.84)
+28.99(+2.79)
+Table 3. StreamingBench PO and PO-I. Time accuracy under the
+original PO protocol and BLIP-Live’s interactive PO-I extension.
+Bold and underline mark the best and second-best scores.
+Model
+PO
+PO-I
+Gemini 1.5 Pro [10]
+45.1
+–
+GPT-4o [20]
+39.2
+–
+Claude 3.5 Sonnet [2]
+35.3
+–
+VideoLLM-Online [4]
+1.96
+–
+VITA-1.5 [9]
+25.5
+–
+Dispider [25]
+25.3
+–
+InternVL2 [24]
+20.5
+–
+MiniCPM-o 2.6 [23]
+29.4
+30.3
+MMDuet2 [36]
+34.7
+5.95
+VideoChat3 [18]
+9.80
+18.4
+Gemma4-A4B [12]
+36.8
+38.9
+Qwen3.5-A3B [26]
+25.2
+15.1
+When2Speak + Qwen3.5-A3B
+32.8(+7.6)
+28.1(+13.0)
+similar parameter counts [18, 36].
+Compared to signif-
+icantly more expensive models such as BLIP-Live-Qwen
+(over 9x slower inference), our method performs bet-
+ter on some subsets while achieving competitive over-
+all performance.
+On ESTP-Bench, we achieve state-of-
+the-art results, outperforming all prior methods.
+On the
+two StreamingBench tasks, we achieve competitive perfor-
+mance against several recent methods and outperform both
+VideoChat3 and MMDuet2 [18, 36] on the PO-I task.
+5.3. Transfer to Unseen Generator Models
+We next evaluate how our BLIP-Live-Jev selector inte-
+grates with off-the-shelf VLMs acting as the generator, with
+no generator-specific tuning. Our results in Table 1 (bot-
+tom two rows) show how BLIP-Live-Jev integrates with
+both GPT-5.6-Sol [22] and Gemini-3.8-Flash [15]
+closed-source API models to achieve clear improvements
+over directly calling those API models (highlighted in gray).
+We also note significant performance improvements over
+the base API models on the EGO and VAD splits in Ta-
+ble 1. Compared to WEB (18s avg clip length) and TV
+(76s avg clip length) splits, the EGO (361s avg clip length)
+and VAD (121s avg clip length) splits contain longer video
+streams. We notice that even strong API models generate
+highly repetitive and redundant responses as video streams
+become longer. On the other hand, our BLIP-Live-Jev se-
+lector model displays a good balance of firing precision for
+longer videos, which we attribute to our RL tuning stage
+containing video streams up to 300s.
+In summary, these results show that BLIP-Live-Jev can
+be integrated with unseen generator models without addi-
+tional selector tuning.
+5.4. Inference Efficiency
+Finally, we evaluate the inference cost of BLIP-Live-Jev,
+with results reported in Tables 4 and 5. When integrated
+with Qwen3.5-A3B, BLIP-Live-Jev achieves speedups of
+7.9× and 9.0× on the two evaluated benchmarks, while
+7
+
+
+Table 4. Inference Speedup. We evaluate local inference speedup of our BLIP-Live-Jev with the Qwen3.5-A3B answer generator. The
+baseline Qwen3.5-A3B uses the optimized harness from BLIP-Live [27]. Times are wall-clock times from our evaluations across the full
+benchmark performed on the same node. Mean PAUC-F is at ω = 0.5.
+Benchmark
+Qwen-only
+time/example
+BLIP-Live-Jev
+time/example
+Time
+reduction
+Speedup
+Baseline
+mean PAUC-F
+BLIP-Live-Jev
+mean PAUC-F
+PAUC-F
+gain
+ProactiveVideoQA [35]
+328 s
+36.6 s
+88.8%
+9.0×
+42.94
+45.05
++2.11
+ESTP-Bench Explicit [39]
+638 s
+80.7 s
+87.3%
+7.9×
+26.20
+28.99
++2.79
+Table 5. Reduced Token Consumption. We report token totals over the full ProactiveVideoQA benchmark (WEB, EGO, TV, and VAD
+splits). Baseline corresponds to evaluation directly with API model using the harness from BLIP-Live [27]. Mean PAUC-F is at ω = 0.5.
+Backend
+Baseline
+tokens
+BLIP-Live-Jev
+tokens
+Token
+reduction
+Baseline
+mean PAUC-F
+BLIP-Live-Jev
+mean PAUC-F
+PAUC-F
+gain
+GPT-5.6-Sol [22]
+205,374,368
+9,719,138
+95.3%
+42.03
+44.00
++1.97
+Gemini-3.8-Flash [15]
+1,592,160,593
+53,372,516
+96.6%
+26.35
+45.11
++18.76
+Table 6. SFT versus RL Tuning. PAUC-F at ω = 0.5 on the
+full ProactiveVideoQA WEB and EGO subsets containing 500 and
+326 samples respectively. Both checkpoints use the same frozen
+Qwen3.5-A3B answer backend.
+Our RL tuning phase obtains
+clear performance improvements over our SFT only checkpoint.
+Recipe
+Steps
+WEB
+EGO
+SFT
+-
+54.69
+42.73
+Bounded Clips
+32
+55.15(+0.46)
+42.31(-0.42)
+Full Episode
+32
+55.32(+0.63)
+43.56(+0.83)
+Full Episode
+320
+58.43(+3.74)
+45.22(+2.49)
+improving performance over the base models evaluated us-
+ing BLIP-Live’s optimized harnesses [27]. Integration with
+closed-source API models also yields substantial reductions
+in token consumption: over 95% with GPT-5.6-Sol and
+over 96% with Gemini-3.8-Flash.
+These results show that BLIP-Live-Jev reduces inference
+costs for proactive streaming video assistance.
+6. Additional Analysis
+We analyze two key design choices in BLIP-Live-Jev: the
+RL tuning stage and the Jev-style selector architecture.
+RL Training.
+Table 6 shows the improvements from RL
+tuning and how whole-episode rollouts improve perfor-
+mance on longer clips, such as those in the EGO subset.
+Increasing RL training to 320 steps yields additional gains.
+We observe that these gains plateau between steps 300 and
+320, so we stop training at 320 steps.
+Selector Architecture.
+In Table 7, we compare our BLIP-
+Live-Jev selector (highlighted) with an MLP head and a to-
+Table 7. Architecture Ablation. We report PAUC-F at ω = 0.5
+on the ProactiveVideoQA WEB and EGO subsets. All three selec-
+tors share the same Qwen-3.5-2B backbone, supervised training
+recipe, and frozen Qwen3.5-A3B answer backend. Deltas are rel-
+ative to the Jev controller SFT checkpoint. RL training of the MLP
+head and token predictor was infeasible with our full recipe due to
+efficiency constraints, so this comparison uses our BLIP-Live-Jev
+supervised checkpoint.
+Recipe
+WEB
+EGO
+MLP Head
+53.50(-1.19)
+40.95(-1.78)
+Token Predictor
+51.32(-3.37)
+38.56(-4.17)
+Jev Controller
+54.69
+42.73
+ken predictor. The MLP head classifies the current state
+using the representation of the backbone’s final token. The
+token predictor follows VideoLLM-online [4]. All meth-
+ods use the same backbone, supervised training recipe, and
+frozen Qwen3.5-A3B answer backend. RL training of the
+other variants was infeasible under our full training recipe
+because of efficiency constraints, so we compare supervised
+checkpoints. Our Jev controller benefits from directly com-
+paring contextualized representations of all three actions,
+providing a richer decision structure than an MLP head or
+token predictor.
+7. Conclusion
+We present BLIP-Live-Jev, a framework for learning proac-
+tive streaming video response decisions with a dedicated
+Jev-style selector.
+A three-action interface separates re-
+sponse control from a frozen answer backend. Supervised
+clip training establishes the action policy, while whole-
+episode RL refines it using the selector’s own decisions,
+8
+
+
+generated answers, and PAUC-F aligned rewards. Our re-
+sults demonstrate improved response control, transfer to un-
+seen generators without additional tuning, and substantial
+inference savings. Together, these findings highlight Jev-
+style selectors as an effective approach to learning when to
+speak in proactive streaming video assistance.
+Limitations.
+BLIP-Live-Jev trails state-of-the-art meth-
+ods such as BLIP-Live on some benchmarks. Transfer to
+unseen generators without additional tuning also reduces
+performance on some task subsets.
+LLM Usage Statement
+OpenAI
+Codex
+assisted
+with
+literature
+discovery,
+manuscript organization, drafting and editing, LaTeX
+preparation, and figure construction.
+GPT-4.1 supplies
+semantic judgments for the training reward and evaluation
+protocol described in the paper. The method uses Qwen
+vision-language backbones for response selection and
+answer generation. The authors are responsible for check-
+ing the final experimental values, citations, and claims.
+OpenAI Codex also assisted with research code develop-
+ment, training and evaluation pipeline implementation,
+debugging,
+and experiment analysis;
+the authors re-
+viewed and validated these contributions. GPT-5.6-Sol
+and Gemini-3.8-Flash served as frozen answer-
+generation backends in the transfer and token-efficiency
+experiments.
+Author Contributions
+Kanchana Ranasinghe led the project, formulating the ini-
+tial idea, building the training pipelines, and running exper-
+iments.
+Artemis Panagopoulou discussed all aspects of the project,
+performed literature review, and supported most of the pa-
+per writing.
+Wenting Zhao discussed several aspects of the project and
+provided ideas on response decision models.
+Shelby Heinecke, Huan Wang, and Silvio Savarese pro-
+vided high-level direction.
+Honglu Zhou set the research and experimental directions,
+discussed all technical aspects, and supervised the overall
+project.
+Acknowledgements
+We thank the broader team at Salesforce AI Research for
+their support.
+References
+[1] Arash Ahmadian, Chris Cremer, Matthias Gall´e, Marzieh
+Fadaee, Julia Kreutzer, Olivier Pietquin, Ahmet ¨Ust¨un, and
+Sara Hooker. Back to basics: Revisiting reinforce-style opti-
+mization for learning from human feedback in llms. In Pro-
+ceedings of the 62nd Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers), pages
+12248–12267, 2024. 3, 4
+[2] Anthropic.
+Claude
+3.5
+sonnet
+model
+card
+adden-
+dum.
+https : / / www - cdn . anthropic . com /
+fed9cc193a14b84131812372d8d5857f8f304c52/
+Model_Card_Claude_3_Addendum.pdf, 2024. 7
+[3] Dibyadip Chatterjee, Zhanzhong Pang, Fadime Sener, Yale
+Song, and Angela Yao. Don’t pause! every prediction mat-
+ters in a streaming video, 2026. 3
+[4] Joya Chen, Zhaoyang Lv, Shiwei Wu, Kevin Qinghong Lin,
+Chenan Song, Difei Gao, Jia-Wei Liu, Ziteng Gao, Dongx-
+ing Mao, and Mike Zheng Shou. VideoLLM-online: Online
+video large language model for streaming video. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 18407–18418, 2024. 1, 3, 6, 7, 8
+[5] Josef Liyanjun Chen. RoboJev: An open vision-language
+judge for robot success detection, 2026. 2, 12
+[6] Michelle Chen, Alex Reneau, and Kevin Flansburg. Intro-
+ducing Clef: Our open-source decision models, and new RL
+fine-tuning platform.
+https://blog.cloudflare.
+com/clef-decision-models/, 2026.
+October 1,
+2026. Clef-Flash is the 9B release. 12
+[7] Christopher Clark, Jieyu Zhang, Zixian Ma, Jae Sung
+Park, Mohammadreza Salehi, Rohun Tripathi, Sangho Lee,
+Zhongzheng Ren, Chris Dongjoo Kim, Yinuo Yang, Vincent
+Shao, Yue Yang, Weikai Huang, Ziqi Gao, Taira Anderson,
+Jianrui Zhang, Jitesh Jain, George Stoica, Winson Han, Ali
+Farhadi, and Ranjay Krishna. Molmo2: Open weights and
+data for vision-language models with video understanding
+and grounding, 2026. 6, 7
+[8] Shuai Dong, Kanghui Tian, Linghan Chen, Wenqi Shao,
+Hongrui Wu, Haowen Hou, Yongfu Zhu, Xuehui Wang,
+Ziyue Wang, Wenpu Liu, Weichu Xie, Yuqi Xu, Congcong
+Wang, Kaiwen Tuo, Caoyuan Ma, Taiqiang Wu, Ji Zhao,
+Wenzheng Chang, Dianyi Wang, Siyuan Wang, Zhongyu
+Wei, Yu Qiao, and Jiaqi Wang. Turns matter: Advancing
+streaming video RL via turn-level credit, 2026. 3
+[9] Chaoyou Fu, Haojia Lin, Xiong Wang, Yi-Fan Zhang, Yun-
+hang Shen, Xiaoyu Liu, Haoyu Cao, Zuwei Long, Heting
+Gao, Ke Li, Long Ma, Xiawu Zheng, Rongrong Ji, Xing Sun,
+Caifeng Shan, and Ran He. VITA-1.5: Towards GPT-4o level
+real-time vision and speech interaction, 2025. 7
+[10] Gemini Team. Gemini 1.5: Unlocking multimodal under-
+standing across millions of tokens of context. arXiv preprint
+arXiv:2403.05530, 2024. 7
+[11] Gemini Team. Gemini 2.5: Pushing the frontier with ad-
+vanced reasoning, multimodality, long context, and next gen-
+eration agentic capabilities, 2025. 6, 7
+[12] Gemma Team. Gemma 4 technical report, 2026. 6, 7
+[13] Google DeepMind. Gemini 3.1 pro model card. https:
+/ / deepmind . google / models / model - cards /
+gemini-3-1-pro/, 2026. February 19, 2026. 6
+[14] Google DeepMind.
+Gemini 3.5 flash-lite model card.
+https : / / deepmind . google / models / model -
+9
+
+
+cards/gemini-3-5-flash-lite/, 2026. July 21,
+2026. 6
+[15] Google DeepMind. Gemini 3.8 flash model card. https:
+/ / deepmind . google / models / model - cards /
+gemini-3-8-flash/, 2026.
+September 2, 2026.
+6,
+7, 8
+[16] JevAny
+contributors.
+JevAny:
+Open
+infrastructure
+for
+system
+1
+decision
+models.
+Software
+reposi-
+tory, 2026.
+Repository:
+SimpleJev/JevAny;
+revision
+b273aea682e5b748a2605808e52ccafb7a378924.
+Accessed
+November 2, 2026. 2, 3, 4, 12
+[17] Ao Li, Zihan Xiao, Zihao Yue, Boshen Xu, Linli Yao, Jiaze
+Li, Pei Fu, Jianzhong Ju, Jian Luan, and Qin Jin. Stream-
+pro: From reactive perception to proactive decision-making
+in streaming video, 2026. 3
+[18] Xinhao Li, Yuhan Zhu, Xiangyu Zeng, Yuhao Dong, Haon-
+ing Wu, Zhiqiu Zhang, Yuandong Yang, Changlian Ma,
+Qingyu Zhang, Yansong Shi, Xinyu Chen, Haoran Chen,
+Zizheng Huang, Jun Zhang, Kun Ouyang, Lin Sui, Ziang
+Yan, Yicheng Xu, Chenting Wang, Yinan He, Hongjie
+Zhang, Yi Wang, Yu Qiao, Yali Wang, Ziwei Liu, Kai Chen,
+and Limin Wang. VideoChat3: Fully open video mllm for
+efficient and generalist video understanding, 2026. 2, 3, 6, 7,
+16
+[19] Junming Lin, Zheng Fang, Chi Chen, Zihao Wan, Fuwen
+Luo, Peng Li, Yang Liu, and Maosong Sun. Streamingbench:
+Assessing the gap for mllms to achieve streaming video un-
+derstanding. arXiv preprint arXiv:2411.03628, 2024. 5
+[20] OpenAI.
+GPT-4o
+system
+card.
+arXiv
+preprint
+arXiv:2410.21276, 2024. 7
+[21] OpenAI.
+Introducing GPT-4.1 in the API.
+https://
+openai.com/index/gpt-4-1/, 2025. April 14, 2025.
+6, 7
+[22] OpenAI.
+GPT-5.6
+system
+card.
+https :
+//deploymentsafety.openai.com/gpt- 5- 6,
+2026. July 9, 2026. 6, 7, 8
+[23] OpenBMB.
+MiniCPM-o
+2.6:
+A
+GPT-4o
+level
+MLLM
+for
+vision,
+speech,
+and
+multimodal
+live
+streaming on your phone.
+https : / / openbmb .
+notion . site / MiniCPM - o - 2 - 6 - A - GPT - 4o -
+Level - MLLM - for - Vision - Speech - and -
+Multimodal - Live - Streaming - on - Your -
+Phone - 185ede1b7a558042b5d5e45e6b237da9,
+2025. January 24, 2025. 7
+[24] OpenGVLab. InternVL2: Better than the best—expanding
+performance boundaries of open-source multimodal mod-
+els with the progressive scaling strategy.
+https :
+//internvl.github.io/blog/2024- 07- 02-
+InternVL-2.0/, 2024. 7
+[25] Rui Qian, Shuangrui Ding, Xiaoyi Dong, Pan Zhang, Yuhang
+Zang, Yuhang Cao, Dahua Lin, and Jiaqi Wang. Dispider:
+Enabling video llms with active real-time interaction via dis-
+entangled perception, decision, and reaction. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition, 2025. 1, 3, 7
+[26] Qwen Team. Qwen3.5: Towards native multimodal agents.
+https : / / qwen . ai / blog ? id = qwen3 . 5, 2026.
+February 2026. 6, 7
+[27] Kanchana Ranasinghe, Honglu Zhou, Dominick Reilly, Le
+Xue, Shusheng Yang, Juan Carlos Niebles, Silvio Savarese,
+and Ran Xu. Blip-live: Balancing timeliness & firing pre-
+cision in proactive streaming video agents. arXiv preprint
+arXiv:2611.21553, 2026. 2, 3, 4, 5, 6, 7, 8
+[28] Thinking Machines Lab.
+Introducing Inkling-Small.
+https : / / thinkingmachines . ai / news /
+inkling-small/, 2026. July 30, 2026. 6, 7
+[29] Xueyun Tian, Bingbing Xu, Jiaming Liu, Jinpeng Yu, Yang
+Shi, Yu Zhao, Ruihua Huang, Yuanzhuo Wang, and Huawei
+Shen. Syncpro: Synchronous reasoning and responding for
+proactive streaming video understanding, 2026. 3
+[30] vLLM Semantic Router Team. d3-mini: A multimodal foun-
+dation decision model. https://huggingface.co/
+vllm-sr/d3-mini, 2026. Decision 3.0 model card. 12
+[31] Bingbing Wang, Jing Li, Han Gao, Yishi Lin, Ruifeng Xu,
+and Peng He. Prov-mem: Proactive memory for streaming
+video question answering, 2026. 3
+[32] Haibo Wang, Bo Feng, Zhengfeng Lai, Mingze Xu, Shiyu Li,
+Weifeng Ge, Afshin Dehghan, Meng Cao, and Ping Huang.
+Streambridge: Turning your offline video large language
+model into a proactive streaming assistant. In Advances in
+Neural Information Processing Systems, 2025. 1, 3
+[33] Wei Wang, Wenqiao Zhang, Zheqi Lv, Zheng Dong, Yingjie
+Niu, Jiaqi Zhu, Jun Xiao, Chao Li, and Yueting Zhuang.
+JevVLA: Jev-inspired energy-based adaptation for vision-
+language-action policies, 2026. 2, 12
+[34] Yueqian Wang, Xiaojun Meng, Yuxuan Wang, Jianxin Liang,
+Jiansheng Wei, Huishuai Zhang, and Dongyan Zhao. Vide-
+oLLM knows when to speak:
+Enhancing time-sensitive
+video comprehension with video-text duet interaction for-
+mat. In Findings of the Association for Computational Lin-
+guistics: EMNLP 2025, pages 6338–6359, 2025. 3, 6, 7
+[35] Yueqian Wang, Xiaojun Meng, Yifan Wang, Huishuai
+Zhang, and Dongyan Zhao. ProactiveVideoQA: A compre-
+hensive benchmark evaluating proactive interactions in video
+large language models, 2025. 1, 3, 5, 8, 12
+[36] Yueqian Wang, Songxiang Liu, Disong Wang, Nuo Xu,
+Guanglu Wan, Huishuai Zhang, and Dongyan Zhao. Mm-
+duet2: Enhancing proactive interaction of video mllms with
+multi-turn reinforcement learning. In International Confer-
+ence on Learning Representations, 2026. 2, 3, 6, 7, 16
+[37] Guanxu Yu and Yuhang Yao. Visual Jev: Accurate and effi-
+cient decisions from shared visual context, 2026. 2, 12, 13
+[38] Tianyu Yu, Zefan Wang, Chongyi Wang, Fuwei Huang,
+Wenshuo Ma, Zhihui He, Tianchi Cai, Weize Chen, Yuxi-
+ang Huang, Ranchi Zhao, Bokai Xu, Junbo Cui, Yingjing
+Xu, Liqing Ruan, Luoyuan Zhang, Hanyu Liu, Jingkun Tang,
+Hongyuan Liu, Qining Guo, Wenhao Hu, Bingxiang He, Jie
+Zhou, Jie Cai, Ji Qi, Zonghao Guo, Chi Chen, Guoyang
+Zeng, Yuxuan Li, Ganqu Cui, Ning Ding, Xu Han, Yuan Yao,
+Zhiyuan Liu, and Maosong Sun. MiniCPM-V 4.5: Cooking
+efficient MLLMs via architecture, data, and training recipe.
+In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pages 11704–11715, 2026.
+6, 7
+[39] Yulin Zhang, Cheng Shi, Yang Wang, and Sibei Yang.
+Eyes wide open: Ego proactive Video-LLM for streaming
+10
+
+
+video. In Advances in Neural Information Processing Sys-
+tems, 2025. 3, 5, 6, 7, 8
+[40] Yikai Zheng, Xin Ding, Yifan Yang, Shiqi Jiang, Hao
+Wu, Qianxi Zhang, Weijun Wang, Ting Cao, and Yunxin
+Liu. Em-garde: A propose-match framework for proactive
+streaming video understanding, 2026. 3
+[41] Xunlan Zhou, Xianliang Yang, and Li Zhao. From text de-
+cisions to pixels: An study of Jev-style visual choice model,
+2026. 2, 12
+[42] Yuhan Zhu, Xiangyu Zeng, Qingyi Si, Chenxu Yang, Yifei
+Li, Luozheng Qin, Junhao Zhou, Dingyu Yao, Jun Zhang,
+Chuanyu Qin, Zhiqiu Zhang, Yuandong Yang, Yuqi Xu,
+Tianyu Zhang, Hongcheng Guo, Jiaqi Wang, Nan Duan, and
+Limin Wang. VideoJev: System one model for video under-
+standing and interaction, 2026. 2, 12
+11
+
+
+BLIP-Live-Jev: Learning Jev-Style Response Decision Controller
+for Proactive Streaming Video Assistance
+Supplementary Material
+A. Additional Experiments
+Existing decision models as controller.
+Recent works
+explore decision models for video understanding tasks, but
+do not focus on streaming or proactive tasks. VideoJev [42]
+is trained for multiple choice QnA (MCQ) and temporal
+grounding in video tasks, by scoring the MCQ options or
+video timestamp intervals (for grounding). Visual Jev [37]
+focuses on image understanding and is trained similarly but
+for image MCQ tasks. In contrast, d3-mini [30] and Clef-
+Flash [6] are general-purpose decision models that support
+multimodal inputs, which includes videos.
+These models are strong candidates for comparison with
+our BLIP-Live-Jev model, using their decision ability as a
+controller for the proactive streaming video tasks that we
+explore. We connect each of these models to the same an-
+swer generator that we use with our BLIP-Live-Jev, and
+evaluate the WEB and EGO tasks of ProactiveVideoQA
+[35].
+We report these results in Table 8. All 5 methods use
+the same answer generator and evaluate protocols allowing
+fair comparison. Both VideoJev [42] and Visual Jev [37]
+use Qwen3-4B as their base model for the controller, while
+we use the Qwen3-2B (of the same family). We note that
+for longer video tasks (EGO), their performance drops dras-
+tically as they fail to understand the need to stay silent for
+long durations. Interestingly, more general purpose d3-mini
+[30] and Clef-Flash [6] showcase stronger performance on
+both splits, and performs meaningfully on the longer videos
+in EGO. Nevertheless, our method outperforms all these
+prior models while using a smaller backbone of 2B param-
+eters.
+Every row in Table 8 uses the same three response ac-
+tions, causal interaction history, visual windows, judging
+protocol, and frozen answer backend, isolating the effect of
+the decision model as controller. For Visual Jev, given its
+single image input, the visual window is provided as a sin-
+gle image containing the 32 frames in a grid.
+B. Background: Jev-Style Response Decisions
+Jev-style models turn a multimodal context and a finite set
+of candidate decisions into one learned score per candidate.
+The central object is the decision score, rather than an au-
+toregressively generated answer. Earlier Jev-style work re-
+alizes this idea through language-model logits, task-specific
+heads, learned energies, or contextual pointers across visual
+classification, video understanding, and robot decision tasks
+Table 8.
+Zero-shot Decision Model Comparison.
+We report
+PAUC-F on WEB and EGO for each value of ω. All methods use
+the same frozen Qwen3.5-35B-A3B model as the answer backend;
+only the response-decision model changes. Inference and evalua-
+tion protocols are identical for all methods. We use the official
+pretrained checkpoint for the four prior works.
+WEB
+EGO
+Model
+Params ω=0 ω=0.5 ω=1
+ω=0 ω=0.5 ω=1
+VideoJev-4B [42]
+4B
+25.74
+26.50
+27.14
+2.54
+2.54
+2.55
+Visual Jev 4B [37]
+4B
+26.88
+27.69
+28.39
+3.85
+3.86
+3.87
+d3-mini [30]
+4B
+41.57
+43.29
+44.85 29.70
+30.70
+31.62
+Clef-Flash [6]
+9B
+38.79
+40.32
+41.70 22.11
+22.46
+22.79
+BLIP-Live-Jev
+2B
+53.63
+58.43
+62.75 43.26
+45.22
+47.08
+[5, 16, 33, 37, 41, 42]. We use the JevAny-style contextual
+pointer because response control has a small, explicit action
+set and must run at every observation. The answer backend
+remains responsible for open-ended language only after the
+controller selects RESPONSE.
+Figure 4 summarizes the generic inference and training
+paths.
+Contextual candidates and the shared decoder.
+For
+each observation xt, the selector serializes descriptions of
+SILENCE, STANDBY, and RESPONSE, followed by a de-
+cision marker. The shared multimodal decoder processes
+the observation, all three candidate descriptions, and the
+marker in one causal pass. At the end of candidate a, it pro-
+duces ut,a; at the marker, it produces h⋆
+t . The JevAny-style
+pointer then computes
+ℓt,a = (Wqh⋆
+t )⊤(Wkut,a)
+√
+d
+,
+πθ(a | xt) = softmaxa(ℓt).
+(5, repeated)
+where Wk and Wq project into a d-dimensional pointer
+space. The candidate states are contextual: each one de-
+pends on the standing request, causal video, interaction his-
+tory, and preceding serialized text. The softmax converts
+the three compatibility scores into the training policy πθ.
+Thus, the selector obtains all action scores from one de-
+coder pass without decoding an action string or maintaining
+a separate decoder for each action.
+At evaluation, the response controller selects the highest-
+scoring action directly:
+at = arg max
+a∈A ℓt,a.
+(6, repeated)
+12
+
+
+single causal sequence
+context  x
+Silence  d₁
+Standby  d₂
+Response  d₃
+[Decision]
+shared causal decoder
+U₁
+U₂
+U₃
+H
+ℓ₁ = HᵀU₁
+ℓ₂ = HᵀU₂
+ℓ₃ = HᵀU₃
+selection = argmax {ℓ₁, ℓ₂, ℓ₃}
+single causal sequence
+context  x
+Silence  d₁
+Standby  d₂
+Response  d₃
+[Decision]
+shared decoder + pointer readout
+ℓ₁
+ℓ₂
+ℓ₃
+π = softmax([ℓ₁, ℓ₂, ℓ₃])
+ground-truth action  a*
+LJev = −log π(a*)
+update selector
+Figure 4. Jev-style action selection. (Top) The decision state
+scores three contextual option states, and inference selects the
+largest score.
+(Bottom) Supervised response-decision learning,
+used for SFT and as an anchor during RL, applies action cross-
+entropy to the corresponding softmax distribution.
+This is the raw learned argmax.
+No action-logit off-
+set, response margin, threshold, temperature calibration,
+cooldown, permutation averaging, or other score correction
+modifies the learned scores.
+Candidate ordering.
+The candidate states depend on
+their serialization order.
+Under causal attention, a later
+candidate can attend to earlier descriptions, while an ear-
+lier candidate cannot attend to later ones; positional encod-
+ings add further order dependence. Related visual decision
+models also show changed decisions after option reorder-
+ing [37]. We therefore use the same canonical order, SI-
+LENCE–STANDBY–RESPONSE, for every training and eval-
+uation input. The model is not trained to be permutation in-
+variant, and evaluation uses neither permutation averaging
+nor an order-dependent score correction.
+C. Controller Input and Decision Flow
+Causal input serialization.
+Each decision begins with
+the controller instruction and standing user request. The
+selector then receives at most 32 recent frame turns in tem-
+poral order. Each turn contains an absolute MM:SS times-
+tamp, one frame, and, for completed turns, the action emit-
+ted at that timestamp. A recent RESPONSE turn includes the
+actual answer produced by the frozen answer backend; SI-
+LENCE and STANDBY turns contain only their action tags.
+The latest response older than the visual window is retained
+separately as prior response memory, including its times-
+tamp and generated answer. This preserves useful inter-
+action history without restoring the aged-out frames them-
+selves.
+The current frame is the final user turn and has no action
+attached yet. We append the following candidate block:
+Select the streaming action for the
+current frame:
+[Option Silence] There is no
+relevant visual evidence that
+warrants a response now.
+[/Option
+Silence]
+[Option Standby] Relevant evidence
+is present, but no new response
+should be made because it would
+repeat an ongoing or previous
+response.
+[/Option Standby]
+[Option Response] There is
+sufficient new visual evidence
+to answer the user’s request now.
+[/Option Response]
+[Decision]
+The STANDBY action uses the emitted </Standby> his-
+tory tag. Candidate states are read at the closing option tags,
+and the query state is read at [Decision]. These posi-
+tions produce the three scores in Eq. (5).
+Decision trace.
+The following trace shows the infor-
+mation available at one decision, including its ordering,
+timestamps, action tags, memory placement, and candidate
+block.
+Standing request:
+Tell me whenever
+the person begins a new cooking
+step.
+Prior response memory:
+- At 00:18:
+The person places the
+pan on the stove.
+...
+01:02 [frame]
+</Response> The person begins
+slicing the onion.
+01:03 [frame]
+</Standby>
+01:05 [current frame]
+Select the streaming action for the
+current frame:
+[Option Silence] ...
+[/Option
+Silence]
+[Option Standby] ...
+[/Option
+Standby]
+[Option Response] ...
+[/Option
+13
+
+
+Response]
+[Decision]
+If the current frame only continues the slicing event, the
+controller should score STANDBY highest because the re-
+cent answer already covers it. If a new step begins, it should
+select RESPONSE.
+Only that action invokes the answer
+backend; the generated answer is then written into the sub-
+sequent interaction history. The backend may use its own
+generation wrapper, but it receives the same causal request,
+frames, and earlier answers. Replacing the backend does
+not change the controller weights or candidate block. It can
+nevertheless change later action scores because backend-
+specific answers enter subsequent interaction history.
+D. Additional Details on RL Training
+Whole-episode RL assigns one judged reward to each com-
+plete response schedule. The RLOO objective compares
+each rollout only with peer rollouts of the same episode,
+then applies that trajectory-relative signal to every decision
+that produced the schedule.
+RLOO credit assignment.
+The lowercase index e identi-
+fies an episode, k identifies one of the K = 4 trajectories
+sampled for that episode, and t identifies a decision within
+a trajectory. Equation (9) compares trajectory k with the
+other rollouts of the same episode:
+Ae,k = r(τe,k) −
+1
+K −1
+X
+j̸=k
+r(τe,j).
+(9, repeated)
+A trajectory scoring above its three peers has positive ad-
+vantage, so its sampled actions are reinforced; a below-peer
+trajectory has negative advantage, so those actions are sup-
+pressed. The detached advantage applies to every response
+and non-response decision in the trajectory. Equal rewards
+across all four rollouts produce zero reward-based advan-
+tage.
+Policy-gradient objective.
+The subscript PG in LPG de-
+notes policy gradient. Equation (10) is a REINFORCE loss:
+it sums the log probabilities of the actions actually sampled
+in a trajectory, weights that sum by the trajectory advantage,
+and minimizes the negative batch total. A source-explicit
+form of the implemented objective is
+LPG = −1
+C
+E
+X
+e=1
+K
+X
+k=1
+weAe,k
+Te,k
+X
+t=1
+log πθ(ae,k,t | xe,k,t),
+(10, repeated)
+The two sources are BLIP-Live and ESTP-IT. Each con-
+tributes four episodes, and we = 1/4 = 0.25 averages
+the four episode contributions within its source. Because
+both sources use the same count and weight, they contribute
+equally to the source-balanced objective. The scalar C con-
+trols the global loss scale; we controls the relative aggre-
+gation of episodes within each source. No gradient passes
+through the reward, judge, answer backend, or sampled his-
+tory.
+Why RLOO rather than GRPO.
+Each collected batch
+receives one fresh on-policy update.
+RLOO supplies
+a within-episode baseline without a learned critic, old-
+policy replay, or group standard-deviation normalization. A
+clipped GRPO ratio equals one on that first update, so mak-
+ing clipping active would require additional replay passes
+and optimizer steps.
+We therefore use RLOO for these
+costly complete trajectories. This choice follows our col-
+lection schedule rather than a general claim that RLOO is
+superior to GRPO.
+Batch size, rollout count, and normalization.
+The up-
+percase E = 8 is the number of distinct episodes per up-
+date: four from BLIP-Live and four from ESTP-IT. This
+fixed 4:4 design implements the 50/50 training-data mix-
+ture while keeping both sources present in every update.
+For each episode, K = 4 complete trajectories provide
+three independent peers for the leave-one-out baseline while
+bounding answer-generation and judging cost.
+We treat
+both values as fixed batching choices rather than tuned op-
+tima.
+The update contains EK = 8 × 4 = 32 trajectories; this
+gives the first factor of 32 in C. This quantity is indepen-
+dent of the other 32 in the normalizer. For each trajectory,
+Eq. (10) sums rather than averages its decision-level log-
+probabilities. We normalize this sum by a fixed reference
+horizon H = 32, giving the second factor and hence
+C = (EK)H = (8 × 4) × 32 = 32 × 32 = 1024.
+The choice H = 32 follows the established tempo-
+ral scale of the selector. Its supervised initialization uses
+32-frame causal clips, and each decision at RL time like-
+wise observes at most the 32 most recent frames. The ini-
+tial rollout recipe used a corresponding 32-decision hori-
+zon, so dividing by 32 set the working magnitude of the
+policy-gradient and regularization losses. When we moved
+to complete-episode RL, we retained this reference value
+to keep the loss scale fixed while changing the rollout con-
+struction. At the 1-FPS sampling rate, 32 decisions cor-
+respond to approximately 32 seconds of streaming interac-
+tion, although H is a normalization constant rather than a
+duration cutoff.
+Because H is fixed, Te,k remains the actual episode
+length. A trajectory with Te,k < 32 contributes fewer log-
+probability terms, while one with Te,k > 32 contributes
+14
+
+
+Table 9. Backend-specific gains on ProactiveVideoQA (Table 1 revisited). PAUC-F uses GPT-4.1 judgments. Green and red subscripts
+report the change from the backend-only row immediately above; Mean averages WEB, EGO, TV, and VAD. The same trained selector is
+used with all three answer backends.
+Model
+[WEB]
+[EGO]
+[TV]
+[VAD]
+[Mean]
+ω =
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+Qwen3.5-A3B
+51.85
+54.24
+56.54
+37.62
+39.29
+40.82
+33.42
+34.47
+35.46
+41.90
+43.75
+45.51
+41.20
+42.94
+44.58
+BLIP-Live-Jev + Qwen3.5-A3B
+53.63(+1.78)
+58.43(+4.19)
+62.75(+6.21)
+43.26(+5.64)
+45.22(+5.93)
+47.08(+6.26)
+36.45(+3.03)
+37.11(+2.64)
+37.72(+2.26)
+37.77(-4.13)
+39.44(-4.31)
+40.96(-4.55)
+42.78(+1.58)
+45.05(+2.11)
+47.13(+2.55)
+GPT-5.6-Sol
+57.62
+60.35
+62.87
+31.01
+32.03
+32.92
+38.75
+40.94
+42.74
+33.59
+34.81
+35.90
+40.24
+42.03
+43.61
+BLIP-Live-Jev + GPT-5.6-Sol
+55.06(-2.56)
+59.51(-0.84)
+63.57(+0.70)
+38.03(+7.02)
+39.61(+7.58)
+41.10(+8.18)
+37.72(-1.03)
+38.48(-2.46)
+39.19(-3.55)
+36.74(+3.15)
+38.38(+3.57)
+39.85(+3.95)
+41.89(+1.65)
+44.00(+1.97)
+45.93(+2.32)
+Gemini-3.8-Flash
+51.22
+53.84
+56.15
+19.12
+19.44
+19.71
+30.56
+31.78
+32.76
+0.33
+0.33
+0.33
+25.31
+26.35
+27.24
+BLIP-Live-Jev + Gemini-3.8-Flash
+52.94(+1.72)
+57.26(+3.42)
+61.20(+5.05)
+40.78(+21.66)
+42.61(+23.17)
+44.33(+24.62)
+38.23(+7.67)
+39.29(+7.51)
+40.26(+7.50)
+39.04(+38.71)
+41.27(+40.94)
+43.22(+42.89)
+42.75(+17.44)
+45.11(+18.76)
+47.25(+20.01)
+Table 10. Comparison by response-decision model scale. All rows use the ProactiveVideoQA protocol from Table 1. MMDuet2 and
+VideoChat3 use one model for both response decisions and answer generation; BLIP-Live-Jev instead uses the listed 2B selector for
+continuous monitoring and a separate frozen Qwen3.5-A3B answer backend only after RESPONSE.
+Model
+Decision
+model
+[WEB]
+[EGO]
+[TV]
+[VAD]
+[Mean]
+ω =
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+MMDuet2
+3B
+50.69
+56.51
+61.46
+31.64
+32.28
+32.89
+30.34
+32.29
+33.91
+14.70
+14.97
+15.22
+31.84
+34.01
+35.87
+VideoChat3
+4B
+33.68
+34.70
+35.68
+28.86
+29.71
+30.51
+36.90
+39.53
+41.89
+22.84
+23.26
+23.66
+30.57
+31.80
+32.94
+BLIP-Live-Jev + Qwen3.5-A3B
+2B
+53.63
+58.43
+62.75
+43.26
+45.22
+47.08
+36.45
+37.11
+37.72
+37.77
+39.44
+40.96
+42.78
+45.05
+47.13
+Table 11. Concise efficiency summary (Tables 4 and 5 revis-
+ited). Full-benchmark baseline-to-BLIP-Live-Jev cost reduction;
+s/ex. denotes seconds per example, and M denotes million API
+tokens. PAUC-F uses ω = 0.5.
+Backend
+Benchmark
+Reduction
+PAUC-F
+base →ours
+Gain
+Qwen3.5-A3B
+ProactiveVideoQA 88.8% (328→36.6 s/ex.; 9.0×)
+42.94 →45.05
++2.11
+Qwen3.5-A3B
+ESTP-Bench
+87.3% (638→80.7 s/ex.; 7.9×)
+26.20 →28.99
++2.79
+GPT-5.6-Sol
+ProactiveVideoQA 95.3% (205.4M→9.7M tokens)
+42.03 →44.00
++1.97
+Gemini-3.8-Flash ProactiveVideoQA 96.6% (1592.2M→53.4M tokens) 26.35 →45.11 +18.76
+more. Replacing H with each trajectory’s Te,k would in-
+stead give short and long episodes approximately equal to-
+tal weight and reduce the weight of each decision in a long
+interaction. We keep the sum-over-decisions estimator be-
+cause the terminal reward evaluates the complete response
+schedule. Thus, H controls numerical scale; it does not
+truncate, pad, or filter episodes, and it is not an optimality
+claim about episode length.
+Supervised-anchor coefficient.
+The anchor term replays
+supervised action examples to preserve the action seman-
+tics learned during initialization. We calibrated its coeffi-
+cient once, before the first optimizer update, and then held
+it fixed. Let gnon-anchor denote the gradient of the policy-
+gradient, KL, and entropy terms in Eq. (11), and let ganchor
+denote the gradient of the unweighted supervised-anchor
+cross-entropy.
+We targeted a weighted anchor-gradient
+norm equal to 15% of the non-anchor gradient norm:
+λ = 0.15∥gnon-anchor∥2
+∥ganchor∥2
+= 0.15 0.3766456372
+16.0772696816 = 0.0035140821.
+The small coefficient reflects the larger raw cross-entropy
+gradient. After weighting, the anchor gradient has the tar-
+geted 15% norm ratio; the value 0.0035140821 therefore
+should not be interpreted as the anchor’s percentage con-
+tribution to an update. We kept λ fixed for all remaining
+updates without tuning it on evaluation performance.
+E. Evaluation Details and Efficiency Mecha-
+nism
+Where the quality gains arise.
+Table 9 reorganizes the
+relevant rows of main-paper Table 1 into three matched
+pairs. In each pair, the backend-only system and the BLIP-
+Live-Jev-integrated system use the same answer backend;
+the difference is that BLIP-Live-Jev assigns response timing
+to the learned selector and invokes that backend only after
+RESPONSE. These matched pairs keep the backend weights
+fixed and measure the overall effect of adding the learned
+response controller. That effect includes both the changed
+call schedule and the later histories induced by generated
+answers; it is not additional answer-backend tuning.
+The controller improves mean PAUC-F at every ω for
+all three backends, although gains are not uniform across
+subsets. Qwen decreases on VAD, while GPT-5.6-Sol de-
+creases on WEB at ω ≤0.5 and on TV. The controller
+was trained with the Qwen answer backend and transferred
+15
+
+
+unchanged to GPT-5.6-Sol and Gemini-3.8-Flash. It sup-
+presses some premature or redundant calls and preserves
+calls when new evidence warrants a response, while the re-
+sulting backend answers shape later controller context.
+Comparison by response-decision model scale.
+Ta-
+ble 10 makes the parameter-count comparison behind the
+main-paper discussion explicit. MMDuet2 initializes from
+a 3B Qwen2.5-VL model [36], and VideoChat3 reports a
+4B model [18].
+Both use the same generative model to
+decide whether to respond and to produce the answer. In
+contrast, our continuously running response controller uses
+a 2B Qwen3.5 selector, while the larger Qwen3.5-A3B is
+a separate answer backend invoked only after RESPONSE.
+The comparison therefore concerns the model that repeat-
+edly makes response decisions. It does not equate total sys-
+tem parameter counts, architectures, or the cost of the occa-
+sional answer-generation call.
+Why inference becomes cheaper.
+Inference cost accu-
+mulates across the many observations at which no answer
+is needed. A backend-only system nevertheless runs the
+answer backend at every evaluation timestamp to deter-
+mine whether to speak.
+In BLIP-Live-Jev, the 2B se-
+lector performs this continuous monitoring. A SILENCE
+or STANDBY decision ends the step without invoking the
+larger answer backend; only RESPONSE calls that backend,
+after which the generated answer is stored in the interac-
+tion history. The saving is therefore an amortization effect:
+a small model runs frequently, while an expensive answer
+backend runs sparsely.
+Table 11 concisely repeats main-paper Tables 4 and 5,
+retaining only the measured cost reduction and PAUC-F
+change.
+Local wall-clock totals include continuous selector exe-
+cution and occasional Qwen3.5-A3B calls and use the same
+node as the optimized Qwen-only baseline. API totals mea-
+sure full-benchmark tokens; avoiding multimodal prompts
+at non-response timestamps produces the reduction. Thus
+all entries reflect the actual response schedules rather than
+an extrapolation from firing counts.
+16

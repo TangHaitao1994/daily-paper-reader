@@ -1,0 +1,1551 @@
+RETHINKING TEXT-FIRST PRETRAINING FOR AUDIO
+LANGUAGE MODELS
+Joosung Lee1
+Shukjae Choi1
+Cheonbok Park1,2
+Shinyoung Joo1
+Hwiyeol Jo1
+Soyoon Kim1
+Joonsuk Park1,3
+Jeonghoon Kim1,2∗
+1NAVER CLOUD
+2KAIST
+3University of Richmond
+{rung.joo,jeonghoon.samuel}@navercorp.com
+ABSTRACT
+How should a fixed pretraining budget be allocated when extending a language
+model from text to audio? Large Audio Language Models (LALMs) are often built
+by starting from a pretrained text-only language model and then adding audio to-
+kens through continued pretraining. This text-first strategy reuses an already ca-
+pable linguistic backbone, but it also commits part of the total training budget to a
+text-only objective before the model begins joint text–audio learning. Determining
+whether this sequential allocation is more effective than learning both modalities
+from the beginning requires a controlled comparison. We therefore compare text-
+first continued pretraining (CPT) with joint text–audio pretraining from scratch
+(SPT) under matched end-to-end training budgets. We conduct a controlled sweep
+over training budgets, text–audio mixture ratios, and model scales while hold-
+ing the decoder-only architecture and data sources fixed across CPT and SPT.
+Across the evaluated settings, SPT generally achieves a better balance between
+text and audio performance than CPT. Because cumulative text–audio allocations
+are matched, the observed gap cannot be explained by the budget consumed by
+text replay alone. Instead, the results highlight the importance of when the text-
+only and audio-side objectives are introduced during training. SPT’s advantage,
+however, does not appear to arise from simple positive cross-modal transfer, as
+the two objectives can still interfere. Together, these findings are consistent with
+the view that allowing both objectives to shape the model throughout training sup-
+ports a better balance between text and audio capabilities. This trend extends to
+a Mixture-of-Experts architecture and a speech-generation objective, and persists
+after supervised fine-tuning on speech question answering.
+1
+INTRODUCTION
+The success of Large Language Models (LLMs) has established autoregressive next-token predic-
+tion as a standard training paradigm for generative models (Brown et al., 2020; Touvron et al.,
+2023; Gemma Team et al., 2025; Yang et al., 2025). Building on this paradigm, Large Audio Lan-
+guage Models (LALMs) jointly model text and audio tokens within a single sequence, enabling
+a single model to support diverse tasks such as text understanding, text generation, speech under-
+standing, and speech generation. Many training curricula for LALMs follow a text-first pretraining
+strategy (Zhang et al., 2023; D´efossez et al., 2024; Zeng et al., 2024; Chen et al., 2025; Nguyen
+et al., 2025; Huang et al., 2025; Sugiura et al., 2026). In this approach, an LLM is first pretrained on
+text and then undergoes continued pretraining on a mixture of text and audio tokens. The motivation
+behind this recipe is that a strong text backbone already encodes linguistic knowledge, sequence
+modeling ability, and general reasoning capabilities. Reusing such a pretrained LLM is therefore
+expected to provide an efficient and effective starting point for building LALMs, both in terms of
+token efficiency and downstream performance.
+However, when text-backbone pretraining is included in a fixed end-to-end training budget, it is
+unclear whether allocating part of that budget to text-only pretraining is more effective than learn-
+∗Corresponding author.
+1
+arXiv:2612.06721v1  [cs.SD]  4 Dec 2026
+
+
+ing text and audio jointly from the beginning. Manakul et al. (2026) show that text-first initializa-
+tion does not always improve LALM training. Their setup, however, targets an audio-centric model
+trained on a pretraining mixture of 95% speech data and 5% text-only data. While informative, this
+setting differs from many practical LALM scenarios where preserving text capability alongside au-
+dio adaptation is an important objective. Han et al. (2026) show in vision–language pretraining that
+early joint training can outperform delayed modality integration. It remains unclear whether this
+training-order effect extends to discrete-token LALMs and persists across training budgets, text–
+audio allocations, backbone choices, model scales, and model architectures. The role of training
+order becomes particularly relevant when available pretrained checkpoints do not match the desired
+architecture, model scale, or tokenizer, requiring the text backbone to be trained as part of the end-
+to-end training budget.
+To address this gap, we systematically compare text-first continued pretraining (CPT) with joint
+text–audio pretraining from scratch (SPT) under matched end-to-end training budgets including text-
+backbone pretraining. For each CPT configuration, we construct an SPT counterpart with the same
+cumulative text and audio token allocation so that the comparison differs in training order. We vary
+the end-to-end training budget, cumulative text–audio allocation, text backbone, and model scale,
+and further examine sensitivity to the optimization strategy at the CPT transition and the duration of
+text-only pretraining. We additionally test whether the training-order effect extends to a Mixture-of-
+Experts architecture, a speech-generation objective, and downstream supervised fine-tuning.
+Across the budget and scale sweeps, SPT generally achieves a better text–audio trade-off than CPT
+and exhibits more consistent audio performance across random seeds than Default CPT. Transition-
+specific optimization and earlier audio introduction can narrow the gap between CPT and SPT, as can
+the use of a Mixture-of-Experts architecture. The same overall trend extends to a speech-generation
+objective and persists after identical supervised fine-tuning on speech question answering.
+Our main contributions are as follows.
+• We systematically compare text-first CPT and SPT under matched end-to-end training bud-
+gets. Across different training budgets, model scales, and cumulative text–audio alloca-
+tions, SPT generally achieves a better balance between text and audio performance than
+CPT. SPT also exhibits more consistent audio performance across random seeds than De-
+fault CPT. We separately analyze how CPT depends on the choice of text backbone.
+• We examine when CPT can narrow the gap with SPT. Both transition-specific optimization
+and earlier audio introduction can improve the CPT trade-off, while the gap between CPT
+and SPT is also reduced under a Mixture-of-Experts architecture.
+• We show that the training-order effect extends beyond speech understanding. The same
+overall trend is observed for speech generation, and SPT retains an advantage after identical
+supervised fine-tuning on speech question answering.
+• We provide practical guidance on when each strategy is most appropriate. When text-
+backbone pretraining is part of a fixed end-to-end training budget, SPT is generally more
+token-efficient. When a strong pretrained text checkpoint already matches the desired ar-
+chitecture, model scale, and tokenizer, CPT remains a practical alternative because the text
+backbone does not need to be trained again.
+2
+MOTIVATION
+Prior work has shown that a pretrained text model can provide an effective initialization for speech
+language modeling. TWIST (Hassid et al., 2023) shows that text-pretrained initialization can out-
+perform random initialization when both models receive the same speech-token adaptation budget.
+However, TWIST replaces the text vocabulary with speech tokens and trains only on speech-token
+sequences, so it does not address unified text–audio modeling. VoxtLM (Maiti et al., 2024) further
+shows that text-pretrained initialization can benefit unified speech–text modeling, including text LM,
+speech LM, and ASR. However, it compares initialization strategies within a fixed multimodal train-
+ing stage and does not account for the cost of pretraining the text backbone. It therefore does not
+answer whether text-first CPT is more token-efficient when text-backbone pretraining is included in
+the end-to-end training budget.
+2
+
+
+Table 1: Token counts of the text and audio training data.
+Dataset
+Audio
+Text
+FineWeb-Edu
+–
+99.660B
+LibriSpeech
+0.087B
+0.010B
+Common Voice
+0.152B
+0.014B
+MLS English
+4.020B
+0.478B
+GigaSpeech
+0.900B
+0.123B
+VoxPopuli
+0.047B
+0.005B
+People’s Speech
+0.531B
+0.062B
+Total
+5.737B
+100.352B
+Table 2: Text evaluation benchmarks.
+Benchmark
+Shot
+Metric
+ARC-C
+25
+acc
+HellaSwag
+10
+acc
+WinoGrande
+5
+acc
+PIQA
+0
+acc
+OpenBookQA
+0
+acc
+This distinction becomes important when the text backbone must be trained from scratch. In this
+case, text-only pretraining is not a free initialization but part of the end-to-end training budget. We
+therefore compare two training orders under the same cumulative text–audio token allocation: text-
+only pretraining followed by mixed CPT, and joint text–audio training from the beginning.
+Although matched in cumulative text–audio token allocation, the two strategies differ in when the
+audio-side objective is introduced, which can lead to different training dynamics. In text-first CPT,
+the model first forms representations under the text-only objective and must later integrate the audio-
+side objective while preserving text capability. Text replay used for this preservation also consumes
+part of the CPT-stage budget. In SPT, by contrast, the text-only and audio-side objectives influence
+representation formation from the beginning. We therefore compare text-first CPT and SPT under
+a matched end-to-end training budget that includes text-backbone pretraining, and examine how
+training order affects the final text–audio trade-off.
+3
+EXPERIMENTAL SETUP
+3.1
+TASK FORMULATION
+We model text-only sequences and ASR sequences, consisting of audio tokens followed by transcript
+tokens, with a single decoder-only Transformer. Let Lt and La denote their autoregressive next-
+token losses, respectively; training minimizes Lλ = λLt + (1 −λ)La, where λ controls the data
+mixture.
+3.2
+MODEL ARCHITECTURE AND TOKENIZER
+We use the publicly available Qwen2.5-1.5B architecture for reproducible experiments. For SPT, we
+randomly initialize the model and train it on text and audio from the beginning. For text-first CPT,
+we first train a text-only backbone and then continue training it on a text–audio mixture.
+We use the Qwen2.5 tokenizer for text and CosyVoice 3 (Du et al., 2025) for audio. This provides a
+practical setup for building a discrete-token LALM by combining a text tokenizer with a strong dis-
+crete speech tokenizer. CosyVoice converts 16 kHz speech into discrete semantic audio tokens at 25
+tokens per second. We build a unified Qwen–CosyVoice (QC) tokenizer by extending the Qwen2.5
+vocabulary with audio-related tokens: two boundary tokens, <boa> and <eoa>, and 6,561 audio
+tokens from <aud 0> to <aud 6560>. The newly added audio-related token embeddings are ran-
+domly initialized from N(0, 0.022), and the input embedding matrix is tied with the LM head.
+3.3
+TRAINING DATASET
+We construct the training data from public text and audio corpora. For text, we use FineWeb-Edu
+100B (Penedo et al., 2024)1. We construct the audio corpus by combining a broad set of large-
+scale publicly available English speech corpora: LibriSpeech (Panayotov et al., 2015), Common
+Voice (Ardila et al., 2020), MLS English (Pratap et al., 2020), GigaSpeech (Chen et al., 2021),
+VoxPopuli (Wang et al., 2021), and People’s Speech (Galvez et al., 2021). All audio waveforms are
+1https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/main/sample/100BT
+3
+
+
+tokenized with CosyVoice and mapped to the audio-token IDs of the QC tokenizer. We use only
+tokenized train splits; test and dev splits are excluded.
+Table 1 reports the token counts. Under the QC tokenizer, FineWeb-Edu contains about 99.66B text
+tokens, while the audio corpus contains about 5.737B audio tokens and 0.692B transcript text tokens.
+The transcript tokens are used as part of the paired audio–text sequences, rather than as a separate
+text-only corpus.
+During pretraining, we sample the text corpus and the audio corpus with a fixed mixture ratio.
+SPT samples from both corpora from the beginning, whereas text-first CPT first trains a text-only
+backbone and then continues training on a mixture of the two corpora.
+3.4
+EVALUATION
+We evaluate the model by separately measuring text reasoning ability and speech understanding
+ability.
+Text benchmarks.
+Text performance is evaluated with lm-evaluation-harness (Gao et al., 2024).
+We choose the benchmarks by referring to the evaluation protocols of public pretrained LLMs from
+the Qwen (Qwen et al., 2025), Gemma (Gemma Team et al., 2025), and Llama (Touvron et al., 2023)
+families. The benchmark suite focuses on commonsense and reasoning tasks. Table 2 summarizes
+the benchmarks, few-shot settings, and metrics. We report the final text performance as the average
+score over the five benchmarks.
+Speech benchmarks.
+Audio performance is evaluated with AudioBench ASR tasks (Wang et al.,
+2025). Given a discrete audio token sequence, the model generates the corresponding transcript, and
+performance is measured by word error rate (WER) against the reference transcript. We use three
+English ASR test sets: LibriSpeech test-clean, Common Voice 15 English test, and GigaSpeech test.
+All speech benchmarks are evaluated in the zero-shot setting. We report the final audio performance
+as the average WER over the three ASR benchmarks. In the experimental results, we use 100−WER
+as the audio performance score so that higher values indicate better performance.
+Unless otherwise noted, all experimental results are averaged over three random seeds. The MoE
+and speech-generation extensions are evaluated using a single random seed due to computational
+cost.
+4
+RESULTS
+4.1
+COMPARING PRETRAINING ORDERS FOR TEXT–AUDIO MODELING
+Figure 1a compares how CPT and SPT affect the final text–audio trade-off. In this experiment, we
+limit the end-to-end training budget to 200B tokens. Text-first CPT first trains a text-only backbone
+for 100B tokens and then uses the remaining 100B tokens for CPT on a text–audio mixture. For
+our 1.5B-parameter model, this backbone pretraining corresponds to approximately 67× text tokens
+per parameter. In contrast, SPT trains on text and audio together from the beginning for the full
+200B-token budget. Here, Ts and As denote the numbers of text-only and paired ASR-sequence
+tokens used during from-scratch pretraining. In text-first CPT, only Ts is used to train the text-only
+backbone, whereas SPT uses both Ts and As. Tc and Ac denote the corresponding token counts used
+during the subsequent CPT stage. Text-first CPT starts from a Ts(100B) backbone, and we vary the
+Tc:Ac ratio within the 100B-token CPT stage from 3:7 to 7:3. For each CPT configuration, we
+construct an SPT counterpart with the same cumulative text and audio token counts. For example,
+Ts(100B)+Tc(30B)Ac(70B) is compared with Ts(130B)As(70B). Consequently, the cumulative
+text–audio allocations range from 13 : 7 to 17 : 3 for both training strategies.
+The results show that starting from a strong text model does not guarantee a strong final text–audio
+trade-off. Text-first CPT struggles to form a consistent text–audio trade-off across different alloca-
+tions after audio is introduced. Although it can preserve some of the initial text capability, it has
+difficulty integrating audio while maintaining balanced performance across the two modalities.
+4
+
+
+(a) 67× text tokens per parameter
+(b) 20× text tokens per parameter
+(Chinchilla)
+(c) 0.5B model
+Figure 1: Text–audio trade-offs between text-first CPT and SPT under different training budgets and
+model scales: (a) 1.5B model with a 200B-token budget, (b) 1.5B model with a 60B-token budget,
+and (c) 0.5B model with a 100B-token budget. Each point represents the mean performance across
+three random seeds at a different cumulative text–audio allocation. Blue markers denote CPT, red
+markers denote SPT, dashed vertical lines indicate text-only baselines, and red ellipses highlight the
+SPT region for visual clarity.
+By contrast, SPT achieves a better balance between text and audio performance, consistent with the
+hypothesis that exposing the model to both modalities from the beginning facilitates joint adapta-
+tion. Under the same 200B-token end-to-end training budget, SPT models lie on a better text–audio
+frontier than text-first CPT models. The results indicate that the final text–audio trade-off depends
+on training order even when CPT starts from a strong text backbone.
+Beyond the mean text–audio trade-off, we observe a substantial difference in performance variability
+across random seeds. Table 3 reports the mean and standard deviation of text and audio performance
+under the same 200B-token end-to-end training budget. While both Default CPT and SPT exhibit
+relatively small variability in text performance, Default CPT shows larger variability in audio per-
+formance, with standard deviations ranging from 1.96 to 12.76, compared with 0.70 to 2.51 for SPT.
+These results suggest that joint pretraining from scratch provides not only a better overall text–audio
+trade-off but also more consistent audio performance across random seeds. We further examine
+whether transition-specific optimization can mitigate this variability in Section 4.3.
+4.2
+ROBUSTNESS ACROSS TRAINING BUDGETS AND MODEL SCALES
+Different training budgets.
+Figure 1b shows that the advantage of SPT persists with a less heavily
+pretrained text backbone. For our 1.5B model, 30B tokens of text-only pretraining correspond to 20×
+tokens per parameter, following the Chinchilla-style compute-optimal ratio (Hoffmann et al., 2022).
+We therefore consider a 60B-token end-to-end training budget: text-first CPT uses 30B tokens for
+text-only backbone pretraining and performs text–audio CPT for the remaining 30B tokens, whereas
+SPT trains jointly for the full 60B tokens. We vary the text–audio mixture ratio and compare the
+resulting trade-offs.
+Smaller model scale.
+Figure 1c shows that the same trend persists at a smaller model scale. We
+repeat the comparison with a smaller model that follows the Qwen2.5-0.5B architecture2. Text-first
+CPT starts from a 50B-token text backbone and is followed by a 50B-token CPT stage, while SPT
+trains jointly for the same 100B-token end-to-end training budget. We again vary the text–audio
+mixture ratio and compare the final text–audio trade-off.
+Together, these results suggest that the CPT–SPT difference is neither specific to the heavily pre-
+trained 67× text backbone nor to the 1.5B model scale.
+4.3
+SENSITIVITY TO THE OPTIMIZATION STRATEGY AT THE CPT TRANSITION
+In our default training setup (Appendix B), CPT treats text–audio adaptation as a new training stage
+following text-only pretraining. Because this stage introduces the audio-side objective together with
+2https://huggingface.co/Qwen/Qwen2.5-0.5B
+5
+
+
+(a) 67× tokens per parameter.
+(b) 20× tokens per parameter
+(Chinchilla).
+0
+25%
+50%
+75%
+100%
+Training Progress (fraction of token budget)
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+Learning Rate (×10
+4)
+phase 1 
+ phase 2
+Default CPT
+LR-matched CPT
+Low-LR CPT
+SPT
+Text-only backbone
+(c) Learning-rate schedules.
+Figure 2: Sensitivity to the learning-rate schedule at the CPT transition under (a) a 200B-token end-
+to-end budget and (b) a 60B-token end-to-end budget. Transition tuning generally improves the CPT
+trade-off, although its effectiveness varies across text–audio allocations. SPT generally achieves a
+favorable text–audio balance without transition-specific tuning. Each performance point represents
+the mean across three random seeds. (c) Learning-rate schedules for Default CPT, LR-Matched CPT,
+Low-LR CPT, and SPT.
+newly initialized audio-token embeddings, we reinitialize the optimizer and restart the learning-
+rate schedule used for backbone pretraining. In contrast, SPT is trained continuously with a single
+optimizer state and learning-rate schedule throughout training. We therefore examine how these
+transition-specific optimization settings affect the CPT–SPT comparison.
+We vary the CPT transition strategy across both backbone settings and compare Default CPT with
+two variants. As illustrated in Figure 2c, LR-matched CPT preserves the optimizer state and train-
+ing iteration from text-only pretraining and continues along the corresponding SPT learning-rate
+trajectory. Low-LR CPT instead reinitializes the optimizer and restarts the schedule with a peak
+learning rate reduced to one-third of the default value, from 3 × 10−4 to 1 × 10−4. Apart from these
+transition-specific choices, all other settings are unchanged.
+As shown in Figure 2a and 2b, transition tuning generally improves the CPT trade-off across both
+backbone settings, although its effectiveness varies across training budgets and text–audio alloca-
+tions. LR-Matched CPT substantially narrows the gap with SPT in the 60B-token setting, whereas
+neither transition strategy consistently provides the best CPT trade-off in the 200B-token setting.
+Nevertheless, SPT generally maintains a favorable text–audio trade-off without transition-specific
+optimization.
+Transition tuning also affects the stability of CPT. As shown in Table 3, although transition tuning
+can reduce audio performance variability across random seeds, neither CPT transition strategy con-
+sistently improves stability across all allocations. In the 200B-token setting, SPT achieves higher
+mean text performance than all three CPT variants at every evaluated allocation and higher mean
+audio performance at four of the five allocations, while maintaining relatively low audio variability.
+These results highlight the sensitivity of CPT to transition-specific optimization in terms of both
+performance and stability.
+Importantly, an effective transition strategy is not known a priori and may require stage-specific
+hyperparameter search, introducing additional tuning and computational cost. In contrast, SPT uses a
+single optimizer state and learning-rate schedule throughout training without such transition-specific
+search. We also do not separately optimize the SPT training schedule, leaving open the possibility
+of further gains through additional optimization tuning.
+4.4
+EFFECT OF EARLIER JOINT TRAINING
+To examine sensitivity to the modality-introduction schedule, we shorten CPT’s text-only stage from
+30B to 15B tokens and extend the mixed stage from 30B to 45B tokens, keeping the total 60B-token
+budget and cumulative text–audio allocations unchanged. Both CPT configurations use the Default
+CPT transition strategy.
+6
+
+
+Figure 3: Effect of text-only
+pretraining duration on the text–
+audio trade-off under a fixed
+60B-token budget.
+25
+50
+75
+100
+125
+150
+CPT Training Tokens (B)
+47.0
+47.5
+48.0
+48.5
+Text Performance (Average Score)
+Text-only backbone
+Tc(15B)Ac(10B)
+Tc(30B)Ac(20B)
+Tc(45B)Ac(30B)
+Tc(60B)Ac(40B)
+Tc(75B)Ac(50B)
+Tc(90B)Ac(60B)
+Tc : Ac = 6 : 4 scaling
+Figure 4: Text preservation as
+the CPT-stage budget scales at
+a fixed Tc:Ac = 6:4 ratio.
+44
+45
+46
+47
+48
+49
+50
+51
+Text Performance (Average Score)
+65
+70
+75
+80
+85
+Audio Performance (100 - avg WER)
+Better Overall
+Backbone
+Ts(30B)
+Ts(100B)
+Qwen2.5
+Tc/Ac
+30:70
+40:60
+50:50
+60:40
+70:30
+Figure
+5:
+CPT
+text–audio
+trade-offs
+across
+Ts(30B),
+Ts(100B), and Qwen2.5 back-
+bones.
+Table 3: Text and audio performance across three random seeds under the 200B-token end-to-end
+training budget. Results are reported as mean ± standard deviation for different cumulative text–
+audio allocations and CPT transition strategies.
+Default CPT
+LR-Matched CPT
+Low-LR CPT
+SPT
+Text:Audio
+Text
+Audio
+Text
+Audio
+Text
+Audio
+Text
+Audio
+130:70
+45.33 ± 0.25
+83.77 ± 1.96
+45.93 ± 0.15
+84.47 ± 2.84
+45.77 ± 0.81
+78.90 ± 0.90
+48.30 ± 0.60
+85.90 ± 1.15
+140:60
+46.60 ± 0.62
+74.90 ± 8.09
+46.97 ± 0.55
+82.53 ± 3.46
+47.27 ± 0.15
+81.80 ± 1.61
+48.37 ± 0.32
+85.40 ± 0.70
+150:50
+47.30 ± 0.46
+75.37 ± 8.89
+47.67 ± 0.45
+85.13 ± 0.70
+47.80 ± 0.36
+72.53 ± 16.23
+48.73 ± 0.42
+83.93 ± 2.20
+160:40
+48.33 ± 0.35
+57.57 ± 12.76
+48.53 ± 0.29
+71.60 ± 9.14
+48.27 ± 0.32
+77.20 ± 3.22
+49.80 ± 0.26
+81.57 ± 2.51
+170:30
+48.70 ± 0.36
+70.10 ± 6.32
+48.90 ± 0.44
+48.70 ± 23.80
+49.27 ± 0.42
+78.30 ± 2.27
+49.60 ± 0.30
+82.97 ± 0.93
+As shown in Figure 3, introducing joint text–audio training earlier improves both mean text and au-
+dio performance at every evaluated allocation, substantially narrowing the gap with SPT. SPT, which
+jointly optimizes both objectives from the beginning, achieves higher mean text performance at all
+five allocations and higher mean audio performance at three. At 39:21 and 48:12, the 15B-prefix
+CPT achieves slightly higher mean audio performance but lower mean text performance. These re-
+sults suggest that allowing both objectives to shape the model earlier during pretraining supports a
+better text–audio trade-off, even when the cumulative modality allocations remain unchanged.
+4.5
+TEXT PRESERVATION UNDER FIXED-RATIO CPT SCALING
+Prior work (Hsiao et al., 2025) shows that text replay mitigates catastrophic forgetting during se-
+quential speech adaptation. We examine how text performance changes as the CPT-stage budget
+scales under a fixed Tc:Ac ratio. Motivated by Figure 1a, where Tc:Ac = 6:4 provides a representa-
+tive text-preserving configuration, we use this ratio as a controlled setting. As shown in Figure 4, text
+performance remains close to that of the text-only backbone across the evaluated CPT-stage scales,
+although the trajectory is not strictly monotonic. We do not interpret 6:4 as an optimal or minimum
+replay ratio, since the required balance may depend on the model, data distribution, tokenizer, and
+training recipe. Rather, the result shows that allocating 60% of the CPT-stage budget to text replay
+can preserve text performance during audio adaptation. This highlights a potential inefficiency of the
+text-first curriculum: part of the mixed-stage budget is allocated to preserving text capability estab-
+lished during backbone pretraining, whereas SPT develops text and audio capabilities jointly from
+the beginning. This interpretation concerns the role of text training within each curriculum, rather
+than a difference in total audio exposure. Because cumulative modality allocations are matched, re-
+play consuming budget alone does not establish a causal explanation for the observed performance
+gap.
+4.6
+EFFECT OF TEXT PRETRAINING SCALE ON CPT
+Text-first CPT assumes that additional text-only pretraining provides a better initialization for
+LALM training. To test this assumption, we compare our Ts(30B) and Ts(100B) backbones, which
+share the same architecture, text distribution, and training recipe, together with the released Qwen2.5
+checkpoint as a practical initialization. For each backbone, we fix the CPT-stage budget to 100B to-
+7
+
+
++As(10B)
++As(30B)
++As(100B)
+42.0
+42.5
+43.0
+43.5
+44.0
+44.5
+45.0
+45.5
+Text Performance
+(Average Score)
+-0.7
+-1.0
+-2.6
+Ts(30B) only
+(a) Adding As to Ts
++Ts(10B)
++Ts(30B)
++Ts(100B)
+85.0
+85.5
+86.0
+86.5
+87.0
+87.5
+88.0
+Audio Performance
+(100 - Average WER)
+-2.2
+-2.0
+-2.0
+As(30B) only
+(b) Adding Ts to As
+Figure 6: Cross-modal interference under SPT. We fix one modality at 30B tokens and add the
+other at different scales. Dashed lines denote the corresponding single-modality baselines, and the
+numbers indicate performance changes relative to them. Adding audio reduces text performance,
+while adding text reduces audio performance.
+kens and vary Tc:Ac from 3:7 to 7:3. The in-domain backbones use the same text distribution as
+CPT replay, whereas Qwen2.5 uses a different pretraining distribution and recipe.
+Figure 5 shows that the Ts(100B) backbone retains stronger text performance than Ts(30B), but
+does not consistently achieve better audio performance or a stronger text–audio frontier. Local mea-
+surements provide a possible explanation. The replay-text gradients of both backbones are below
+measurement resolution, so residual text gradients do not explain the CPT difference. However,
+Ts(100B) has higher text-side curvature along the audio-gradient direction, indicating a larger local
+text-loss penalty under the quadratic model in Appendix A.2. We treat this as a local diagnostic
+rather than a complete explanation; detailed measurements are provided in Appendix D.
+Qwen2.5 forms a smoother and stronger frontier while exhibiting a non-negligible replay-text gradi-
+ent and lower text-side curvature along the audio-gradient direction. These results suggest that CPT
+effectiveness depends on the relationship between the initialization and the CPT objectives, rather
+than on text pretraining quantity or initial text performance alone. Because Qwen2.5 also differs
+in pretraining scale, data distribution, and optimization recipe, however, the comparison does not
+isolate the cause of its stronger frontier. Our claims thus concern cases where the backbone must
+be trained, while CPT remains a practical option when a strong released checkpoint matches the
+desired architecture, scale, and tokenizer, although its effectiveness is difficult to predict from the
+checkpoint alone.
+4.7
+CROSS-MODAL INTERFERENCE UNDER SPT
+SPT uses both modalities from the beginning of training. Therefore, audio data may help text model-
+ing, or text data may help audio modeling. To test this possibility, we fix one modality at 30B tokens
+and measure how the performance of that modality changes when the other modality is added.
+Figure 6 shows that positive transfer is not clearly observed in either direction. In the text-side
+experiment, we keep text training fixed at 30B tokens and add audio training at different scales.
+This decreases text performance. In the audio-side experiment, we keep audio training fixed at 30B
+tokens and add text training at different scales. This also decreases audio performance.
+These results suggest that SPT’s advantage does not primarily arise from positive cross-modal trans-
+fer, since the two modalities can still interfere. Instead, SPT exposes the model to both objectives
+throughout representation formation, whereas CPT introduces the audio-side objective only after
+text-specialized representations have formed. Complementary evidence of differences in layer-wise
+modality organization between CPT and SPT is provided in Appendix E.
+5
+EXTENSIONS ACROSS ARCHITECTURES AND TASKS
+We further examine whether the training-order effect generalizes across model architectures, speech-
+generation objectives, and downstream supervised adaptation.
+8
+
+
+(a) Text–audio trade-off with the MoE
+architecture.
+(b)
+Text–audio
+trade-off
+with
+the
+speech-generation objective.
+Figure 7: Extensions of the training-order comparison across architectures and tasks.
+5.1
+EXTENSION TO A MIXTURE-OF-EXPERTS ARCHITECTURE
+To examine whether the training-order effect is specific to dense architectures, we repeat the com-
+parison using a Mixture-of-Experts (MoE) model (Shazeer et al., 2017; Fedus et al., 2022) under
+the same tokenizer, training data, objective, token budget, and evaluation setting. The model uses
+16 Transformer layers with 64 experts and top-4 routing, with approximately 5.62B total and 0.66B
+active parameters per token. The full configuration is provided in Table 8.
+Figure 7a shows that SPT still achieves a better balance between text and audio performance than
+CPT, although the gap is smaller than in the dense model. One possible explanation is that sparse
+expert routing allows different subsets of parameters to specialize, thereby reducing interference
+between modalities. Prior work has shown that MoE sparsification can mitigate interference between
+modalities in multimodal models (Akbari et al., 2023), while modality-specific experts can emerge
+even without explicitly enforcing modality-dependent routing (Mustafa et al., 2022). Although we
+do not directly analyze expert specialization in our model, the reduced CPT–SPT gap is consistent
+with the possibility that sparse routing partially isolates text and audio updates. SPT nevertheless
+retains an overall advantage, suggesting that training order still matters under the MoE architecture.
+5.2
+EXTENSION TO SPEECH GENERATION
+We further examine whether the training-order trend observed in speech understanding extends to
+speech generation. We convert the same paired training data used in the main experiments into a
+TTS format by reversing the original ASR sequence, such that the transcript text is followed by the
+corresponding audio token sequence.
+For evaluation, the generated audio tokens are converted back into waveforms and transcribed using
+whisper-large-v3 (Radford et al., 2022). We compute WER between the resulting transcription and
+the original reference text. As in the ASR experiments, we report 100 −WER as the TTS perfor-
+mance score. Following Moshi (D´efossez et al., 2024) and Qwen2.5-Omni (Xu et al., 2025), our
+TTS extension uses WER to examine training-order effects on the intelligibility and content fidelity
+of generated speech, without assessing naturalness, acoustic quality, or speaker similarity.
+Figure 7b shows the text–TTS trade-off between CPT and SPT. Text-first CPT achieves competitive
+TTS performance in the more audio-heavy configurations, but its TTS performance decreases as
+more training budget is allocated to text. In contrast, SPT maintains more stable TTS performance
+across the evaluated configurations and provides a better balance between text and TTS performance
+in the medium- and high-text-performance regions.
+5.3
+EXTENSION TO SPEECH QUESTION ANSWERING
+Finally, we test whether the difference between SPT and CPT remains after downstream supervised
+fine-tuning. We compare Ts(100B) + Tc(70B)Ac(30B) and Ts(170B)As(30B), which have the
+same 200B-token end-to-end training budget and final 17:3 text–audio allocation. For CPT, we eval-
+uate both Default CPT (D-CPT) and LR-Matched CPT (LM-CPT). We fine-tune all parameters of
+all three models on LibriSQA (Zhao et al., 2025) using the same training settings. For each back-
+9
+
+
+Table 4: Speech question answering performance after LibriSQA fine-tuning (P1: ROUGE-L; P2:
+EM). All models use the same 200B-token end-to-end training budget and final cumulative 17:3
+text–audio allocation. D-CPT and LM-CPT denote Default CPT and LR-Matched CPT, respectively.
+Task
+Dataset
+D-CPT-FT
+LM-CPT-FT
+SPT-FT
+P1
+LibriSQA P1
+56.6
+56.7
+57.2
+PublicSG (Wang et al., 2025)
+36.2
+37.5
+37.3
+SLUE-SQA5 (Shon et al., 2023)
+14.7
+15.8
+16.1
+SpokenSQuAD (Lee et al., 2018)
+11.2
+11.4
+11.4
+P2
+LibriSQA P2
+57.6
+59.9
+67.5
+CN College (Hu et al., 2024)
+35.5
+35.4
+35.7
+DREAM-TTS (Sun et al., 2019)
+36.1
+35.4
+40.3
+bone, we fine-tune separate models for Part I (P1), an open-ended generation task, and Part II (P2),
+a multiple-choice task. Further details are provided in Appendix F.
+As shown in Table 4, SPT generally achieves better speech question answering performance than
+both CPT variants after identical supervised fine-tuning. SPT performs best on five of the seven
+evaluation sets and ties for best on one, with generally small differences on P1 and larger gains on
+LibriSQA P2 and DREAM-TTS. These results suggest that the advantage observed in the pretraining
+evaluation can carry over to downstream speech question answering, even when CPT uses a matched
+learning-rate schedule.
+6
+CONCLUSION
+In this paper, we showed that text-first CPT is not always the most token-efficient recipe for discrete-
+token LALMs when backbone training is included in the end-to-end training budget. Across the
+budget, scale, and text–audio allocation sweeps, SPT generally achieves a better text–audio balance
+than CPT. SPT also exhibits more consistent audio performance across random seeds than Default
+CPT. In CPT, a substantial share of the adaptation budget can be devoted to preserving existing
+text capability, suggesting a potential inefficiency relative to developing text and audio capabilities
+jointly from the beginning. CPT can narrow the gap through transition-specific optimization and ear-
+lier audio introduction, although the effectiveness of transition tuning varies across training budgets
+and text–audio allocations. The gap also becomes smaller with a Mixture-of-Experts architecture.
+Nevertheless, SPT achieves a favorable text–audio balance without stage-specific tuning. The same
+overall trend extends to speech generation and remains after identical supervised fine-tuning on
+speech question answering. When the text backbone must be trained as part of the end-to-end train-
+ing budget, our results favor SPT. When a suitable pretrained text checkpoint is already available,
+however, CPT remains a practical alternative.
+AI USE STATEMENT
+Generative AI tools were used solely to provide feedback on the mathematical reasoning in Ap-
+pendix A and to improve the clarity and readability of the manuscript. All AI-assisted feedback and
+edits were reviewed by the authors. The authors take full responsibility for the final content of this
+work.
+REPRODUCIBILITY STATEMENT
+We use publicly available model architectures, tokenizers, datasets, and evaluation benchmarks. The
+model architecture, data construction, training objectives, and evaluation protocols are described in
+Section 3, with detailed training hyperparameters provided in Appendix B and downstream fine-
+tuning details in Appendix F.
+10
+
+
+REFERENCES
+Hassan Akbari, Dan Kondratyuk, Yin Cui, Rachel Hornung, Huisheng Wang, and Hartwig Adam.
+Alternating gradient descent and mixture-of-experts for integrated multimodal perception.
+In
+Thirty-seventh Conference on Neural Information Processing Systems, 2023. URL https://
+openreview.net/forum?id=uTlKUAm68H.
+Rosana Ardila, Megan Branson, Kelly Davis, Michael Kohler, Josh Meyer, Michael Henretty,
+Reuben Morais, Lindsay Saunders, Francis Tyers, and Gregor Weber.
+Common voice: A
+massively-multilingual speech corpus. In Nicoletta Calzolari, Fr´ed´eric B´echet, Philippe Blache,
+Khalid Choukri, Christopher Cieri, Thierry Declerck, Sara Goggi, Hitoshi Isahara, Bente Mae-
+gaard, Joseph Mariani, H´el`ene Mazo, Asuncion Moreno, Jan Odijk, and Stelios Piperidis (eds.),
+Proceedings of the Twelfth Language Resources and Evaluation Conference, pp. 4218–4222, Mar-
+seille, France, May 2020. European Language Resources Association. ISBN 979-10-95546-34-4.
+URL https://aclanthology.org/2020.lrec-1.520/.
+Yonatan Bisk, Rowan Zellers, Ronan Le Bras, Jianfeng Gao, and Yejin Choi.
+Piqa: Reasoning
+about physical commonsense in natural language. In Thirty-Fourth AAAI Conference on Artificial
+Intelligence, 2020.
+Tom Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared D Kaplan, Prafulla Dhari-
+wal, Arvind Neelakantan, Pranav Shyam, Girish Sastry, Amanda Askell, Sandhini Agarwal,
+Ariel Herbert-Voss, Gretchen Krueger, Tom Henighan, Rewon Child, Aditya Ramesh, Daniel
+Ziegler, Jeffrey Wu, Clemens Winter, Chris Hesse, Mark Chen, Eric Sigler, Mateusz Litwin,
+Scott Gray, Benjamin Chess, Jack Clark, Christopher Berner, Sam McCandlish, Alec Rad-
+ford, Ilya Sutskever, and Dario Amodei.
+Language models are few-shot learners.
+In
+H. Larochelle, M. Ranzato, R. Hadsell, M.F. Balcan, and H. Lin (eds.), Advances in Neu-
+ral Information Processing Systems, volume 33, pp. 1877–1901. Curran Associates, Inc.,
+2020.
+URL https://proceedings.neurips.cc/paper_files/paper/2020/
+file/1457c0d6bfcb4967418bfb8ac142f64a-Paper.pdf.
+Guoguo Chen, Shuzhou Chai, Guanbo Wang, Jiayu Du, Wei-Qiang Zhang, Chao Weng, Dan Su,
+Daniel Povey, Jan Trmal, Junbo Zhang, Mingjie Jin, Sanjeev Khudanpur, Shinji Watanabe, Shuai-
+jiang Zhao, Wei Zou, Xiangang Li, Xuchen Yao, Yongqing Wang, Yujun Wang, Zhao You, and
+Zhiyong Yan. Gigaspeech: An evolving, multi-domain asr corpus with 10,000 hours of transcribed
+audio. In Proc. Interspeech 2021, 2021.
+Sanyuan Chen, Chengyi Wang, Yu Wu, Ziqiang Zhang, Long Zhou, Shujie Liu, Zhuo Chen, Yanqing
+Liu, Huaming Wang, Jinyu Li, Lei He, Sheng Zhao, and Furu Wei. Neural codec language models
+are zero-shot text to speech synthesizers. IEEE Transactions on Audio, Speech and Language
+Processing, 33:705–718, 2025. doi: 10.1109/TASLPRO.2025.3530270.
+Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and
+Oyvind Tafjord. Think you have solved question answering? try arc, the ai2 reasoning challenge.
+arXiv:1803.05457v1, 2018.
+Zhihao Du, Changfeng Gao, Yuxuan Wang, Fan Yu, Tianyu Zhao, Hao Wang, Xiang Lv, Hui Wang,
+Chongjia Ni, Xian Shi, Keyu An, Guanrou Yang, Yabin Li, Yanni Chen, Zhifu Gao, Qian Chen,
+Yue Gu, Mengzhe Chen, Yafeng Chen, Shiliang Zhang, Wen Wang, and Jieping Ye. Cosyvoice
+3: Towards in-the-wild speech generation via scaling-up and post-training, 2025. URL https:
+//arxiv.org/abs/2505.17589.
+Alexandre D´efossez, Laurent Mazar´e, Manu Orsini, Am´elie Royer, Patrick P´erez, Herv´e J´egou,
+Edouard Grave, and Neil Zeghidour. Moshi: a speech-text foundation model for real-time dia-
+logue, 2024. URL https://arxiv.org/abs/2410.00037.
+William Fedus, Barret Zoph, and Noam Shazeer. Switch transformers: scaling to trillion parameter
+models with simple and efficient sparsity. J. Mach. Learn. Res., 23(1), January 2022. ISSN
+1532-4435.
+Daniel Galvez, Greg Diamos, Juan Torres, Keith Achorn, Juan Felipe Cer´on, Anjali Gopi, David
+Kanter, Max Lam, Mark Mazumder, and Vijay Janapa Reddi. The people’s speech: A large-
+scale diverse english speech recognition dataset for commercial usage. In Joaquin Vanschoren
+11
+
+
+and Sai-Kit Yeung (eds.), NeurIPS Datasets and Benchmarks, 2021. URL http://dblp.
+uni-trier.de/db/conf/nips/neurips2021db.html#GalvezDTACGKLMR21.
+Leo Gao, Jonathan Tow, Baber Abbasi, Stella Biderman, Sid Black, Anthony DiPofi, Charles Fos-
+ter, Laurence Golding, Jeffrey Hsu, Alain Le Noac’h, Haonan Li, Kyle McDonell, Niklas Muen-
+nighoff, Chris Ociepa, Jason Phang, Laria Reynolds, Hailey Schoelkopf, Aviya Skowron, Lintang
+Sutawika, Eric Tang, Anish Thite, Ben Wang, Kevin Wang, and Andy Zou. The language model
+evaluation harness, 07 2024. URL https://zenodo.org/records/12608602.
+Gemma Team, Aishwarya Kamath, Johan Ferret, Shreya Pathak, Nino Vieillard, Ramona Merhej,
+Sarah Perrin, Tatiana Matejovicova, Alexandre Ram´e, Morgane Rivi`ere, Louis Rouillard, Thomas
+Mesnard, Geoffrey Cideron, Jean bastien Grill, Sabela Ramos, Edouard Yvinec, Michelle Cas-
+bon, Etienne Pot, Ivo Penchev, Ga¨el Liu, Francesco Visin, Kathleen Kenealy, Lucas Beyer, Xi-
+aohai Zhai, Anton Tsitsulin, Robert Busa-Fekete, Alex Feng, Noveen Sachdeva, Benjamin Cole-
+man, Yi Gao, Basil Mustafa, Iain Barr, Emilio Parisotto, David Tian, Matan Eyal, Colin Cherry,
+Jan-Thorsten Peter, Danila Sinopalnikov, Surya Bhupatiraju, Rishabh Agarwal, Mehran Kazemi,
+Dan Malkin, Ravin Kumar, David Vilar, Idan Brusilovsky, Jiaming Luo, Andreas Steiner, Abe
+Friesen, Abhanshu Sharma, Abheesht Sharma, Adi Mayrav Gilady, Adrian Goedeckemeyer, Alaa
+Saade, Alex Feng, Alexander Kolesnikov, Alexei Bendebury, Alvin Abdagic, Amit Vadi, Andr´as
+Gy¨orgy, Andr´e Susano Pinto, Anil Das, Ankur Bapna, Antoine Miech, Antoine Yang, Antonia
+Paterson, Ashish Shenoy, Ayan Chakrabarti, Bilal Piot, Bo Wu, Bobak Shahriari, Bryce Petrini,
+Charlie Chen, Charline Le Lan, Christopher A. Choquette-Choo, CJ Carey, Cormac Brick, Daniel
+Deutsch, Danielle Eisenbud, Dee Cattle, Derek Cheng, Dimitris Paparas, Divyashree Shivaku-
+mar Sreepathihalli, Doug Reid, Dustin Tran, Dustin Zelle, Eric Noland, Erwin Huizenga, Eu-
+gene Kharitonov, Frederick Liu, Gagik Amirkhanyan, Glenn Cameron, Hadi Hashemi, Hanna
+Klimczak-Pluci´nska, Harman Singh, Harsh Mehta, Harshal Tushar Lehri, Hussein Hazimeh, Ian
+Ballantyne, Idan Szpektor, Ivan Nardini, Jean Pouget-Abadie, Jetha Chan, Joe Stanton, John Wi-
+eting, Jonathan Lai, Jordi Orbay, Joseph Fernandez, Josh Newlan, Ju yeong Ji, Jyotinder Singh,
+Kat Black, Kathy Yu, Kevin Hui, Kiran Vodrahalli, Klaus Greff, Linhai Qiu, Marcella Valentine,
+Marina Coelho, Marvin Ritter, Matt Hoffman, Matthew Watson, Mayank Chaturvedi, Michael
+Moynihan, Min Ma, Nabila Babar, Natasha Noy, Nathan Byrd, Nick Roy, Nikola Momchev, Ni-
+lay Chauhan, Noveen Sachdeva, Oskar Bunyan, Pankil Botarda, Paul Caron, Paul Kishan Ruben-
+stein, Phil Culliton, Philipp Schmid, Pier Giuseppe Sessa, Pingmei Xu, Piotr Stanczyk, Pouya
+Tafti, Rakesh Shivanna, Renjie Wu, Renke Pan, Reza Rokni, Rob Willoughby, Rohith Vallu, Ryan
+Mullins, Sammy Jerome, Sara Smoot, Sertan Girgin, Shariq Iqbal, Shashir Reddy, Shruti Sheth,
+Siim P˜oder, Sijal Bhatnagar, Sindhu Raghuram Panyam, Sivan Eiger, Susan Zhang, Tianqi Liu,
+Trevor Yacovone, Tyler Liechty, Uday Kalra, Utku Evci, Vedant Misra, Vincent Roseberry, Vlad
+Feinberg, Vlad Kolesnikov, Woohyun Han, Woosuk Kwon, Xi Chen, Yinlam Chow, Yuvein Zhu,
+Zichuan Wei, Zoltan Egyed, Victor Cotruta, Minh Giang, Phoebe Kirk, Anand Rao, Kat Black,
+Nabila Babar, Jessica Lo, Erica Moreira, Luiz Gustavo Martins, Omar Sanseviero, Lucas Gon-
+zalez, Zach Gleicher, Tris Warkentin, Vahab Mirrokni, Evan Senter, Eli Collins, Joelle Barral,
+Zoubin Ghahramani, Raia Hadsell, Yossi Matias, D. Sculley, Slav Petrov, Noah Fiedel, Noam
+Shazeer, Oriol Vinyals, Jeff Dean, Demis Hassabis, Koray Kavukcuoglu, Clement Farabet, Elena
+Buchatskaya, Jean-Baptiste Alayrac, Rohan Anil, Dmitry, Lepikhin, Sebastian Borgeaud, Olivier
+Bachem, Armand Joulin, Alek Andreev, Cassidy Hardin, Robert Dadashi, and L´eonard Hussenot.
+Gemma 3 technical report, 2025. URL https://arxiv.org/abs/2503.19786.
+Junlin Han, Shengbang Tong, David Fan, Minghao Chen, Philip Torr, Filippos Kokkinos, and Mike
+Lewis. Towards physics of multimodal pretraining: Knowledge flow, modality synergy, early
+unification, and recipes, 2026. URL https://arxiv.org/abs/2608.05000.
+Michael Hassid, Tal Remez, Tu Anh Nguyen, Itai Gat, Alexis Conneau, Felix Kreuk, Jade Copet,
+Alexandre Defossez, Gabriel Synnaeve, Emmanuel Dupoux, Roy Schwartz, and Yossi Adi. Tex-
+tually pretrained speech language models. In Proceedings of the 37th International Conference on
+Neural Information Processing Systems, NIPS ’23, Red Hook, NY, USA, 2023. Curran Associates
+Inc.
+Jordan Hoffmann, Sebastian Borgeaud, Arthur Mensch, Elena Buchatskaya, Trevor Cai, Eliza
+Rutherford, Diego de Las Casas, Lisa Anne Hendricks, Johannes Welbl, Aidan Clark, Tom Hen-
+nigan, Eric Noland, Katie Millican, George van den Driessche, Bogdan Damoc, Aurelia Guy,
+12
+
+
+Simon Osindero, Karen Simonyan, Erich Elsen, Oriol Vinyals, Jack W. Rae, and Laurent Sifre.
+Training compute-optimal large language models. In Proceedings of the 36th International Con-
+ference on Neural Information Processing Systems, NIPS ’22, Red Hook, NY, USA, 2022. Curran
+Associates Inc. ISBN 9781713871088.
+Chi-Yuan Hsiao, Ke-Han Lu, Kai-Wei Chang, Chih-Kai Yang, Wei-Chih Chen, and Hung yi Lee.
+Analyzing mitigation strategies for catastrophic forgetting in end-to-end training of spoken lan-
+guage models, 2025. URL https://arxiv.org/abs/2505.17496.
+Shujie Hu, Long Zhou, Shujie Liu, Sanyuan Chen, Lingwei Meng, Hongkun Hao, Jing Pan, Xun-
+ying Liu, Jinyu Li, Sunit Sivasankaran, Linquan Liu, and Furu Wei.
+WavLLM: Towards ro-
+bust and adaptive speech large language model. In Yaser Al-Onaizan, Mohit Bansal, and Yun-
+Nung Chen (eds.), Findings of the Association for Computational Linguistics: EMNLP 2024, pp.
+4552–4572, Miami, Florida, USA, November 2024. Association for Computational Linguistics.
+doi: 10.18653/v1/2024.findings-emnlp.263. URL https://aclanthology.org/2024.
+findings-emnlp.263/.
+Ailin Huang, Boyong Wu, Bruce Wang, Chao Yan, Chen Hu, Chengli Feng, Fei Tian, Feiyu Shen,
+Jingbei Li, Mingrui Chen, Peng Liu, Ruihang Miao, Wang You, Xi Chen, Xuerui Yang, Yechang
+Huang, Yuxiang Zhang, Zheng Gong, Zixin Zhang, Hongyu Zhou, Jianjian Sun, Brian Li, Chengt-
+ing Feng, Changyi Wan, Hanpeng Hu, Jianchang Wu, Jiangjie Zhen, Ranchen Ming, Song Yuan,
+Xuelin Zhang, Yu Zhou, Bingxin Li, Buyun Ma, Hongyuan Wang, Kang An, Wei Ji, Wen Li,
+Xuan Wen, Xiangwen Kong, Yuankai Ma, Yuanwei Liang, Yun Mou, Bahtiyar Ahmidi, Bin
+Wang, Bo Li, Changxin Miao, Chen Xu, Chenrun Wang, Dapeng Shi, Deshan Sun, Dingyuan
+Hu, Dula Sai, Enle Liu, Guanzhe Huang, Gulin Yan, Heng Wang, Haonan Jia, Haoyang Zhang,
+Jiahao Gong, Junjing Guo, Jiashuai Liu, Jiahong Liu, Jie Feng, Jie Wu, Jiaoren Wu, Jie Yang,
+Jinguo Wang, Jingyang Zhang, Junzhe Lin, Kaixiang Li, Lei Xia, Li Zhou, Liang Zhao, Longlong
+Gu, Mei Chen, Menglin Wu, Ming Li, Mingxiao Li, Mingliang Li, Mingyao Liang, Na Wang,
+Nie Hao, Qiling Wu, Qinyuan Tan, Ran Sun, Shuai Shuai, Shaoliang Pang, Shiliang Yang, Shuli
+Gao, Shanshan Yuan, Siqi Liu, Shihong Deng, Shilei Jiang, Sitong Liu, Tiancheng Cao, Tianyu
+Wang, Wenjin Deng, Wuxun Xie, Weipeng Ming, Wenqing He, Wen Sun, Xin Han, Xin Huang,
+Xiaomin Deng, Xiaojia Liu, Xin Wu, Xu Zhao, Yanan Wei, Yanbo Yu, Yang Cao, Yangguang
+Li, Yangzhen Ma, Yanming Xu, Yaoyu Wang, Yaqiang Shi, Yilei Wang, Yizhuang Zhou, Yin-
+min Zhong, Yang Zhang, Yaoben Wei, Yu Luo, Yuanwei Lu, Yuhe Yin, Yuchu Luo, Yuanhao
+Ding, Yuting Yan, Yaqi Dai, Yuxiang Yang, Zhe Xie, Zheng Ge, Zheng Sun, Zhewei Huang,
+Zhichao Chang, Zhisheng Guan, Zidong Yang, Zili Zhang, Binxing Jiao, Daxin Jiang, Heung-
+Yeung Shum, Jiansheng Chen, Jing Li, Shuchang Zhou, Xiangyu Zhang, Xinhao Zhang, and
+Yibo Zhu. Step-audio: Unified understanding and generation in intelligent speech interaction,
+2025. URL https://arxiv.org/abs/2502.11946.
+Chia-Hsuan Lee, Szu-Lin Wu, Chi-Liang Liu, and Hung-yi Lee. Spoken squad: A study of mitigat-
+ing the impact of speech recognition errors on listening comprehension. Proc. Interspeech 2018,
+pp. 3459–3463, 2018.
+Soumi Maiti, Yifan Peng, Shukjae Choi, Jee-Weon Jung, Xuankai Chang, and Shinji Watanabe.
+Voxtlm: Unified decoder-only models for consolidating speech recognition, synthesis and speech,
+text continuation tasks. In ICASSP 2024 - 2024 IEEE International Conference on Acoustics,
+Speech and Signal Processing (ICASSP), pp. 13326–13330, 2024. doi: 10.1109/ICASSP48485.
+2024.10447112.
+Potsawee Manakul, Woody Haosheng Gan, Martijn Bartelds, Guangzhi Sun, William Held, and Diyi
+Yang. Scaling open discrete audio foundation models with interleaved semantic, acoustic, and text
+tokens, 2026. URL https://arxiv.org/abs/2602.16687.
+Todor Mihaylov, Peter Clark, Tushar Khot, and Ashish Sabharwal. Can a suit of armor conduct
+electricity? a new dataset for open book question answering. In EMNLP, 2018.
+Basil Mustafa, Carlos Riquelme, Joan Puigcerver, Rodolphe Jenatton, and Neil Houlsby. Multimodal
+contrastive learning with limoe: the language-image mixture of experts. In Proceedings of the 36th
+International Conference on Neural Information Processing Systems, NIPS ’22, Red Hook, NY,
+USA, 2022. Curran Associates Inc. ISBN 9781713871088.
+13
+
+
+Tu Anh Nguyen, Benjamin Muller, Bokai Yu, Marta R. Costa-jussa, Maha Elbayad, Sravya Popuri,
+Christophe Ropers, Paul-Ambroise Duquenne, Robin Algayres, Ruslan Mavlyutov, Itai Gat, Mary
+Williamson, Gabriel Synnaeve, Juan Pino, Benoˆıt Sagot, and Emmanuel Dupoux. SpiRit-LM: In-
+terleaved spoken and written language model. Transactions of the Association for Computational
+Linguistics, 13:30–52, 2025. doi: 10.1162/tacl a 00728. URL https://aclanthology.
+org/2025.tacl-1.2/.
+nostalgebraist.
+Interpreting
+gpt:
+The
+logit
+lens.
+LessWrong,
+2020.
+URL
+https://www.lesswrong.com/posts/AcKRB8wDpdaN6v6ru/
+interpreting-gpt-the-logit-lens.
+Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur. Librispeech: An asr cor-
+pus based on public domain audio books. In 2015 IEEE International Conference on Acous-
+tics, Speech and Signal Processing (ICASSP), pp. 5206–5210, 2015. doi: 10.1109/ICASSP.2015.
+7178964.
+Guilherme Penedo, Hynek Kydl´ıˇcek, Loubna Ben allal, Anton Lozhkov, Margaret Mitchell, Colin
+Raffel, Leandro Von Werra, and Thomas Wolf. The fineweb datasets: Decanting the web for
+the finest text data at scale. In The Thirty-eight Conference on Neural Information Processing
+Systems Datasets and Benchmarks Track, 2024. URL https://openreview.net/forum?
+id=n6SCkn2QaG.
+Vineel Pratap, Qiantong Xu, Anuroop Sriram, Gabriel Synnaeve, and Ronan Collobert. MLS: A
+Large-Scale Multilingual Dataset for Speech Research. In Interspeech 2020, pp. 2757–2761,
+2020. doi: 10.21437/Interspeech.2020-2826.
+Qwen, An Yang, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chengyuan
+Li, Dayiheng Liu, Fei Huang, Haoran Wei, Huan Lin, Jian Yang, Jianhong Tu, Jianwei Zhang,
+Jianxin Yang, Jiaxi Yang, Jingren Zhou, Junyang Lin, Kai Dang, Keming Lu, Keqin Bao, Kexin
+Yang, Le Yu, Mei Li, Mingfeng Xue, Pei Zhang, Qin Zhu, Rui Men, Runji Lin, Tianhao Li, Tianyi
+Tang, Tingyu Xia, Xingzhang Ren, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yu Wan,
+Yuqiong Liu, Zeyu Cui, Zhenru Zhang, and Zihan Qiu. Qwen2.5 technical report, 2025. URL
+https://arxiv.org/abs/2412.15115.
+Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya Sutskever.
+Robust speech recognition via large-scale weak supervision, 2022. URL https://arxiv.
+org/abs/2212.04356.
+Keisuke Sakaguchi, Ronan Le Bras, Chandra Bhagavatula, and Yejin Choi. Winogrande: An adver-
+sarial winograd schema challenge at scale. arXiv preprint arXiv:1907.10641, 2019.
+Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis, Quoc Le, Geoffrey Hinton,
+and Jeff Dean. Outrageously large neural networks: The sparsely-gated mixture-of-experts layer,
+2017. URL https://arxiv.org/abs/1701.06538.
+Suwon Shon, Siddhant Arora, Chyi-Jiunn Lin, Ankita Pasad, Felix Wu, Roshan Sharma, Wei-
+Lun Wu, Hung-yi Lee, Karen Livescu, and Shinji Watanabe.
+SLUE phase-2: A benchmark
+suite of diverse spoken language understanding tasks. In Anna Rogers, Jordan Boyd-Graber,
+and Naoaki Okazaki (eds.), Proceedings of the 61st Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers), pp. 8906–8937, Toronto, Canada, July
+2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.acl-long.496. URL
+https://aclanthology.org/2023.acl-long.496/.
+Issa Sugiura, Shuhei Kurita, Yusuke Oda, and Ryuichiro Higashinaka.
+Llama-mimi: Exploring
+the limits of flattened speech language modeling, 2026. URL https://arxiv.org/abs/
+2509.14882.
+Kai Sun, Dian Yu, Jianshu Chen, Dong Yu, Yejin Choi, and Claire Cardie. DREAM: A challenge
+data set and models for dialogue-based reading comprehension. Transactions of the Association
+for Computational Linguistics, 7:217–231, 2019. doi: 10.1162/tacl a 00264. URL https://
+aclanthology.org/Q19-1014/.
+14
+
+
+Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet, Marie-Anne Lachaux, Timoth´ee
+Lacroix, Baptiste Rozi`ere, Naman Goyal, Eric Hambro, Faisal Azhar, Aurelien Rodriguez, Ar-
+mand Joulin, Edouard Grave, and Guillaume Lample.
+Llama: Open and efficient foundation
+language models, 2023. URL https://arxiv.org/abs/2302.13971.
+Bin Wang, Xunlong Zou, Geyu Lin, Shuo Sun, Zhuohan Liu, Wenyu Zhang, Zhengyuan Liu, AiTi
+Aw, and Nancy F Chen. Audiobench: A universal benchmark for audio large language models.
+NAACL, 2025.
+Changhan Wang, Morgane Riviere, Ann Lee, Anne Wu, Chaitanya Talnikar, Daniel Haziza, Mary
+Williamson, Juan Pino, and Emmanuel Dupoux. VoxPopuli: A large-scale multilingual speech
+corpus for representation learning, semi-supervised learning and interpretation. In Chengqing
+Zong, Fei Xia, Wenjie Li, and Roberto Navigli (eds.), Proceedings of the 59th Annual Meeting
+of the Association for Computational Linguistics and the 11th International Joint Conference on
+Natural Language Processing (Volume 1: Long Papers), pp. 993–1003, Online, August 2021.
+Association for Computational Linguistics. doi: 10.18653/v1/2021.acl-long.80. URL https:
+//aclanthology.org/2021.acl-long.80/.
+Chris Wendler, Veniamin Veselovsky, Giovanni Monea, and Robert West. Do llamas work in en-
+glish? on the latent language of multilingual transformers. arXiv preprint arXiv:2402.10588,
+2024.
+Jin Xu, Zhifang Guo, Jinzheng He, Hangrui Hu, Ting He, Shuai Bai, Keqin Chen, Jialin Wang, Yang
+Fan, Kai Dang, Bin Zhang, Xiong Wang, Yunfei Chu, and Junyang Lin. Qwen2.5-omni technical
+report, 2025. URL https://arxiv.org/abs/2503.20215.
+An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang
+Gao, Chengen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei Huang, Feng Hu,
+Hao Ge, Haoran Wei, Huan Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin
+Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang,
+Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui
+Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin, Xingzhang
+Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger
+Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou, and Zihan
+Qiu. Qwen3 technical report, 2025. URL https://arxiv.org/abs/2505.09388.
+Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin Choi. Hellaswag: Can a machine
+really finish your sentence? In Proceedings of the 57th Annual Meeting of the Association for
+Computational Linguistics, 2019.
+Aohan Zeng, Zhengxiao Du, Mingdao Liu, Kedong Wang, Shengmin Jiang, Lei Zhao, Yuxiao Dong,
+and Jie Tang. Glm-4-voice: Towards intelligent and human-like end-to-end spoken chatbot, 2024.
+URL https://arxiv.org/abs/2412.02612.
+Dong Zhang, Shimin Li, Xin Zhang, Jun Zhan, Pengyu Wang, Yaqian Zhou, and Xipeng Qiu.
+SpeechGPT: Empowering large language models with intrinsic cross-modal conversational abil-
+ities.
+In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Findings of the Association for
+Computational Linguistics: EMNLP 2023, pp. 15757–15773, Singapore, December 2023. As-
+sociation for Computational Linguistics.
+doi: 10.18653/v1/2023.findings-emnlp.1055.
+URL
+https://aclanthology.org/2023.findings-emnlp.1055/.
+Zihan Zhao, Yiyang Jiang, Heyang Liu, Yu Wang, and Yanfeng Wang. Librisqa: A novel dataset
+and framework for spoken question answering with large language models. IEEE Transactions
+on Artificial Intelligence, 6(11):2884–2895, 2025. doi: 10.1109/TAI.2024.3427069.
+15
+
+
+text-audio SPT
+text-pretraining
+text-audio CPT
+θt
+θa
+θ ⋆
+θ0
+random init.
+text space
+audio space
+text-audio space
+Parameter dimension 1
+Parameter dimension 2
+Figure 8: Conceptual illustration of how pretraining order may affect parameter movement under
+SPT and text-first CPT. SPT optimizes the mixed objective throughout training, whereas CPT first
+optimizes a text-only objective and introduces the audio-side objective later. The figure illustrates
+the hypothesis that this sequential objective change may require additional adaptation under a fixed
+end-to-end training budget; it does not depict measured optimization trajectories.
+A
+LOCAL QUADRATIC VIEW OF PRETRAINING ORDER
+To isolate the effect of the expansion point, we consider an idealized local comparison in which
+SPT and the CPT stage are evaluated under the same mixed objective Lλ. This analysis abstracts
+away the different temporal mixture schedules used in our experiments, where the two strategies are
+matched in cumulative token allocation rather than in stage-wise mixture ratio.
+A.1
+SPT: JOINT ADAPTATION DURING REPRESENTATION FORMATION
+SPT optimizes
+LSPT
+λ
+(θ) = λLt(θ) + (1 −λ)La(θ).
+Let θs be a parameter point reached during joint text–audio training. Using the local coordinate
+θ = θs + δ, both losses generally have first-order terms:
+Lt(θs + δ) ≈Lt(θs) + gs
+t
+⊤δ + 1
+2δ⊤Hs
+t δ,
+gs
+t = ∇Lt(θs),
+Hs
+t = ∇2Lt(θs),
+La(θs + δ) ≈La(θs) + gs
+a
+⊤δ + 1
+2δ⊤Hs
+aδ,
+gs
+a = ∇La(θs),
+Hs
+a = ∇2La(θs).
+(1)
+Dropping constants independent of δ, the local quadratic surrogate is
+QSPT
+λ
+(δ) = [λgs
+t + (1 −λ)gs
+a]⊤δ + 1
+2δ⊤[λHs
+t + (1 −λ)Hs
+a] δ.
+(2)
+Assuming that the mixed Hessian is locally invertible, its stationary point is
+δ⋆
+SPT = −[λHs
+t + (1 −λ)Hs
+a]−1 [λgs
+t + (1 −λ)gs
+a] .
+(3)
+For the direction-wise interpretation, we use a local shared-basis approximation in which the Hes-
+sians of the two objectives are approximately diagonal in the same basis. Under the shared-basis
+approximation, the i-th component becomes
+δ⋆
+SPT,i = −λgs
+t,i + (1 −λ)gs
+a,i
+λhs
+t,i + (1 −λ)hs
+a,i
+.
+(4)
+This direction-wise form shows that the local stationary displacement for SPT is jointly determined
+by the text-only and audio-side gradients, while its magnitude is scaled by the corresponding mixed
+curvature. Thus, both objectives influence which directions are favored during joint representation
+formation.
+16
+
+
+A.2
+TEXT-FIRST CPT: AUDIO ADAPTATION AROUND A TEXT-ONLY SOLUTION
+Text-first CPT starts from a text-only pretrained backbone, denoted by θt. Since this backbone has
+already been optimized for the text-only objective, we locally treat it as approximately stationary:
+∇Lt(θt) ≈0.
+(5)
+Using the local coordinate θ = θt + δ, Eq. 5 removes the text first-order term, while the first-
+order term of the audio-side objective remains because this objective has not been optimized at
+θt. Applying the same quadratic approximation as in Section A.1 to the mixed objective gives the
+direction-wise stationary point
+δ⋆
+CPT,i = −
+(1 −λ)ga,i
+λht,i + (1 −λ)ha,i
+.
+(6)
+Here, ga,i is the audio-side gradient component, while ht,i and ha,i are the text-side and audio-side
+curvature components at θt, respectively. Thus, CPT movement is driven by ga,i, but filtered by the
+mixed curvature λht,i + (1 −λ)ha,i. In directions with large positive text curvature ht,i, the local
+stationary displacement induced by the audio-side objective can be smaller even when ga,i is large.
+This local expression describes the early stage of CPT around the text-only solution θt. If the audio
+fraction is large, CPT may move beyond this local neighborhood, making the text gradient non-
+negligible again. In that regime, text preservation and audio adaptation can directly compete, which
+may contribute to less stable optimization under a fixed end-to-end training budget.
+A.3
+IMPLICATIONS
+To isolate the effect of the expansion point, Eq. 4 and Eq. 6 compare SPT and CPT under the
+same local mixed objective Lλ for a fixed λ. Under this controlled approximation, the SPT sta-
+tionary displacement is evaluated around a point reached during joint text–audio training, where
+both the text-only and audio-side gradients contribute. In contrast, the CPT stationary displacement
+is evaluated around an approximately text-stationary pretrained point, where first-order adaptation
+is driven by the audio-side gradient and filtered by the mixed curvature. This comparison isolates
+how delaying the introduction of the audio-side objective changes the local geometry from which
+adaptation begins. The full training runs also differ in their temporal mixture schedules: SPT uses
+a fixed mixture corresponding to the target cumulative allocation throughout training, whereas CPT
+first performs text-only pretraining and then uses a stage-specific mixture during the CPT stage. We
+therefore interpret this analysis as an idealized local view of the expansion-point effect rather than a
+complete model of the empirical training dynamics.
+Despite this idealization, the local view suggests two potential disadvantages of CPT. First, as con-
+ceptually illustrated in Figure 8, CPT may require redirecting parameters from a text-only solution
+toward a region that better supports the mixed objective. If the audio-side fraction is large, the opti-
+mization trajectory may leave the local neighborhood of the text-only solution, causing the text-only
+and audio-side gradients to compete more directly. Second, part of the end-to-end training budget
+is spent before the audio-side objective is introduced, leaving fewer updates under the mixed ob-
+jective than in SPT, where both objectives are present throughout training. We examine whether the
+empirical results are consistent with these hypotheses in Section 4.
+B
+TRAINING DETAILS
+Unless otherwise noted, all experiments use the same optimization and batching settings. We vary
+only the model size, data mixture, and end-to-end training budget, as described in the main text. In
+our experiments, the end-to-end training budget refers to the total number of training tokens pro-
+cessed by the model. When the target training budget exceeds the size of a corpus, we continue
+sampling from the corpus until the target budget is reached. Table 5 summarizes the shared hyper-
+parameters. The number of warmup iterations is approximately 1% of the iterations in each training
+stage.
+17
+
+
+Table 5: Common training hyperparameters used across experiments.
+Optimization hyperparameters
+Hyperparameter
+Value
+Optimizer
+AdamW
+β1, β2
+0.9, 0.95
+Weight decay
+0.1
+Gradient clipping
+1.0
+Peak learning rate
+3 × 10−4
+Minimum learning rate
+3 × 10−5
+LR schedule
+Cosine decay
+Warmup
+1% of iterations
+Precision
+BF16
+Dropout
+0.0
+Batching and infrastructure
+Hyperparameter
+Value
+Sequence length
+2,048
+Global batch size
+256
+Tokens per step
+524,288
+Micro-batch size
+8
+Tensor parallelism
+1
+Pipeline parallelism
+1
+For Default CPT, we initialize the second stage from the text-only backbone but reinitialize the
+optimizer and restart the learning-rate schedule. Since text–audio adaptation introduces the audio-
+side objective together with newly initialized audio-token embeddings, we treat it as a new training
+stage and apply the same learning-rate schedule used for backbone pretraining. In contrast, SPT is
+trained as a single continuous run with one optimizer state and learning-rate schedule. Sensitivity to
+this stage-transition schedule is examined in Section 4.3.
+C
+EVALUATION BENCHMARKS
+C.1
+TEXT BENCHMARKS
+ARC-C (Clark et al., 2018) is the challenge split of the AI2 Reasoning Challenge, a multiple-choice
+question-answering benchmark built from grade-school science exam questions. It contains ques-
+tions that are not correctly answered by simple retrieval-based or word co-occurrence methods,
+making it a more difficult benchmark for evaluating scientific knowledge and reasoning.
+HellaSwag (Zellers et al., 2019) is a commonsense inference benchmark where the model must
+choose the most natural continuation of a given situation. It is constructed with adversarial filter-
+ing, which selects machine-generated but plausible wrong endings. As a result, the task is easy for
+humans but difficult for models that rely only on shallow surface patterns.
+WinoGrande (Sakaguchi et al., 2019) is a commonsense reasoning benchmark based on the Wino-
+grad Schema Challenge. Each example gives a sentence with a blank and two candidate answers,
+and the model must choose the option that best fits the sentence. The dataset is built at a large scale
+and uses adversarial filtering to reduce dataset biases, making it harder for models to solve by using
+simple word associations.
+PIQA (Bisk et al., 2020) is a physical commonsense reasoning benchmark that tests whether a model
+understands everyday interactions with the physical world. Each example presents a goal or situation
+and two possible solutions, and the model must choose the more physically plausible option. The
+task is designed to evaluate commonsense knowledge that is often not explicitly written in text, such
+as how objects are used and how physical actions work.
+OpenBookQA (Mihaylov et al., 2018) is a multiple-choice science question-answering benchmark
+modeled after open-book exams. The model is given a question and answer choices, rather than a
+long supporting passage. Thus, the task evaluates whether the model can apply elementary science
+knowledge and commonsense reasoning beyond simple word matching.
+C.2
+SPEECH BENCHMARKS
+LibriSpeech (Panayotov et al., 2015) is an English ASR benchmark built from public-domain audio-
+books from the LibriVox project. It contains about 1,000 hours of 16 kHz read speech, with carefully
+segmented and aligned transcripts. Because it provides clean read speech and standard train/dev/test
+splits, it is widely used for evaluating speech recognition systems.
+18
+
+
+Common Voice (Ardila et al., 2020) is a multilingual speech corpus designed for speech technology
+research, especially automatic speech recognition. In this work, we use only the English subset of
+Common Voice. The corpus is built through crowdsourcing, where volunteers record sentences and
+other users validate the transcriptions, resulting in diverse speakers, accents, and recording condi-
+tions.
+MLS English (Pratap et al., 2020) is the English subset of the Multilingual LibriSpeech corpus, a
+large-scale speech corpus built from public-domain audiobooks. It provides read speech with aligned
+transcripts and is designed for training and evaluating ASR systems at larger data scales. Because it
+contains much more audiobook speech than the original LibriSpeech corpus, it is useful for measur-
+ing ASR performance in a large read-speech setting.
+GigaSpeech (Chen et al., 2021) is a large-scale English ASR corpus designed for speech recognition
+training and evaluation. It contains 10,000 hours of high-quality transcribed speech collected from
+diverse sources such as audiobooks, podcasts, and YouTube. Because it covers both read and spon-
+taneous speech across multiple domains, it is useful for evaluating ASR robustness beyond clean
+read-speech settings.
+VoxPopuli (Wang et al., 2021) is a large-scale multilingual speech corpus built from European Par-
+liament event recordings. It provides transcribed speech across many European languages, and in
+this work we use only the English subset. Because it contains real parliamentary speech, it is useful
+for evaluating ASR performance on formal but naturally recorded speech.
+People’s Speech (Galvez et al., 2021) is a large-scale English speech corpus designed for ASR
+training and evaluation. It is collected from diverse public-domain and permissively licensed speech
+sources, with transcripts aligned to the audio. Because it covers a broad range of speakers, topics,
+and recording conditions, it is useful for evaluating ASR robustness in diverse real-world speech
+settings.
+D
+LOCAL GRADIENT AND CURVATURE ANALYSIS
+We further analyze the backbone checkpoints used in Section 4.6 by measuring the replay-text gra-
+dient, the audio-side gradient, and the text-side curvature along the audio-gradient direction. To
+estimate the replay-text gradient norm, we separate the mean-gradient signal from minibatch sam-
+pling noise using 256 independently sampled minibatches. The resolution floor denotes the smallest
+gradient norm that can be reliably distinguished from minibatch sampling noise under this estimator.
+All checkpoints are evaluated on identical token batches with the replay-text loss restricted to the
+shared text vocabulary. For the curvature measurement, we estimate the mean audio gradient over
+64 minibatches and use a symmetric finite difference in FP32.
+We define the text-side curvature along the audio-gradient direction as
+κt←a = g⊤
+a Htga
+∥ga∥2 ,
+where ga = ∇La and Ht = ∇2Lt. A larger value indicates greater replay-text curvature along the
+direction preferred by the audio-side objective and, under the local quadratic model, may reduce the
+corresponding local stationary displacement.
+As shown in Table 6, the replay-text gradients of both Ts(30B) and Ts(100B) lie below the corre-
+sponding resolution floor, while the Qwen2.5 gradient is clearly resolved. Thus, residual replay-text
+gradients do not reliably distinguish the two in-domain backbones. By contrast, Ts(100B) exhibits
+higher text-side curvature along the audio-gradient direction than Ts(30B). Under the local model,
+this difference is qualitatively consistent with a smaller local audio-directed displacement.
+Qwen2.5 has a non-negligible replay-text gradient and the lowest text-side curvature along the audio-
+gradient direction. These measurements are qualitatively consistent with its smoother and stronger
+CPT frontier, although they remain local diagnostics and do not identify which aspect of its pretrain-
+ing scale, data distribution, or optimization recipe is causally responsible.
+19
+
+
+Table 6: Local gradient and curvature measurements at the backbone checkpoints under matched
+audio-vocabulary expansion. The replay-text gradients of the two in-domain backbones are below
+the measurement resolution, whereas the Qwen2.5 gradient is resolved.
+Backbone
+∥∇Lt∥
+Resolution floor
+∥∇La∥
+κt←a
+Ts(30B)
+0.107
+0.199
+90.5
+1.26
+Ts(100B)
+0.184
+0.285
+80.3
+2.10
+Qwen2.5
+1.279
+0.395
+47.8
+0.50
+5
+10
+15
+20
+25
+Layer
+0.70
+0.75
+0.80
+0.85
+0.90
+0.95
+1.00
+Top-1 is a text token
+CPT
+SPT
+(a) Transcript-text region
+5
+10
+15
+20
+25
+Layer
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Top-1 is an audio token
+CPT
+SPT
+(b) Audio-token region
+Figure 9: Logit-lens analysis of layer-wise modality alignment in CPT and SPT. For each interme-
+diate layer, we project the hidden states through the LM head and measure the fraction of positions
+whose top-1 prediction belongs to the target-modality vocabulary. Both CPT and SPT are trained
+with the same final cumulative allocation of 170B text tokens and 30B audio tokens.
+E
+LAYER-WISE MODALITY ALIGNMENT THROUGH THE LOGIT LENS
+We perform a logit-lens analysis to examine how the layer-wise representations differ between SPT
+and CPT. The logit lens applies the LM head to the hidden state of each intermediate layer and in-
+terprets the resulting logits as a vocabulary distribution (nostalgebraist, 2020). Following Wendler
+et al. (2024), who analyze layer-wise language behavior in multilingual LLMs, we extend this analy-
+sis to the text–audio setting. We compare a CPT model, Ts(100B)+Tc(70B)Ac(30B), and an SPT
+model, Ts(170B)As(30B), which have the same cumulative text–audio allocation. We perform the
+analysis on the ASR test set, and Figure 9 reports the average results over the full test set.
+An ASR sequence consists of an audio-token region followed by a transcript-text region. For each
+layer, we project the hidden states through the LM head. In the audio-token region, we measure the
+fraction of positions whose top-1 prediction belongs to the audio vocabulary. In the transcript-text
+region, we measure the fraction whose top-1 prediction belongs to the text vocabulary. This allows
+us to compare how each region becomes aligned with its target modality across layers.
+As shown in Figure 9, the main difference between CPT and SPT appears in the transcript-text
+region. CPT keeps its top-1 predictions in the text vocabulary across almost all intermediate layers.
+In contrast, SPT shows high text alignment in the early layers, lower text alignment in the middle
+layers, and then returns to the text vocabulary in the later layers. This suggests that the intermediate-
+layer states of CPT remain more strongly aligned with the text vocabulary, while this alignment
+becomes weaker in the middle layers of SPT.
+In the audio-token region, CPT and SPT show a similar overall pattern. Both models remain mostly
+text-oriented in the early and middle layers, and then rapidly shift toward the audio vocabulary in
+the later layers. SPT shows a slightly higher audio top-1 fraction than CPT in some middle layers,
+but the overall layer-wise transition is similar for the two models.
+These results are qualitatively consistent with the view that representations formed during text-
+only pretraining can remain strongly reflected in the intermediate layers after CPT. In contrast, SPT
+20
+
+
+Table 7: Examples of LibriSQA Part I and Part II used for supervised fine-tuning. For readability,
+we show the transcript of the speech input; the model receives only the corresponding discrete audio
+tokens, not the transcript. Both examples are constructed from the same LibriSpeech utterance.
+Task
+Example
+Part I
+Audio content: Giving a great slap of one hand on her back, the room was light
+and bright and roused Mary. Perhaps the slap on her back might help a little too,
+and she felt the awkwardness of accounting for her presence to a little bustling
+old woman.
+Question: What action startled Mary and made the room feel lively?
+Answer: Giving a great slap of one hand on her back.
+Part II
+Audio content: Giving a great slap of one hand on her back, the room was light
+and bright and roused Mary. Perhaps the slap on her back might help a little too,
+and she felt the awkwardness of accounting for her presence to a little bustling
+old woman.
+Question: What effect did the slap on Mary’s back have on her?
+Choices:
+(A) It made her feel light and bright.
+(B) It helped her become more awake and alert.
+(C) It made her feel awkward.
+(D) It made her feel a little embarrassed.
+Answer: (B) It helped her become more awake and alert.
+shows a different layer-wise alignment pattern in the middle layers. We do not claim that these
+representation differences directly cause the stronger text–audio trade-off of SPT. Rather, the logit-
+lens analysis provides complementary evidence that the two training recipes differ not only in final
+text–audio performance, but also in their internal layer-wise modality organization, complementing
+the trade-off results in Section 4.1.
+F
+SPEECH QUESTION ANSWERING FINE-TUNING DETAILS
+We fine-tune all three pretrained models on LibriSQA (Zhao et al., 2025). Each example consists of
+a speech passage represented as discrete audio tokens, followed by a text question and a text answer.
+LibriSQA contains two formats: Part I (P1), an open-ended generation task, and Part II (P2), a
+multiple-choice task. We train separate models for the two formats. Table 7 shows representative
+examples constructed from the same LibriSpeech utterance.
+For all three models, we fine-tune all model parameters using AdamW with a peak learning rate
+of 2 × 10−5, 3% warmup followed by cosine decay, a global batch size of 128, and a maximum
+sequence length of 1,536. The audio and question tokens are masked from the loss, and the causal
+language modeling loss is applied only to the answer and end-of-sequence tokens. All models are
+trained for two epochs.
+For evaluation, we follow the SpeechQA protocol of AudioBench (Wang et al., 2025). We evaluate
+the P1 models on the LibriSQA P1 test set, PublicSG (Wang et al., 2025), SLUE-SQA5 (Shon et al.,
+2023), and SpokenSQuAD (Lee et al., 2018). We evaluate the P2 models on the LibriSQA P2 test
+set, CN College (Hu et al., 2024; Wang et al., 2025), and DREAM-TTS (Sun et al., 2019). P1 is
+evaluated with ROUGE-L, whereas P2 is evaluated with exact match. Across all evaluation sets, the
+speech input provides the passage or dialogue and the question is given as text.
+21
+
+
+Table 8: Configuration of the MoE model with 64 experts and top-4 routing. The model contains
+approximately 5.62B total parameters, of which 0.66B are active per token.
+Component
+Value
+Backbone
+Number of layers
+16
+Hidden size
+1,536
+Number of attention heads
+12
+Number of KV heads (GQA)
+2
+Sequence length
+2,048
+Vocabulary size
+158,272
+MoE
+Number of experts
+64
+MoE top-k
+4
+MoE FFN hidden size
+1,120
+MoE auxiliary loss coefficient
+1 × 10−2
+Parallelization and Scale
+Parallelization
+TP=1 / PP=1 / EP=8
+Scale
+active ∼0.66B / total ∼5.62B
+Table 9: Text and audio performance across three random seeds in the Chinchilla-style 60B-token
+setting. Results are reported as mean ± standard deviation for different cumulative text–audio allo-
+cations and CPT transition strategies.
+Default CPT
+LR-Matched CPT
+Low-LR CPT
+SPT
+Text:Audio
+Text
+Audio
+Text
+Audio
+Text
+Audio
+Text
+Audio
+39:21
+43.07 ± 0.38
+48.60 ± 10.83
+43.87 ± 0.42
+82.90 ± 2.35
+43.60 ± 0.20
+82.80 ± 1.15
+46.05 ± 0.49
+85.50 ± 0.42
+42:18
+44.00 ± 0.17
+76.77 ± 8.07
+44.77 ± 0.23
+83.20 ± 2.08
+43.97 ± 0.21
+77.50 ± 9.21
+45.23 ± 0.25
+84.63 ± 1.00
+45:15
+44.70 ± 0.50
+77.83 ± 6.48
+45.67 ± 0.35
+83.70 ± 0.82
+44.47 ± 0.15
+70.77 ± 3.02
+45.77 ± 0.61
+84.43 ± 0.32
+48:12
+45.13 ± 0.21
+62.97 ± 29.92
+45.87 ± 0.15
+80.77 ± 1.19
+44.97 ± 0.55
+73.30 ± 11.03
+46.10 ± 0.20
+81.97 ± 0.42
+51:9
+45.57 ± 0.06
+43.53 ± 19.40
+46.17 ± 0.25
+79.67 ± 1.70
+45.23 ± 0.45
+67.50 ± 4.88
+46.57 ± 0.35
+80.80 ± 0.61
+G
+DETAILED RESULTS FOR THE 30B-TOKEN TEXT BACKBONE
+Table 9 provides the corresponding multi-seed results for the Chinchilla-style 60B-token setting.
+Consistent with the 200B-token results, SPT exhibits lower audio performance variability than De-
+fault CPT across all evaluated allocations. LR-Matched CPT also reduces audio performance vari-
+ability relative to Default CPT across all evaluated allocations in the 60B-token setting. Low-LR
+CPT reduces audio variability at four of the five allocations, but its effect is less consistent than that
+of LR-Matched CPT. Nevertheless, SPT achieves higher mean text and audio performance than all
+three CPT variants at every evaluated allocation.
+22
